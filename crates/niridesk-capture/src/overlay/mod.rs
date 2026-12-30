@@ -22,6 +22,7 @@ mod tests;
 pub const LAYER_SHELL_NAMESPACE: &str = "niridesk-capture";
 
 pub use copy::collect_capture_ui_copy;
+pub(crate) use ui_driver::run_edit_window_with_options;
 pub use ui_driver::{run_edit_window, run_region_overlay};
 
 /// gtk-layer-shell can assert before its own feature probe on non-Wayland

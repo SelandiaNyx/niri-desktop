@@ -264,6 +264,12 @@ impl TelemetryState {
         let primary_output = primary_output_name(&self.latest_niri_state, &self.niri_outputs);
         let primary_dims = calc_primary_output_dims(primary_output.as_deref(), &self.niri_outputs);
         WallpaperEnv {
+            // Include all enabled outputs, including invalid or duplicate
+            // names. The transaction must reject an ambiguous topology in
+            // full. A disabled connector has neither mode nor layout.
+            connected: self.niri_outputs.values()
+                .filter(|out| out.current_mode.is_some() || out.logical.is_some())
+                .map(|out| out.name.clone()).collect(),
             primary_output,
             primary_dims,
             occluded: self.last_occluded,
@@ -281,8 +287,8 @@ impl TelemetryState {
         while self.niri_outputs_rx.try_recv().is_ok() {}
         if let Some(ref niri) = self.niri_client
             && let Ok(outs) = niri.outputs().await
-            && !outs.is_empty()
         {
+            // An empty response is a real all-disconnected topology.
             self.niri_outputs = outs;
             let primary_out = primary_output_name(&self.latest_niri_state, &self.niri_outputs);
             let next_dims = calc_primary_output_dims(primary_out.as_deref(), &self.niri_outputs);
@@ -297,14 +303,14 @@ impl TelemetryState {
         (false, false)
     }
 
-    /// Refresh cached `niri_outputs` synchronously during manual wallpaper display reloads.
-    pub(super) async fn refresh_outputs_non_empty(&mut self) {
-        if let Some(ref niri) = self.niri_client
-            && let Ok(outs) = niri.outputs().await
-            && !outs.is_empty()
-        {
-            self.niri_outputs = outs;
-        }
+    /// Never reuse a previous connector list to authorize a new layout.
+    pub(super) async fn refresh_wallpaper_outputs(&mut self) {
+        let outputs = match &self.niri_client {
+            Some(client) => client.outputs().await.unwrap_or_default(),
+            None => HashMap::new(),
+        };
+        self.niri_outputs = outputs;
+        self.last_occluded = compute_output_occlusion(&self.latest_niri_state, &self.niri_outputs, None);
     }
 
     /// Apply an incoming Niri live state snapshot, running dynamic performance classification on

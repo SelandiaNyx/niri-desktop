@@ -1,7 +1,6 @@
 //! Shared pure helpers for per-output wallpaper assignment and smart policy status formatting.
 //!
-//! - **What this file owns**: `MAX_OUTPUT_DROPDOWN_ITEMS`, `DropdownChoice`, `to_wd_fit`,
-//!   `resolve_playable_path_for_selection`, `sort_outputs_primary_first`,
+//! - **What this file owns**: `MAX_OUTPUT_DROPDOWN_ITEMS`, `DropdownChoice`, `sort_outputs_primary_first`,
 //!   `format_output_hardware_summary`, `format_outputs_count_badge`, `format_topology_notice`,
 //!   `multi_monitor_sync_tooltip`, `multi_monitor_shuffle_tooltip`,
 //!   `build_dropdown_wallpaper_choices`, `push_unique_output_choice`, and `sync_policy_status_badge`,
@@ -10,13 +9,12 @@
 //! - **Explicitly does NOT own**: Async IPC/wallpaperd writes or GTK card assembly.
 
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
 
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{
-    NiriOutput, WallpaperFitMode, WallpaperItem, WallpaperKind, WallpaperOutputOverride,
-    WallpaperSelectionEntry, WallpaperdFitMode,
+    NiriOutput, WallpaperItem, WallpaperKind, WallpaperOutputOverride,
+    WallpaperSelectionEntry,
 };
 
 use crate::domains::sanitize::is_bidi_or_invisible_format;
@@ -32,37 +30,6 @@ const OUTPUT_FIELD_MAX_CHARS: usize = 96;
 const DROPDOWN_TITLE_MAX_CHARS: usize = 160;
 
 pub(super) type DropdownChoice = (Option<String>, String, Option<WallpaperSelectionEntry>);
-
-pub(super) fn to_wd_fit(mode: WallpaperFitMode) -> WallpaperdFitMode {
-    match mode {
-        WallpaperFitMode::Auto => WallpaperdFitMode::Auto,
-        WallpaperFitMode::Cover => WallpaperdFitMode::Cover,
-        WallpaperFitMode::Contain => WallpaperdFitMode::Contain,
-        WallpaperFitMode::Stretch => WallpaperdFitMode::Stretch,
-        WallpaperFitMode::Center => WallpaperdFitMode::Center,
-    }
-}
-
-pub(super) fn resolve_playable_path_for_selection(
-    sel: &WallpaperSelectionEntry,
-    items: &[WallpaperItem],
-) -> Option<String> {
-    if let Some(it) = items.iter().find(|i| {
-        i.canonical_key == sel.path || i.media_path.to_string_lossy() == sel.path
-    }) {
-        if matches!(it.kind, WallpaperKind::Image | WallpaperKind::Video) && it.media_path.is_file() {
-            return Some(it.media_path.to_string_lossy().into_owned());
-        }
-        if let Some(prev) = it.effective_preview_image().filter(|p| p.is_file()) {
-            return Some(prev.to_string_lossy().into_owned());
-        }
-    }
-    let p = Path::new(&sel.path);
-    if p.is_file() {
-        return Some(sel.path.clone());
-    }
-    sel.fallback.clone().filter(|fb| Path::new(fb).is_file())
-}
 
 pub(super) fn sort_outputs_primary_first(
     outputs: &[NiriOutput],

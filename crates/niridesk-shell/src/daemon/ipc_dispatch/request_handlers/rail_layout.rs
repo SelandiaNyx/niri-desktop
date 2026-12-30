@@ -58,6 +58,9 @@ fn accept(
             coordinator.model.rail_layout_applied = serial;
             coordinator.model.evaluated_rail_capsules.clear();
         }
+        if coordinator.model.rail_layout.show_tray != reviewed.layout.show_tray {
+            coordinator.model.renew_stage_tray();
+        }
         coordinator.model.rail_layout = reviewed.layout;
         coordinator.rail.sync_from_model(&coordinator.model);
         coordinator.sync_stage_rail_if_changed();

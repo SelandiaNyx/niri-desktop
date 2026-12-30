@@ -9,7 +9,7 @@
 //! - **Security boundaries**: NEVER executes or opens decoded URLs, NEVER logs decoded Wi-Fi
 //!   passwords or secret payloads, rejects Unicode Bidi/control spoofing in URL detection and
 //!   toast display previews, and isolates `zbarimg` with `env_clear()`, `process_group(0)`, and
-//!   `0o700` + `O_NOFOLLOW` temp files.
+//!   sealed anonymous input. No screenshot filename is allocated or removed.
 
 mod format_and_copy;
 mod payload;
@@ -18,11 +18,12 @@ mod runner;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub(crate) use crate::child_group::transfer::scan_interval as qr_poll_interval;
+pub(crate) use format_and_copy::format_qr_receipt;
 pub use format_and_copy::{collect_qr_ui_copy, format_qr_error_toast, format_qr_result_toast};
 pub use payload::{
     QrPayload, QrScanResult, WifiPayload, is_inert_http_url, parse_wifi_payload,
     parse_zbarimg_stdout,
 };
 pub use runner::{MAX_QR_STDOUT_BYTES, QR_SCAN_TIMEOUT, scan_png_bytes_for_qr};
-#[cfg(test)]
-pub(crate) use runner::qr_poll_interval;

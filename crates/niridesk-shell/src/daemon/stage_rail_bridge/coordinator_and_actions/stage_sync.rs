@@ -138,6 +138,7 @@ impl ShellCoordinator {
             return;
         }
         self.stage_rail_active = active;
+        self.model.renew_stage_tray();
         self.rail_tooltip
             .set_stage_delegated(self.stage_tooltip_delegated());
         if active {
@@ -183,10 +184,8 @@ impl ShellCoordinator {
         } else if let Some(app_key) = item_id.strip_prefix("app:") {
             resolve_app_icon_rgba8(&self.model, app_key, target_px)
         } else {
-            self.model
-                .tray_items
-                .iter()
-                .find(|it| it.registered_id == item_id)
+            self.model.stage_tray_item(item_id)
+                .filter(|item| super::super::state_projection::compute_tray_icon_hash(item) == icon_hash)
                 .and_then(|item| resolve_sni_tray_icon_rgba8(item, target_px))
         };
         let Some((w, h, rgba)) = resolved else {

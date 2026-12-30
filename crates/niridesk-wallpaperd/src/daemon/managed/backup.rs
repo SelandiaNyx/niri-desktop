@@ -4,7 +4,7 @@
 
 use crate::daemon::{WaylandOutputState, apply_layer_to_output};
 use crate::fit::FitDisplayOptions;
-use crate::ipc::{LoadRequest, OutputStatus};
+use crate::ipc::{LoadRequest, MediaKind, OutputStatus};
 use crate::mpv_player::MpvPlayer;
 use crate::renderer::EglState;
 
@@ -19,24 +19,41 @@ pub(super) struct Backup {
 }
 
 impl Backup {
+    pub(super) fn available(out: &WaylandOutputState) -> bool {
+        // Check all surfaces before pausing a single player. A previous
+        // transition still using its backup FBO is busy, not a decode error.
+        !out.crossfade.uses_previous_snapshot()
+            && out
+                .renderer
+                .as_ref()
+                .is_some_and(|renderer| out.active_path.is_none() || renderer.has_curr_frame())
+    }
+
     pub(super) fn capture(out: &mut WaylandOutputState) -> Option<Self> {
-        // There is only one backup FBO. Do not overwrite an unfinished
-        // transition or try to turn a partially rendered frame into a backup.
-        let renderer = out.renderer.as_ref()?;
-        if out.crossfade.uses_previous_snapshot()
-            || (out.active_path.is_some() && !renderer.has_curr_frame())
-        {
+        if !Self::available(out) {
             return None;
         }
         let status = out.to_status();
-        if let Some(player) = out.mpv.as_mut() {
-            player.set_paused(true).ok()?;
+        if let Some(player) = out.mpv.as_mut()
+            && player.set_paused(true).is_err()
+        {
+            let _ = player.set_paused(status.paused);
+            return None;
+        }
+        if !out
+            .renderer
+            .as_mut()?
+            .hold_texture(out.media_kind == Some(MediaKind::Image))
+        {
+            if let Some(player) = out.mpv.as_mut() {
+                let _ = player.set_paused(status.paused);
+            }
+            return None;
         }
         // A new player per preparation isolates even two successive loads
         // of the same filename. No late event from the old player can satisfy
-        // the candidate receipt.
-        out.frame_callback = None;
-        out.frame_ready = true;
+        // the candidate receipt. Keep any old callback for pacing until
+        // the compositor permits a new swap on this surface.
         Some(Self {
             status,
             previous: out.mpv.take(),
@@ -48,11 +65,19 @@ impl Backup {
         })
     }
 
-    pub(super) fn restore(self, out: &mut WaylandOutputState, egl: &mut EglState) {
+    pub(super) fn restore(self, out: &mut WaylandOutputState, egl: &mut EglState, submitted: bool) {
         let candidate = out.mpv.take();
         out.release_player(candidate, egl);
         if let Some(renderer) = out.renderer.as_mut() {
-            renderer.discard_prepared_frame();
+            renderer.finish_texture(egl, false);
+            if self.status.active_path.is_some() {
+                renderer.discard_prepared_frame();
+            } else {
+                renderer.discard_uninstalled_frame();
+            }
+        }
+        if self.status.active_path.is_none() && submitted {
+            out.withdraw_candidate();
         }
         let old = self.status;
         out.mpv = self.previous;
@@ -72,8 +97,7 @@ impl Backup {
         out.color_sampled_for_current = self.color_sampled;
         out.pending_initial_load = self.pending_initial_load;
         out.crossfade.cancel();
-        out.frame_callback = None;
-        out.frame_ready = true;
+        out.frames.rollback(out.active_path.is_some());
         out.needs_redraw = true;
         if let Some(player) = out.mpv.as_mut() {
             let _ = player.set_paused(out.paused);
@@ -82,12 +106,22 @@ impl Backup {
 
     /// Release the original playback controls only at commit. If either
     /// command fails to queue, all the candidate players will be discarded.
-    pub(super) fn activate(&self, out: &mut WaylandOutputState, load: &LoadRequest) -> bool {
+    pub(super) fn activate(
+        &self,
+        out: &mut WaylandOutputState,
+        load: &LoadRequest,
+        audible: bool,
+    ) -> bool {
+        if out.media_kind == Some(MediaKind::Image) {
+            out.paused = false;
+            out.muted = true;
+            return out.mpv.is_none();
+        }
         let Some(player) = out.mpv.as_mut() else {
             return false;
         };
         out.paused = load.paused.unwrap_or(self.status.paused);
-        out.muted = load.muted.unwrap_or(self.status.muted);
+        out.muted = !audible || load.muted.unwrap_or(self.status.muted);
         player.set_audio(out.muted, out.volume).is_ok() && player.set_paused(out.paused).is_ok()
     }
 
@@ -98,6 +132,9 @@ impl Backup {
         load: &LoadRequest,
     ) {
         out.release_player(self.previous, egl);
+        if let Some(renderer) = out.renderer.as_mut() {
+            renderer.finish_texture(egl, true);
+        }
         if let Some(layer) = load.layer {
             apply_layer_to_output(out, layer);
         }

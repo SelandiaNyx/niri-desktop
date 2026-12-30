@@ -19,8 +19,11 @@
 //!   - A manual daemon is never adopted. A managed one requires a pinned
 //!     process, matching ownership and exact generation for each mutation.
 
+mod batch;
+mod controls;
 mod lifecycle;
 mod managed;
+mod refresh;
 mod sanitize;
 mod session;
 mod subscriber;
@@ -42,6 +45,8 @@ pub use niridesk_ipc::wallpaper::{
 use super::state::{WallpaperEnginePrefs, WallpaperFitMode};
 
 pub(crate) use self::session::WallpaperdSession;
+pub(crate) use refresh::concrete;
+pub use refresh::{OutputChange, OutputRefresh};
 
 pub(crate) fn to_wallpaperd_fit_mode(mode: WallpaperFitMode) -> WallpaperdFitMode {
     match mode {
@@ -58,6 +63,7 @@ pub(crate) fn to_wallpaperd_layer(prefs: &WallpaperEnginePrefs) -> WallpaperdLay
 }
 
 pub(crate) struct ActiveWallpaperdState {
+    binding: Option<refresh::Binding>,
     pub(crate) pid: u32,
     pub(crate) item_key: String,
     pub(crate) video_path: PathBuf,

@@ -15,6 +15,24 @@ use super::payload::{QrPayload, QrScanResult, WifiPayload};
 
 /// Format a pure single-language toast describing a completed QR scan.
 pub fn format_qr_result_toast(locale: UiLocale, result: &QrScanResult) -> String {
+    format_qr_receipt(locale, result, true)
+}
+
+/// Avoid showing the payload over an unrelated window or reporting a disabled
+/// clipboard as broken when the user deliberately opted out.
+pub(crate) fn format_qr_receipt(
+    locale: UiLocale,
+    result: &QrScanResult,
+    copy_text: bool,
+) -> String {
+    if !copy_text && result.primary().is_some() {
+        return tr(
+            locale,
+            "已识别条码，未自动复制",
+            "Code recognized. Automatic copying is off.",
+        )
+        .into();
+    }
     let Some(primary) = result.primary() else {
         return tr(
             locale,

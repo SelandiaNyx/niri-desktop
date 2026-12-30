@@ -6,7 +6,7 @@
 use niridesk_ipc::WallpaperResult;
 use tokio::sync::oneshot;
 
-use super::{WallpaperEnv, WallpaperWorker, helpers::reload_preferences};
+use super::{WallpaperEnv, WallpaperWorker};
 use crate::state::{UiEvent, WallpaperChoice};
 
 impl WallpaperWorker {
@@ -23,14 +23,15 @@ impl WallpaperWorker {
         let expired = || reply.as_ref().is_some_and(oneshot::Sender::is_closed);
         let result = if expired() {
             WallpaperResult::Unconfirmed
-        } else if !reload_preferences(&mut self.controller).await {
-            WallpaperResult::Preferences
-        } else if expired() {
-            WallpaperResult::Unconfirmed
+        } else if let Ok(document) = self.controller.read_preferences().await {
+            if expired() {
+                WallpaperResult::Unconfirmed
+            } else {
+                self.apply_operation(document, Some(choice), false, env)
+                    .await.map_or_else(|reason| reason, |_| WallpaperResult::Accepted)
+            }
         } else {
-            // Once submission starts, complete the handoff even if a caller
-            // disappears. Retrying could advance the playlist twice.
-            self.submit_choice(choice, env).await
+            WallpaperResult::Preferences
         };
         let _ = self
             .ui_tx
@@ -48,13 +49,17 @@ impl WallpaperWorker {
         let path = match choice {
             WallpaperChoice::Path(path) => path,
             WallpaperChoice::Next { catalog } => {
+                // A cached fallback from the launcher must not bypass the
+                // same suppression as timer and end-of-playback events.
+                if self.controller.suppress_rotation() {
+                    return WallpaperResult::Independent;
+                }
                 // A freshly edited playlist takes precedence over the local
                 // image list captured when GTK started, including videos.
                 if !self.controller.state().playlist.items.is_empty() || catalog.is_none() {
-                    let result = self.advance_playlist_once(env).await;
-                    if result != WallpaperResult::Empty {
-                        return result;
-                    }
+                    // Empty means there is no eligible choice in that
+                    // queue. An unrelated directory is not a substitute.
+                    return self.advance_playlist_once(env).await;
                 }
                 let Some(path) = catalog else {
                     return WallpaperResult::Empty;
@@ -79,9 +84,54 @@ impl WallpaperWorker {
         if self.ephemeral {
             return WallpaperResult::Unconfirmed;
         }
-        if !reload_preferences(&mut self.controller).await {
+        let Ok(document) = self.controller.read_preferences().await else {
+            return WallpaperResult::Preferences;
+        };
+        let requested = niridesk_sys::wallpaper_engine::RuntimeLayout::requested(&document);
+        if requested
+            && !self.controller.has_output_layout()
+            && self.controller.suppress_rotation()
+            && (self.presented.is_some() || self.controller.has_external_renderer())
+        {
+            // A manual global selection keeps the user's saved pins.
+            // A legacy slider refresh must not reactivate them. A fresh
+            // explicit Layout request can still restore those assignments.
+            self.controller.retain_restrictions(&document);
+            return WallpaperResult::Independent;
+        }
+        if self.controller.has_output_layout() || requested {
+            // Legacy display refreshes can be repeated by slider events.
+            // A live owner receipt for the exact installed document and
+            // outputs is sufficient. An explicit reviewed retry bypasses
+            // this optimization to permit intentional same-path reloads.
+            let mut outputs = env.connected.clone();
+            outputs.sort_unstable();
+            if self.layout_revision == Some(document.revision())
+                && let Ok(Some(layout)) = self.controller.current_output_layout().await
+                && !layout.needs_reapply && layout.blank.is_empty()
+                && super::review::matches_outputs(&outputs, &layout.outputs.iter()
+                    .map(|output|output.name.clone()).collect::<Vec<_>>())
+                && super::review::current(&document).await
+            {
+                return WallpaperResult::DisplayAccepted;
+            }
+            let intent = niridesk_ipc::protocol::WallpaperIntent::Layout { outputs };
+            return self.apply_review(document, intent, env).await
+                .map_or_else(|error| error, |_| WallpaperResult::DisplayAccepted);
+        }
+        // An old display-only request cannot switch media or apply the
+        // candidate's weaker limits to a different, still playing video.
+        if self.presented.as_ref() != document.values().selection.as_ref()
+            || (self.presented.is_none() && self.controller.has_external_renderer())
+        {
+            self.controller.retain_restrictions(&document);
             return WallpaperResult::Preferences;
         }
+        self.apply_operation(document, None, true, env).await
+            .map_or_else(|reason| reason, |_| WallpaperResult::DisplayAccepted)
+    }
+
+    pub(super) async fn push_display(&mut self, env: &WallpaperEnv<'_>) -> WallpaperResult {
         let sel_key = self
             .controller
             .state()

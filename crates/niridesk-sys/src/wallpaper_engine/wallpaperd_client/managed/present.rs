@@ -1,4 +1,4 @@
-//! One bounded video switch. Only the pinned daemon may mark its own
+//! One bounded wallpaper switch. Only the pinned daemon may mark its own
 //! reservation displayed. Check all output names, media and dimensions
 //! before commit. A lost reply never falls back to a legacy load or a
 //! speculative preview.
@@ -11,8 +11,9 @@ use niridesk_ipc::wallpaper::{
 };
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
+use super::super::refresh::{Binding, OutputChange, concrete};
 use super::super::sanitize::WALLPAPERD_LOAD_TIMEOUT;
-use super::{WallpaperError, WallpaperdSession};
+use super::{Selection, WallpaperError, WallpaperdSession};
 
 const CHECK_INTERVAL: Duration = Duration::from_millis(35);
 const RECOVERY_BUDGET: Duration = Duration::from_millis(320);
@@ -23,7 +24,11 @@ pub(super) fn targets(
     displayed: bool,
 ) -> Option<Vec<String>> {
     let mut names = Vec::new();
+    let mut unique = std::collections::BTreeSet::new();
     for output in outputs {
+        if !concrete(&output.name) || !unique.insert(&output.name) {
+            return None;
+        }
         if load
             .output
             .as_ref()
@@ -34,7 +39,11 @@ pub(super) fn targets(
             }
             continue;
         }
-        if output.name.trim().is_empty() || output.logical_width == 0 || output.logical_height == 0
+        if output.logical_width == 0
+            || output.logical_height == 0
+            || output.physical_width == 0
+            || output.physical_height == 0
+            || output.scale_120 == 0
         {
             return None;
         }
@@ -49,7 +58,7 @@ pub(super) fn targets(
         names.push(output.name.clone());
     }
     names.sort_unstable();
-    (!names.is_empty() && names.windows(2).all(|pair| pair[0] != pair[1])).then_some(names)
+    (!names.is_empty()).then_some(names)
 }
 
 #[derive(Clone, Copy)]
@@ -83,34 +92,73 @@ impl WallpaperdSession {
         hwdec: &str,
         fade: u64,
         load: LoadRequest,
+        change: Option<&OutputChange>,
+    ) -> Result<(ManagedState, Binding), WallpaperError> {
+        let mut surfaces = Vec::new();
+        let pid = self
+            .present_selection(
+                layer,
+                hwdec,
+                fade,
+                &mut Selection::Video {
+                    load: &load,
+                    surfaces: &mut surfaces,
+                },
+                change,
+            )
+            .await?;
+        let known = self
+            .managed
+            .filter(|state| state.daemon_pid == pid && state.phase == ManagedPhase::Live)
+            .ok_or(WallpaperError::RendererUnconfirmed)?;
+        let installed = known.installed.ok_or(WallpaperError::RendererUnconfirmed)?;
+        Ok((known, Binding::new(installed, surfaces, change)))
+    }
+
+    pub(in crate::wallpaper_engine::wallpaperd_client) async fn present_selection(
+        &mut self,
+        layer: WallpaperLayer,
+        hwdec: &str,
+        fade: u64,
+        selection: &mut Selection<'_>,
+        change: Option<&OutputChange>,
     ) -> Result<u32, WallpaperError> {
-        self.forget_exited();
+        if change.is_none() {
+            self.forget_exited();
+        }
         let mut attempt = None;
         let deadline = Instant::now() + WALLPAPERD_LOAD_TIMEOUT;
         let started = timeout_at(deadline, async {
-            let pid = self.ensure_running(layer, hwdec, fade).await?;
-            let before = self.acquire().await?;
+            // Recovery is strictly narrower than a user-initiated switch.
+            // No relaunch, ownership transfer or unbound socket fallback.
+            let bound = if let Some(change) = change {
+                Some(change.bound_state(self)?)
+            } else {
+                self.ensure_running(layer, hwdec, fade).await?;
+                None
+            };
+            let client = self.probe();
+            let observed = selection.discover(&client, self.spawned_by_self() && self.managed.is_none() && change.is_none()).await?;
+            let before = match bound {
+                Some(state) => state,
+                None => self.acquire().await?,
+            };
+            let pid = before.daemon_pid;
             let loading = before
                 .advance(ManagedChange::Begin)
                 .ok_or(WallpaperError::RendererBusy)?;
-            let client = self.probe();
-            let status = client
-                .status()
-                .await
-                .map_err(|_| WallpaperError::RendererUnconfirmed)?;
-            let outputs =
-                targets(&status.outputs, &load, false).ok_or(WallpaperError::RendererBusy)?;
+            let prepare = selection.prepare(&client, observed, before).await?;
+            if let Some(change) = change
+                && (!selection.on(change) || !change.matches(&client, before).await)
+            {
+                return Err(WallpaperError::RendererBusy);
+            }
             attempt = Some(Attempt {
                 before,
                 loading,
                 commit_sent: false,
             });
             self.managed = Some(loading);
-            let prepare = ManagedRequest::Prepare {
-                expected: before,
-                targets: outputs.clone(),
-                load: Box::new(load.clone()),
-            };
             match self
                 .client()
                 .with_timeout(WALLPAPERD_LOAD_TIMEOUT)
@@ -145,7 +193,10 @@ impl WallpaperdSession {
                 .status()
                 .await
                 .map_err(|_| WallpaperError::RendererUnconfirmed)?;
-            if targets(&status.outputs, &load, true).as_ref() != Some(&outputs) {
+            if !selection
+                .confirms(&client, displayed, &status.outputs, change)
+                .await
+            {
                 return Err(WallpaperError::RendererUnconfirmed);
             }
             // The candidate is still muted and paused. Replace event slots
@@ -173,17 +224,21 @@ impl WallpaperdSession {
         })
         .await
         .unwrap_or(Err(WallpaperError::RendererUnconfirmed));
-        if started.is_ok() {
+        // Keep the pinned, unclaimed child during a short registry race.
+        // It owns no wallpaper yet and has its own idle expiry.
+        if started.is_ok() || matches!(started, Err(WallpaperError::OutputTopologyPending)) {
             return started;
         }
         let mut outcome = started;
         if let Some(attempt) = attempt
-            && let Ok(Some(resolved)) = timeout(RECOVERY_BUDGET, self.resolve(attempt)).await
+            && let Ok(Some(resolved)) =
+                timeout(RECOVERY_BUDGET, self.resolve(attempt, selection, change)).await
         {
             outcome = resolved;
         }
         if outcome.is_err()
-            && self.active.is_none()
+            && change.is_none()
+            && !self.is_active()
             && self.managed.is_none_or(|state| state.installed.is_none())
         {
             // A never-used managed process also expires by itself. Losing
@@ -199,7 +254,12 @@ impl WallpaperdSession {
     /// An acknowledgement can be lost after either Prepare or Commit. Only
     /// accept an exact live revision after we actually sent that Commit.
     /// Abort only the candidate we reserved, including a raced Displayed.
-    async fn resolve(&mut self, attempt: Attempt) -> Option<Result<u32, WallpaperError>> {
+    async fn resolve(
+        &mut self,
+        attempt: Attempt,
+        selection: &Selection<'_>,
+        change: Option<&OutputChange>,
+    ) -> Option<Result<u32, WallpaperError>> {
         let client = self.probe();
         let mut state = client.manage(ManagedRequest::Inspect).await.ok()?;
         if state == attempt.before {
@@ -208,6 +268,15 @@ impl WallpaperdSession {
         }
         if attempt.committed(state) {
             self.managed = Some(state);
+            // A lost commit reply can straddle a hotplug or a reconnection.
+            // Re-read the actual media and current topology before success.
+            let status = client.status().await.ok()?;
+            if !selection
+                .confirms(&client, state, &status.outputs, change)
+                .await
+            {
+                return Some(Err(WallpaperError::RendererUnconfirmed));
+            }
             return Some(Ok(state.daemon_pid));
         }
         if !attempt.matches(state) {

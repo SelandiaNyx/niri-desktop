@@ -6,15 +6,76 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::super::scanner::WallpaperItem;
+use super::super::scanner::{WallpaperItem, WallpaperKind};
 use super::super::shuffle_bag::ShuffleDeck;
-use super::super::state::WallpaperStateFile;
+use super::super::state::{WallpaperPlaylistEntry, WallpaperStateFile};
 use super::filter::{
     PlaylistInterval, PlaylistOrder, PlaylistTrigger, WallpaperLibraryFilter,
     filter_wallpaper_items,
 };
 
 const FALLBACK_RNG_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// A non-empty queue is an allowlist. Missing entries cannot expand it
+/// to the entire library. Preserve old media-path entries, but resolve
+/// aliases against *all* items before applying visibility and age filters:
+/// hiding one side of an ambiguous alias must not authorize the other.
+fn curated<'a>(
+    entries: &[WallpaperPlaylistEntry],
+    library: &'a [WallpaperItem],
+    visible: &[&WallpaperItem],
+) -> Vec<&'a WallpaperItem> {
+    let mut aliases: HashMap<&str, Option<&WallpaperItem>> = HashMap::with_capacity(library.len());
+    for item in library {
+        let Some(media) = item.media_path.to_str() else {
+            // A lossy replacement character is not an exact identity.
+            aliases.insert(item.canonical_key.as_str(), None);
+            continue;
+        };
+        let key = item.canonical_key.as_str();
+        for name in std::iter::once(key).chain((key != media).then_some(media)) {
+            aliases
+                .entry(name)
+                .and_modify(|slot| {
+                    if slot.is_some_and(|old| old != item) {
+                        *slot = None;
+                    }
+                })
+                .or_insert(Some(item));
+        }
+    }
+    let eligible: HashSet<_> = visible.iter().map(|it| it.canonical_key.as_str()).collect();
+    let mut seen = HashSet::new();
+    let mut denied = HashSet::new();
+    let mut chosen = Vec::new();
+    for entry in entries {
+        let Some(&Some(item)) = aliases.get(entry.path.as_str()) else {
+            continue;
+        };
+        let key = item.canonical_key.as_str();
+        if !eligible.contains(key) || !matches!(aliases.get(key), Some(Some(_))) {
+            continue;
+        }
+        let allowed = match item.kind {
+            WallpaperKind::Video => matches!(entry.mode.as_str(), "live" | "video"),
+            WallpaperKind::Image => matches!(entry.mode.as_str(), "preview" | "image"),
+            // Older Studio builds wrote "live" for every non-image.
+            // These projects are rendered solely as static previews.
+            WallpaperKind::Scene | WallpaperKind::Web => {
+                item.preview_path.is_some()
+                    && matches!(entry.mode.as_str(), "preview" | "image" | "live")
+            }
+        };
+        if !allowed {
+            // Even two distinct aliases may specify conflicting modes.
+            denied.insert(key);
+        } else if seen.insert(key) {
+            chosen.push(item);
+        }
+    }
+    chosen.retain(|item| !denied.contains(item.canonical_key.as_str()));
+    chosen
+}
 
 /// Pure stateful playlist selector & timer coordinator isolated from process/IPC state.
 pub(crate) struct PlaylistScheduler {
@@ -55,36 +116,7 @@ impl PlaylistScheduler {
         let candidates = if state.playlist.items.is_empty() {
             filtered
         } else {
-            // Index filtered items once by canonical key and media path (`O(N + P)` lookup).
-            let mut by_key: HashMap<&str, &'a WallpaperItem> =
-                HashMap::with_capacity(filtered.len());
-            let mut by_media: HashMap<std::borrow::Cow<'a, str>, &'a WallpaperItem> =
-                HashMap::with_capacity(filtered.len());
-            for &item in &filtered {
-                by_key.entry(item.canonical_key.as_str()).or_insert(item);
-                by_media
-                    .entry(item.media_path.to_string_lossy())
-                    .or_insert(item);
-            }
-
-            let mut curated = Vec::with_capacity(state.playlist.items.len());
-            let mut seen_keys = HashSet::with_capacity(state.playlist.items.len());
-            for entry in &state.playlist.items {
-                let found = by_key
-                    .get(entry.path.as_str())
-                    .copied()
-                    .or_else(|| by_media.get(entry.path.as_str()).copied());
-                if let Some(item) = found
-                    && seen_keys.insert(item.canonical_key.as_str())
-                {
-                    curated.push(item);
-                }
-            }
-            if curated.is_empty() {
-                filtered
-            } else {
-                curated
-            }
+            curated(&state.playlist.items, library, &filtered)
         };
         if candidates.is_empty() {
             return None;
@@ -100,7 +132,7 @@ impl PlaylistScheduler {
             .map(|s| s.path.as_str())
             .unwrap_or("");
         let cur_pos = candidates.iter().position(|c| {
-            c.canonical_key == current_path || c.media_path.to_string_lossy() == current_path
+            c.canonical_key == current_path || c.media_path.to_str() == Some(current_path)
         });
 
         let order = PlaylistOrder::from_legacy(&state.playlist.order);
@@ -156,6 +188,28 @@ impl PlaylistScheduler {
         Some(chosen)
     }
 
+    /// Start the interval once and check readiness without consuming a
+    /// step. The worker can now defer a full document read until the actual
+    /// deadline. Rechecking at the same timestamp is side-effect free.
+    pub(crate) fn timer_due(
+        &mut self,
+        state: &WallpaperStateFile,
+        playing_video_renderer: bool,
+        now_ms: u64,
+    ) -> bool {
+        if !state.playlist.enabled
+            || (state.playlist.trigger_mode() == PlaylistTrigger::Finished && playing_video_renderer)
+        {
+            return false;
+        }
+        if self.last_step_ms == 0 {
+            self.last_step_ms = now_ms;
+            return false;
+        }
+        let interval = PlaylistInterval::from_minutes(state.playlist.minutes);
+        now_ms.saturating_sub(self.last_step_ms) >= interval.duration_ms()
+    }
+
     pub(crate) fn poll_playlist_due<'a>(
         &mut self,
         state: &WallpaperStateFile,
@@ -165,18 +219,7 @@ impl PlaylistScheduler {
         library: &'a [WallpaperItem],
         filter: &WallpaperLibraryFilter,
     ) -> Option<&'a WallpaperItem> {
-        if !state.playlist.enabled || effectively_paused {
-            return None;
-        }
-        if state.playlist.trigger_mode() == PlaylistTrigger::Finished && playing_video_renderer {
-            return None;
-        }
-        let interval = PlaylistInterval::from_minutes(state.playlist.minutes);
-        if self.last_step_ms == 0 {
-            self.last_step_ms = now_ms;
-            return None;
-        }
-        if now_ms.saturating_sub(self.last_step_ms) < interval.duration_ms() {
+        if effectively_paused || !self.timer_due(state, playing_video_renderer, now_ms) {
             return None;
         }
         self.last_step_ms = now_ms;

@@ -150,6 +150,7 @@ fn view_state_stepping_reset_labels_and_from_args_behave_deterministically() {
     assert_eq!(PinViewState::new(0.855, 1.0).opacity_label(), "86%");
 
     let args_default = PinArgs {
+        copy_text: true,
         file: PathBuf::from("shot.png"),
         opacity_milli: None,
         scale_milli: None,
@@ -158,6 +159,7 @@ fn view_state_stepping_reset_labels_and_from_args_behave_deterministically() {
     assert_eq!(PinViewState::from_args(&args_default), PinViewState::default());
 
     let args_clamped = PinArgs {
+        copy_text: true,
         file: PathBuf::from("shot.png"),
         opacity_milli: Some(0),
         scale_milli: Some(u16::MAX),
@@ -463,6 +465,7 @@ fn sanitize_and_title_handle_astral_utf8_exact_limits_and_unicode_digits() {
 
     // Exact valid milli-value roundtrip in PinViewState::from_args.
     let args_mid = PinArgs {
+        copy_text: true,
         file: PathBuf::from("mid.png"),
         opacity_milli: Some(500),
         scale_milli: Some(1250),

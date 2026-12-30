@@ -204,6 +204,9 @@ pub(super) async fn run_backend_worker(
                 }
             }
             _ = wp_health_ticker.tick(), if !ephemeral => {
+                if rt.wallpaper.awaiting_topology() {
+                    rt.telemetry.refresh_wallpaper_outputs().await;
+                }
                 let env = rt.telemetry.wallpaper_env(rt.audio_disp.audio(), rt.audio_disp.latest_snap());
                 rt.wallpaper.on_health_tick(&env).await;
             }
@@ -225,6 +228,8 @@ pub(super) async fn run_backend_worker(
                 if updated {
                     let env = rt.telemetry.wallpaper_env(rt.audio_disp.audio(), rt.audio_disp.latest_snap());
                     rt.wallpaper.sync_on_outputs_changed(dims_changed, &env).await;
+                } else if !ephemeral {
+                    rt.wallpaper.topology_changed();
                 }
             }
             Ok(()) = rt.telemetry.performance_rx.changed(), if !ephemeral => {

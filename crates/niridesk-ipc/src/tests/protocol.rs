@@ -4,6 +4,7 @@
 use crate::*;
 
 mod probe;
+mod reviewed_media;
 mod scenes;
 
 const CANONICAL_BIDI_CHARS: [char; 17] = [
@@ -111,6 +112,8 @@ fn sample_requests() -> Vec<DaemonRequest> {
         DaemonRequest::ReloadPerformancePolicy,
         DaemonRequest::ReloadRailLayout,
         DaemonRequest::ReloadRailLayoutReviewed { revision: [42; 32] },
+        DaemonRequest::WallpaperReviewed { revision: [7; 32], intent: protocol::WallpaperIntent::Choose { path: "test.mp4".into() } },
+        DaemonRequest::WallpaperReviewed { revision: [8; 32], intent: protocol::WallpaperIntent::Apply },
         DaemonRequest::RailPlacement { revision: [57; 32], apply: false },
         DaemonRequest::RailPlacement { revision: [57; 32], apply: true },
         DaemonRequest::RecordColorSwatch {
@@ -369,6 +372,10 @@ fn roundtrip_every_variant_bincode_and_json() {
             DaemonResponse::StateSnapshot(Box::new(snapshot.clone())),
             DaemonResponse::RailPlacement(protocol::RailPlacementStatus::Fallback),
             DaemonResponse::RailLayoutLoaded {revision:[42;32]},
+            DaemonResponse::WallpaperApplied {
+                requested: [3;32], current: [4;32],
+                presentation: protocol::WallpaperPresentation::Independent { active: 2, offline: 1 },
+            },
             DaemonResponse::MonkeyReport(MonkeyProbeReport {
                 ok: true,
                 rss_kib: 18_432,

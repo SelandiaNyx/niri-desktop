@@ -395,10 +395,7 @@ fn backend_command_redaction_boundary_values_and_shutdown_channel() {
         BackendCommand::StepWorkspace(i8::MIN),
         BackendCommand::StepWorkspace(i8::MAX),
         BackendCommand::SetOveramp(true),
-        BackendCommand::SetNightLight {
-            enabled: true,
-            kelvin: u32::MAX,
-        },
+        BackendCommand::SetNightLight { enabled: true, kelvin: u32::MAX },
         BackendCommand::MprisSeek {
             bus_name: None,
             position_us: i64::MIN,
@@ -408,13 +405,14 @@ fn backend_command_redaction_boundary_values_and_shutdown_channel() {
             offset_us: i64::MAX,
         },
         BackendCommand::TrayScroll {
-            registered_id: "tray-1".to_string(),
+            target: crate::state::TrayDestination {
+                address: ":1.2/Tray".into(),
+                bus_name: "org.example.Tray".into(),
+            },
             delta: i32::MIN,
             orientation: SniScrollOrientation::Vertical,
         },
-        BackendCommand::CancelPolkit {
-            cookie: "ck-cancel".to_string(),
-        },
+        BackendCommand::CancelPolkit { cookie: "ck-cancel".to_string() },
         BackendCommand::Performance(super::PerformanceRequest::new(
             super::PerformanceOp::Set(PerfMode::Performance, Some(false)), None, true,
         )),

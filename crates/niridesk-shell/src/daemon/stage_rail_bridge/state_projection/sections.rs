@@ -2,8 +2,8 @@
 //! SNI tray metadata, and active screencast labels inside [`StageRailState`].
 //!
 //! Strictly emits metadata (zero raw pixel arrays), enforces IPC slice caps, and routes
-//! all display labels through [`sanitize_projected_text`] and identifiers through
-//! [`sanitize_projected_id`].
+//! display labels through [`sanitize_projected_text`]. Stage tray keys are already bounded
+//! by the Shell and must never be reconstructed from a truncated service address.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -199,6 +199,9 @@ pub(super) fn project_tray(model: &ShellModel) -> (Vec<StageRailTrayItem>, u16) 
         if tray_items.len() >= MAX_STAGE_RAIL_TRAY_ITEMS {
             continue;
         }
+        let Some(item_id) = model.stage_tray_key(item) else {
+            continue;
+        };
         let text_only = is_text_only_tray_item(item);
         let raw_label = if text_only {
             item.label.as_deref().unwrap_or("").to_string()
@@ -218,7 +221,7 @@ pub(super) fn project_tray(model: &ShellModel) -> (Vec<StageRailTrayItem>, u16) 
             compute_tray_icon_hash(item)
         };
         tray_items.push(StageRailTrayItem {
-            item_id: sanitize_projected_id(&item.registered_id, 128),
+            item_id: item_id.to_owned(),
             label: sanitize_projected_text(&raw_label, 48),
             has_menu: item.menu_path.is_some() || item.item_is_menu,
             icon_hash,

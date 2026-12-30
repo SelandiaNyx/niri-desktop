@@ -4,6 +4,8 @@
 //!
 //! ## Submodules
 //! - `session_proxies`: thin `stage_*` / `wallpaperd_*` session delegation and lifecycle polling.
+//! - `layouts`: one confirmed transaction for all independently configured
+//!   displays and read-only recovery information for hotplug.
 //! - `dispatch`: per-output wallpaper dispatch (`NativeStage`, `NativeWallpaperd`, GTK4 crossfade,
 //!   static preview fallback) and live display propagation preserving gaming smart-mute state.
 //! - `policies_sync`: manual/lock/smart pause sync (strictly honoring `screen_locked`), PipeWire
@@ -16,8 +18,12 @@
 //!   subprocess fallbacks (`mpvpaper` / `linux-wallpaperengine` retired in Wave C-1).
 
 mod dispatch;
+mod layouts;
 mod policies_sync;
+mod preferences;
 mod session_proxies;
+
+pub use layouts::{RuntimeLayout, RuntimeOutput};
 
 #[cfg(test)]
 use std::fs;
@@ -28,7 +34,7 @@ use serde::{Deserialize, Serialize};
 use super::WallpaperError;
 use super::policies::PlaylistScheduler;
 use super::stage_client::StageSession;
-use super::state::{WallpaperSelectionEntry, WallpaperStateFile};
+use super::state::{WallpaperDocument, WallpaperSelectionEntry, WallpaperStateFile};
 use super::wallpaperd_client::WallpaperdSession;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,7 +91,8 @@ pub(crate) fn first_connected_drm_output_in(drm_dir: &Path) -> Option<String> {
     candidates.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (connector, status_path) in candidates {
-        if let Ok(status) = crate::fs_safe::read_string_bounded_strict(&status_path, 64 * 1024, false)
+        if let Ok(status) =
+            crate::fs_safe::read_string_bounded_strict(&status_path, 64 * 1024, false)
             && status.trim().eq_ignore_ascii_case("connected")
         {
             return Some(connector);
@@ -98,6 +105,7 @@ pub(crate) fn first_connected_drm_output_in(drm_dir: &Path) -> Option<String> {
 /// NDJSON IPC, smart pause/resume on fullscreen/gaming/lock, smart audio mute, and playlist rotation.
 pub struct WallpaperBackendController {
     state_path: PathBuf,
+    reviewed: Option<WallpaperDocument>,
     pub(crate) state: WallpaperStateFile,
     pub(crate) stage: StageSession,
     pub(crate) wallpaperd: WallpaperdSession,
@@ -105,6 +113,7 @@ pub struct WallpaperBackendController {
     pub(super) effective_muted: bool,
     pub(super) smart_auto_muted: bool,
     pub(crate) scheduler: PlaylistScheduler,
+    layouts: layouts::Session,
 }
 
 impl WallpaperBackendController {
@@ -112,6 +121,7 @@ impl WallpaperBackendController {
         let effective_muted = state.audio.muted;
         Self {
             state_path: state_path.into(),
+            reviewed: None,
             state,
             stage: StageSession::new(),
             wallpaperd: WallpaperdSession::new(),
@@ -119,13 +129,17 @@ impl WallpaperBackendController {
             effective_muted,
             smart_auto_muted: false,
             scheduler: PlaylistScheduler::new(),
+            layouts: layouts::Session::default(),
         }
     }
 
     pub fn from_default_state() -> Self {
         let path = WallpaperStateFile::default_path();
-        let state = WallpaperStateFile::load_from(&path).unwrap_or_default();
-        Self::new(path, state)
+        let mut controller = Self::new(&path, WallpaperStateFile::default());
+        if let Ok(document) = WallpaperDocument::open(&path) {
+            let _ = controller.adopt_preferences(document);
+        }
+        controller
     }
 
     pub fn state(&self) -> &WallpaperStateFile {
@@ -136,19 +150,14 @@ impl WallpaperBackendController {
         &mut self.state
     }
 
-    pub fn save_state(&self) -> Result<(), WallpaperError> {
-        self.state.save_to(&self.state_path)
-    }
-
+    /// Track the confirmed renderer independently. Only a new user choice
+    /// or playlist step can publish a selection. Replays never rewrite it.
     pub(super) fn record_selection(&mut self, path: String, mode: &str, preview: Option<&Path>) {
         self.state.selection = Some(WallpaperSelectionEntry {
             path,
             mode: mode.to_string(),
             fallback: preview.map(|p| p.to_string_lossy().into_owned()),
         });
-        if let Err(err) = self.save_state() {
-            tracing::warn!(?err, path = %self.state_path.display(), "failed persisting wallpaper selection");
-        }
     }
 
     /// Effective mute flag sent during live display updates — preserves `smart_auto_muted`

@@ -20,7 +20,7 @@ use crate::domains::wallpapers::{
     WallpaperDomainShared, build_fit_slider_card, build_toggle_subcard, sync_audio_mute_visual,
 };
 use crate::domains::{build_group_label, build_list, build_list_row, build_segmented, set_pointer};
-use crate::runtime::StudioInitialData;
+use crate::domains::wallpapers::WallpaperSeed;
 
 /// Widget handles exposed to `wiring.rs` after building the card body.
 pub(super) struct SceneEngineControls {
@@ -40,9 +40,9 @@ pub(super) struct SceneEngineControls {
 /// host container into `scene_body`.
 pub(super) fn build_scene_engine_controls(
     scene_body: &gtk4::Box,
-    initial: &StudioInitialData,
+    initial: &WallpaperSeed,
     shared: &WallpaperDomainShared,
-    persist_scene_and_sync: &Rc<dyn Fn(u64)>,
+    persist_scene_and_sync: &Rc<dyn Fn()>,
     loc: UiLocale,
 ) -> SceneEngineControls {
     let init_eng = initial.wallpaper_state.engine.clone();
@@ -78,7 +78,7 @@ pub(super) fn build_scene_engine_controls(
         let sync_fn = Rc::clone(persist_scene_and_sync);
         build_segmented(&layer_opts, init_layer_is_bottom, move |is_bottom| {
             st_ref.borrow_mut().engine.layer = layer_name_from_bottom(is_bottom).to_string();
-            sync_fn(0);
+            sync_fn();
         })
     };
     layer_seg.set_sensitive(shared.backends.has_video_backend());
@@ -103,7 +103,7 @@ pub(super) fn build_scene_engine_controls(
         let sync_fn = Rc::clone(persist_scene_and_sync);
         build_segmented(&fps_opts, init_eng.fps, move |target_fps| {
             st_ref.borrow_mut().engine.fps = target_fps;
-            sync_fn(0);
+            sync_fn();
         })
     };
     fps_seg.container.add_css_class("nd-tabular");

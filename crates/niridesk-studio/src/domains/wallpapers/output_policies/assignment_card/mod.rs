@@ -1,12 +1,11 @@
 //! Per-display wallpaper & fit assignment card (`"wallpapers-output-assign"`).
 //!
 //! Decomposed into cohesive submodules:
-//! - `copy_and_sanitize`: Bidi/control-safe display sanitization, output/path validation, finite
-//!   float clamping, and single-language toast error formatters.
+//! - `copy_and_sanitize`: Bidi/control-safe display sanitization, output/path validation
+//!   and single-language toast error formatters.
 //! - `weak_widgets`: [`glib::WeakRef`] widget bundle preventing GTK reference cycles across rebuilds
 //!   and button/hook closures.
-//! - `persist`: shared `wallpaper.json` persistence, validated `wallpaperd` IPC builders, and
-//!   per-output [`PersistOutputFn`].
+//! - `persist`: validate connector identities and mark the shared draft.
 //! - `actions`: `Sync All Displays`, `Independent Shuffle`, and live Niri `Refresh Displays`.
 //! - `tests`: pure offline unit tests for sanitization, copy purity, and backend validation.
 //!
@@ -43,7 +42,7 @@ use self::actions::{
     wire_sync_all_button,
 };
 use self::copy_and_sanitize::{
-    ASSIGNMENT_LOG_TOKEN_MAX_CHARS, is_safe_output_name, sanitize_assignment_display_text,
+    is_safe_output_name, sanitize_assignment_display_text,
 };
 use self::persist::build_persist_outputs_fn;
 use self::weak_widgets::{WeakAssignmentWidgets, invoke_rebuild};
@@ -51,14 +50,15 @@ use crate::domains::{
     DomainCoordinator, build_list, build_section_card, clear_box_children, make_pill_button,
     set_badge_state,
 };
-use crate::runtime::{StudioInitialData, StudioRuntime};
+use crate::runtime::StudioRuntime;
+use crate::domains::wallpapers::WallpaperSeed;
 
 /// Maximum visible scalar values for per-display wallpaper dropdown labels.
 const DROPDOWN_TITLE_MAX_CHARS: usize = 160;
 
 pub(in crate::domains::wallpapers) fn build_output_assignment_card(
     runtime: &StudioRuntime,
-    initial: &StudioInitialData,
+    initial: &WallpaperSeed,
     coord: &DomainCoordinator,
     shared: &WallpaperDomainShared,
     loc: UiLocale,
@@ -108,17 +108,7 @@ pub(in crate::domains::wallpapers) fn build_output_assignment_card(
     let outputs_list_box = build_list();
     out_body.append(&outputs_list_box);
 
-    let safe_initial_outputs: Vec<NiriOutput> = initial
-        .niri_outputs
-        .iter()
-        .filter(|o| is_safe_output_name(&o.name))
-        .cloned()
-        .map(|mut o| {
-            o.make = sanitize_assignment_display_text(&o.make, ASSIGNMENT_LOG_TOKEN_MAX_CHARS);
-            o.model = sanitize_assignment_display_text(&o.model, ASSIGNMENT_LOG_TOKEN_MAX_CHARS);
-            o
-        })
-        .collect();
+    let safe_initial_outputs = persist::checked_outputs(initial.niri_outputs.clone()).unwrap_or_default();
     let safe_primary = initial
         .primary_output_name
         .clone()
@@ -128,7 +118,7 @@ pub(in crate::domains::wallpapers) fn build_output_assignment_card(
     ));
     let primary_name: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(safe_primary));
 
-    let persist_outputs = build_persist_outputs_fn(runtime, shared, &primary_name, coord, loc);
+    let persist_outputs = build_persist_outputs_fn(shared, coord, loc);
 
     let rebuild_slot: RebuildFnSlot = Rc::new(RefCell::new(None));
     let weak_slot = Rc::downgrade(&rebuild_slot);
@@ -171,6 +161,9 @@ pub(in crate::domains::wallpapers) fn build_output_assignment_card(
                 )
             };
 
+            // Keep the exact set shown in the editor. Applying can only
+            // target this topology, regardless of a later focus change.
+            sh.observe_outputs(&outs);
             let has_multi_displays = outs.len() >= 2;
             w.sync_all_btn.set_sensitive(has_multi_displays);
             w.sync_all_btn
@@ -193,12 +186,14 @@ pub(in crate::domains::wallpapers) fn build_output_assignment_card(
                 w.banner_lbl.set_text(banner_txt);
             }
 
-            if outs.is_empty() {
-                return;
-            }
+            append_offline(&w.outputs_list_box, &outs, &sh, &slot_ref, loc);
+            if outs.is_empty() { return; }
 
+            let eligible: Vec<_> = lib_items.into_iter().filter(|item|
+                matches!(item.kind, niridesk_sys::WallpaperKind::Image | niridesk_sys::WallpaperKind::Video)
+            ).collect();
             let mut catalog_choices = build_dropdown_wallpaper_choices(
-                &lib_items,
+                &eligible,
                 &wp_outputs,
                 global_sel.as_ref(),
                 cur_gal_sel.as_deref(),
@@ -273,4 +268,43 @@ pub(in crate::domains::wallpapers) fn build_output_assignment_card(
     wire_refresh_displays_button(&refresh_btn, &action_ctx);
 
     out_card
+}
+
+/// Offline pins still suppress global rotation. Keep them visible and
+/// removable without naming a replacement connector or requiring hotplug.
+fn append_offline(
+    list: &gtk4::Box,
+    outputs: &[NiriOutput],
+    shared: &WallpaperDomainShared,
+    slot: &super::output_row::WeakRebuildFnSlot,
+    loc: UiLocale,
+) {
+    let state = shared.wp_state.borrow();
+    let pins: Vec<_> = state.outputs.iter().filter(|(name, rule)|
+        !rule.is_empty() && !outputs.iter().any(|out| &out.name == *name))
+        .map(|(name,_)| name.clone()).collect();
+    drop(state);
+    for name in pins {
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let safe = sanitize_assignment_display_text(&name, 96);
+        let label = gtk4::Label::new(Some(&safe));
+        label.add_css_class("nd-user-content");
+        label.set_xalign(0.0);
+        label.set_hexpand(true);
+        label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        row.set_widget_name("wp-offline-display");
+        row.append(&label);
+        row.append(&gtk4::Label::new(Some(tr(loc,"未连接","Offline"))));
+        let reset = make_pill_button(tr(loc, "恢复全局","Follow Global"),false);
+        let sh = shared.clone();
+        let slot = slot.clone();
+        reset.connect_clicked(move |_| {
+            if sh.current_editor() && sh.wp_state.borrow_mut().clear_output_override(&name) {
+                sh.changed(super::super::Change::Layout);
+                invoke_rebuild(&slot);
+            }
+        });
+        row.append(&reset);
+        list.append(&row);
+    }
 }

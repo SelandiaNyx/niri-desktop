@@ -69,6 +69,7 @@ fn make_session_state(
         pending_text_anchor: None,
         enter_annotate_after_select: true,
         ocr_on_select: false,
+        copy_text_after_scan: true,
         qr_on_select: false,
         pin_on_finish: false,
         copy_on_finish: true,

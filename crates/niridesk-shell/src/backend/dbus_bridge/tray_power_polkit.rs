@@ -4,9 +4,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use niridesk_sys::{SniItemClient, authenticate_polkit_cookie};
+use niridesk_sys::authenticate_polkit_cookie;
 
-use super::{DbusBridge, SNI_ACTION_TIMEOUT};
+use super::DbusBridge;
+use super::tray_menu::{MenuAction, spawn_item_action, spawn_menu_action};
 use crate::backend::launchers::SessionLockerHandle;
 use crate::state::{BackendCommand, PowerActionKind, SecretBytes, UiEvent};
 
@@ -18,107 +19,29 @@ impl DbusBridge {
         };
         let c = conn.clone();
         match cmd {
-            BackendCommand::TrayActivate {
-                registered_id,
-                x,
-                y,
-            } => {
-                spawn_sni_item_action(c, registered_id, move |client| async move {
-                    let _ =
-                        tokio::time::timeout(SNI_ACTION_TIMEOUT, client.activate(x, y)).await;
+            BackendCommand::TrayActivate { target, x, y } => {
+                spawn_item_action(c, target, move |item| async move {
+                    let _ = item.activate(x, y).await;
                 });
             }
-            BackendCommand::TraySecondaryActivate {
-                registered_id,
-                x,
-                y,
-            } => {
-                spawn_sni_item_action(c, registered_id, move |client| async move {
-                    let _ = tokio::time::timeout(
-                        SNI_ACTION_TIMEOUT,
-                        client.secondary_activate(x, y),
-                    )
-                    .await;
+            BackendCommand::TraySecondaryActivate { target, x, y } => {
+                spawn_item_action(c, target, move |item| async move {
+                    let _ = item.secondary_activate(x, y).await;
                 });
             }
-            BackendCommand::TrayContextMenu {
-                registered_id,
-                x,
-                y,
-            } => {
-                spawn_sni_item_action(c, registered_id, move |client| async move {
-                    let _ =
-                        tokio::time::timeout(SNI_ACTION_TIMEOUT, client.context_menu(x, y)).await;
+            BackendCommand::TrayScroll { target, delta, orientation } => {
+                spawn_item_action(c, target, move |item| async move {
+                    let _ = item.scroll(delta, orientation).await;
                 });
             }
-            BackendCommand::TrayScroll {
-                registered_id,
-                delta,
-                orientation,
-            } => {
-                spawn_sni_item_action(c, registered_id, move |client| async move {
-                    let _ = tokio::time::timeout(
-                        SNI_ACTION_TIMEOUT,
-                        client.scroll(delta, orientation),
-                    )
-                    .await;
-                });
+            BackendCommand::TrayContextMenu { request } => {
+                spawn_menu_action(c, request, MenuAction::Context);
             }
-            BackendCommand::TrayFetchMenu {
-                registered_id,
-                menu_path,
-                x,
-                y,
-            } => {
-                let ui_m = self.ui_tx.clone();
-                tokio::spawn(async move {
-                    if let Ok(client) = SniItemClient::from_registered_id(c, &registered_id) {
-                        let fetched = match client.menu_client(&menu_path) {
-                            Ok(menu_client) => tokio::time::timeout(
-                                SNI_ACTION_TIMEOUT,
-                                menu_client.fetch_full_menu(),
-                            )
-                            .await
-                            .ok()
-                            .and_then(Result::ok),
-                            Err(_) => None,
-                        };
-                        if let Some((_rev, root)) = fetched
-                            && !root.children.is_empty()
-                        {
-                            let _ = ui_m.send(UiEvent::TrayMenuFetched {
-                                registered_id,
-                                menu_path,
-                                root,
-                            });
-                        } else {
-                            // Fallback to native SNI `ContextMenu(x, y)` for Qt/Electron/Wine apps
-                            // whose DBusMenu endpoint errors, times out, or returns an empty root.
-                            let _ = tokio::time::timeout(
-                                SNI_ACTION_TIMEOUT,
-                                client.context_menu(x, y),
-                            )
-                            .await;
-                        }
-                    }
-                });
+            BackendCommand::TrayFetchMenu { request } => {
+                spawn_menu_action(c, request, MenuAction::Fetch(self.ui_tx.clone()));
             }
-            BackendCommand::TrayMenuClick {
-                registered_id,
-                menu_path,
-                item_id,
-            } => {
-                tokio::spawn(async move {
-                    if let Ok(client) = SniItemClient::from_registered_id(c, &registered_id)
-                        && let Ok(menu_client) = client.menu_client(&menu_path)
-                    {
-                        let _ = tokio::time::timeout(
-                            SNI_ACTION_TIMEOUT,
-                            menu_client.click_item(item_id),
-                        )
-                        .await;
-                    }
-                });
+            BackendCommand::TrayMenuClick { request, item_id } => {
+                spawn_menu_action(c, request, MenuAction::Click(item_id));
             }
             _ => {}
         }
@@ -218,16 +141,4 @@ impl DbusBridge {
             });
         }
     }
-}
-
-fn spawn_sni_item_action<F, Fut>(conn: zbus::Connection, registered_id: String, op: F)
-where
-    F: FnOnce(SniItemClient) -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = ()> + Send + 'static,
-{
-    tokio::spawn(async move {
-        if let Ok(client) = SniItemClient::from_registered_id(conn, &registered_id) {
-            op(client).await;
-        }
-    });
 }

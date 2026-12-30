@@ -7,22 +7,21 @@
 
 mod gaming;
 use std::rc::Rc;
-use std::sync::Arc;
-use std::time::Duration;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
-use niridesk_ipc::{DaemonRequest, IpcClient, UiLocale};
-use niridesk_sys::WallpaperdClient;
+use niridesk_ipc::UiLocale;
+use crate::domains::wallpapers::Change;
 
 use super::super::{WallpaperDomainShared, build_toggle_subcard};
 use super::helpers::sync_policy_status_badge;
 use crate::domains::{DomainCoordinator, build_list, build_section_card};
-use crate::runtime::{StudioInitialData, StudioRuntime};
+use crate::runtime::StudioRuntime;
+use crate::domains::wallpapers::WallpaperSeed;
 
 pub(in crate::domains::wallpapers) fn build_smart_policies_card(
     runtime: &StudioRuntime,
-    initial: &StudioInitialData,
+    initial: &WallpaperSeed,
     coord: &DomainCoordinator,
     shared: &WallpaperDomainShared,
     loc: UiLocale,
@@ -98,7 +97,7 @@ pub(in crate::domains::wallpapers) fn build_smart_policies_card(
             "切换至游戏性能档且游戏窗口全屏运行时自动冻结壁纸渲染，将显卡算力让给游戏。",
             "Pause dynamic wallpaper rendering when running fullscreen in Gaming performance mode.",
         ),
-        initial.user_state.performance.gaming_pause_wallpaper,
+        initial.gaming_pause_wallpaper,
     );
     let (gm_card, gm_sw) = build_toggle_subcard(
         tr(
@@ -111,7 +110,7 @@ pub(in crate::domains::wallpapers) fn build_smart_policies_card(
             "进入游戏性能档时强制静音所有视频与动态场景壁纸音频，避免背景杂音干扰。",
             "Force wallpaper audio mute while Gaming performance mode is active.",
         ),
-        initial.user_state.performance.gaming_mute_wallpaper,
+        initial.gaming_mute_wallpaper,
     );
 
     policies_list.append(&manual_card);
@@ -139,30 +138,7 @@ pub(in crate::domains::wallpapers) fn build_smart_policies_card(
             if rt.read_only_mode {
                 return;
             }
-            let ctrl = Arc::clone(&rt.wallpaper_ctrl);
-            let sock = rt.socket_path.clone();
-            rt.tokio_rt.spawn(async move {
-                let wd_sock = {
-                    let mut guard = ctrl.lock().await;
-                    guard.state_mut().manual_paused = manual_p;
-                    guard.state_mut().engine.pause_fullscreen = pause_fs;
-                    guard.state_mut().engine.auto_mute = auto_m;
-                    if let Err(err) = guard.save_state() {
-                        tracing::warn!(%err, "failed saving smart wallpaper policy state");
-                    }
-                    guard.wallpaperd_socket_path().to_path_buf()
-                };
-                let client =
-                    WallpaperdClient::new(&wd_sock).with_timeout(Duration::from_millis(500));
-                if client.ping().await.is_ok() {
-                    let _ = client.set_paused(manual_p, None).await;
-                }
-                let _ = tokio::time::timeout(
-                    Duration::from_millis(800),
-                    IpcClient::send_oneshot(&sock, DaemonRequest::WallpaperReloadDisplay),
-                )
-                .await;
-            });
+            sh.changed(Change::Live);
         })
     };
 

@@ -4,34 +4,36 @@
 //!   - [`RecordArgs`], [`RecordCheckReport`], and [`RecordReport`] CLI/JSON contracts.
 //!   - Signal-safe `SIGINT`/`SIGTERM` stop handling via `AtomicBool` so MP4 containers finalize
 //!     cleanly with `-movflags +faststart`.
-//!   - FPS-paced `zwlr_screencopy_manager_v1` -> `ffmpeg` (`VA-API` / `NVENC` / `libx264`)
+//!   - FPS-paced Wayland or authorized PipeWire frames to `ffmpeg` (`VA-API` / `NVENC` / `libx264`)
 //!     capture loop plus `--check [--json]` diagnostic probing.
 //! - **Explicitly does NOT own**: Encoder discovery (`encoder/`), XDG Desktop Portal handshake
 //!   (`portal.rs`), or Studio UI panels.
 //! - **Safety & fault-isolation boundaries**: Signal handler performs strictly one async-signal-safe
 //!   `AtomicBool::store`; child `ffmpeg` stdin is closed cleanly before `wait()` so MP4 headers
-//!   are never truncated.
+//!   can be validated before publishing the first and only public link.
 
 pub mod encoder;
+mod movie;
+mod pipewire;
 pub mod portal;
+mod preflight;
+mod signals;
+mod source;
+mod transport;
 
+use signals::STOP;
+
+use niridesk_fs::transaction::PendingStream;
 use std::env;
 use std::ffi::OsStr;
-use std::fs;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use niridesk_wayland::ScreencopyClient;
 use serde::{Deserialize, Serialize};
 
-use encoder::{MAX_FFMPEG_STDERR_BYTES, drain_stream_tail_bounded, wait_child_bounded};
 pub use encoder::{
     EncoderSelection, FfmpegRecordSpec, HardwareEncoderBackend, RecordCodecArg, RecordTargetArg,
     build_ffmpeg_record_args, discover_primary_render_node, discover_render_node_in,
@@ -44,30 +46,6 @@ pub use portal::{
 };
 
 use crate::error::CaptureError;
-use crate::niri_snap::{SnapSolver, SnapTargetKind};
-use crate::output::default_screenshots_dir;
-
-static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
-
-extern "C" fn handle_stop_signal(_sig: libc::c_int) {
-    // Async-signal-safe: only performs a relaxed atomic boolean store.
-    STOP_REQUESTED.store(true, Ordering::Relaxed);
-}
-
-fn install_stop_signal_handlers() {
-    STOP_REQUESTED.store(false, Ordering::Relaxed);
-    // SAFETY: `handle_stop_signal` is an `extern "C"` function that performs only a single
-    // async-signal-safe `AtomicBool::store` without allocating, locking, or touching errno.
-    unsafe {
-        let mut sa: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = handle_stop_signal as *const () as usize;
-        libc::sigemptyset(&mut sa.sa_mask);
-        sa.sa_flags = 0;
-        let _ = libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
-        let _ = libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
-    }
-}
-
 /// Parsed CLI options for `niridesk-capture record`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordArgs {
@@ -78,6 +56,8 @@ pub struct RecordArgs {
     pub include_microphone: bool,
     pub output: Option<PathBuf>,
     pub show_cursor: bool,
+    /// Supervised launches carry the reviewed device and inode explicitly.
+    pub reviewed_parent: Option<(u64, u64)>,
     pub check: bool,
     pub json: bool,
 }
@@ -92,6 +72,7 @@ impl Default for RecordArgs {
             include_microphone: false,
             output: None,
             show_cursor: true,
+            reviewed_parent: None,
             check: false,
             json: false,
         }
@@ -102,12 +83,21 @@ impl Default for RecordArgs {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordCheckReport {
     pub ffmpeg_available: bool,
+    /// A build-time candidate exists. Only a real capture verifies hardware.
+    #[serde(default)]
+    pub encoder_available: bool,
     pub backend: String,
     pub ffmpeg_encoder: String,
     pub render_node: Option<PathBuf>,
     pub driver: Option<String>,
     pub requested_codec: RecordCodecArg,
     pub portal_screencast_available: bool,
+    #[serde(default)]
+    pub portal_recording_available: bool,
+    #[serde(default)]
+    pub portal_window_available: bool,
+    #[serde(default)]
+    pub available_source_types: u32,
 }
 
 /// Completion report emitted by `niridesk-capture record` after stopping.
@@ -119,10 +109,11 @@ pub struct RecordReport {
     pub frames_written: u64,
     pub duration_ms: u64,
     pub file_size_bytes: u64,
+    pub file_device: u64,
+    pub file_inode: u64,
+    pub file_modified: (i64, i64),
+    pub file_changed: (i64, i64),
 }
-
-/// Minimal safe `PATH` assigned to `ffmpeg` after `env_clear()`.
-const SANITIZED_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 /// Minimal runtime environment keys forwarded to `ffmpeg` after `env_clear()` so VA-API, NVENC,
 /// PulseAudio, and PipeWire keep working without inheriting `LD_*`, `BASH_ENV`, or `FFREPORT`.
@@ -148,12 +139,16 @@ fn is_safe_env_value(val: &OsStr) -> bool {
     let bytes = val.as_bytes();
     !bytes.is_empty()
         && !bytes.iter().any(|&b| b < 0x20 || b == 0x7f)
-        && val.to_str().is_none_or(|s| !s.chars().any(char::is_control))
+        && val
+            .to_str()
+            .is_none_or(|s| !s.chars().any(char::is_control))
 }
 
 /// Reject raw `.` / `..` path segments without `Path::components()` normalizing internal `CurDir`.
 fn has_dot_segment(bytes: &[u8]) -> bool {
-    bytes.split(|&b| b == b'/').any(|seg| seg == b"." || seg == b"..")
+    bytes
+        .split(|&b| b == b'/')
+        .any(|seg| seg == b"." || seg == b"..")
 }
 
 fn is_safe_abs_env_path(val: &OsStr) -> bool {
@@ -195,10 +190,16 @@ fn is_safe_wayland_display(val: &OsStr) -> bool {
 
 fn is_safe_ffmpeg_env(key: &str, val: &OsStr) -> bool {
     match key {
-        "HOME" | "XDG_RUNTIME_DIR" | "XDG_CACHE_HOME" | "XDG_CONFIG_HOME" | "TMPDIR"
-        | "PULSE_COOKIE" | "PIPEWIRE_RUNTIME_DIR" => is_safe_abs_env_path(val),
+        "HOME"
+        | "XDG_RUNTIME_DIR"
+        | "XDG_CACHE_HOME"
+        | "XDG_CONFIG_HOME"
+        | "TMPDIR"
+        | "PULSE_COOKIE"
+        | "PIPEWIRE_RUNTIME_DIR" => is_safe_abs_env_path(val),
         "LIBVA_DRIVERS_PATH" => {
-            is_safe_env_value(val) && env::split_paths(val).all(|p| is_safe_abs_env_path(p.as_os_str()))
+            is_safe_env_value(val)
+                && env::split_paths(val).all(|p| is_safe_abs_env_path(p.as_os_str()))
         }
         "LIBVA_DRIVER_NAME" | "VDPAU_DRIVER" => is_safe_driver_token(val),
         "WAYLAND_DISPLAY" => is_safe_wayland_display(val),
@@ -210,43 +211,39 @@ fn is_safe_ffmpeg_env(key: &str, val: &OsStr) -> bool {
         "NVIDIA_DRIVER_CAPABILITIES" => {
             let b = val.as_bytes();
             !b.is_empty()
-                && b.iter()
-                    .all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b','))
+                && b.iter().all(|&c| {
+                    c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b',')
+                })
         }
         _ => false,
     }
 }
 
-fn resolve_ffmpeg_in_path() -> Option<PathBuf> {
-    let path_var = env::var_os("PATH")?;
-    env::split_paths(&path_var).find_map(|dir| {
-        if !is_safe_abs_env_path(dir.as_os_str()) {
-            return None;
+fn selected_path(args: &RecordArgs) -> Result<PathBuf, CaptureError> {
+    let path = if let Some(path) = &args.output {
+        if path.as_os_str().is_empty() || path.as_os_str().as_bytes().ends_with(b"/") {
+            return Err(CaptureError::Cli("missing recording filename".into()));
         }
-        let candidate = dir.join("ffmpeg");
-        fs::metadata(&candidate)
-            .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
-            .then_some(candidate)
-    })
-}
-
-fn default_recordings_dir() -> PathBuf {
-    if let Some(videos) = std::env::var_os("XDG_VIDEOS_DIR").map(PathBuf::from)
-        && videos.is_absolute()
+        std::path::absolute(path)?
+    } else {
+        let videos = niridesk_fs::resolve_xdg_dir_strict("XDG_VIDEOS_DIR", "Videos")?;
+        let ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        videos
+            .join("Recordings")
+            .join(format!("Recording_{ms}.mp4"))
+    };
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
+        || path.to_str().is_none()
     {
-        return videos.join("Recordings");
+        return Err(CaptureError::Cli(
+            "recording needs a UTF-8 .mp4 filename".into(),
+        ));
     }
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        return home.join("Videos").join("Recordings");
-    }
-    default_screenshots_dir()
-}
-
-fn default_recording_path() -> PathBuf {
-    let ts_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis());
-    default_recordings_dir().join(format!("Recording_{ts_ms}.mp4"))
+    Ok(path)
 }
 
 /// Run the read-only capability probe for `niridesk-capture record --check`.
@@ -260,216 +257,152 @@ pub fn run_record_check(codec: RecordCodecArg) -> RecordCheckReport {
     };
     let sel = select_encoder_backend(driver.as_deref(), &encoders_out, codec, render_node);
 
-    let portal_screencast_available = tokio::runtime::Builder::new_current_thread()
+    let encoder_available = ffmpeg_encoders_contains(&encoders_out, &sel.ffmpeg_encoder);
+    let caps = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .ok()
-        .is_some_and(|rt| rt.block_on(probe_screencast_portal_available()));
+        .map(|rt| rt.block_on(portal::probe()))
+        .unwrap_or_default();
+    let portal_screencast_available = caps.sources != 0;
+    let portal_recording_available =
+        encoder_available && portal_screencast_available && pipewire::available();
 
     RecordCheckReport {
         ffmpeg_available,
-        backend: sel.backend.as_str().to_string(),
+        encoder_available,
+        backend: preflight::label(&sel).to_owned(),
         ffmpeg_encoder: sel.ffmpeg_encoder,
         render_node: sel.render_node,
         driver: sel.driver,
         requested_codec: sel.requested_codec,
         portal_screencast_available,
+        portal_recording_available,
+        portal_window_available: portal_recording_available && caps.window,
+        available_source_types: caps.sources,
     }
 }
 
-/// Execute `niridesk-capture record` using `zwlr_screencopy_manager_v1` piped into `ffmpeg`.
+/// Execute `niridesk-capture record` using a pinned source and a private encoder file.
 pub fn execute_record(args: &RecordArgs) -> Result<RecordReport, CaptureError> {
+    let _signals = signals::Handlers::install()?;
     let encoders_out = probe_ffmpeg_encoders()?;
-    let (render_node, driver) = match discover_primary_render_node() {
-        Some((p, d)) => (Some(p), d),
-        None => (None, None),
-    };
-    let selection = select_encoder_backend(
-        driver.as_deref(),
-        &encoders_out,
-        args.codec,
-        render_node,
-    );
-
-    if matches!(args.target, RecordTargetArg::Portal) {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| CaptureError::CommandFailed(format!("tokio runtime error: {e}")))?;
-        let session = rt.block_on(request_screencast_session(args.show_cursor))?;
-        let node_ids: Vec<u32> = session.streams.iter().map(|s| s.node_id).collect();
-        return Err(CaptureError::CommandFailed(format!(
-            "portal authorized PipeWire stream(s) {node_ids:?}; direct PipeWire remote encoding is not wired yet — use --target screen, focused, or an output name"
-        )));
+    if STOP.load(Ordering::Relaxed) {
+        return Err(CaptureError::Cancelled);
     }
-
-    let output_path = args.output.clone().unwrap_or_else(default_recording_path);
-    if let Some(parent) = output_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-
-    let mut client = ScreencopyClient::connect()?;
-    let outputs = client.outputs();
-    let solver = SnapSolver::snapshot_live(&outputs);
-
-    let capture_once = |sc: &mut ScreencopyClient| -> Result<niridesk_wayland::CapturedFrame, CaptureError> {
-        match &args.target {
-            RecordTargetArg::Screen | RecordTargetArg::Portal => {
-                let preferred = solver
-                    .targets
-                    .iter()
-                    .find(|t| t.kind == SnapTargetKind::Output && t.is_focused)
-                    .and_then(|t| t.output_name.as_deref());
-                Ok(sc.capture_output(preferred, args.show_cursor)?)
-            }
-            RecordTargetArg::Output(name) => {
-                Ok(sc.capture_output(Some(name.as_str()), args.show_cursor)?)
-            }
-            RecordTargetArg::FocusedWindow => {
-                let focused = solver
-                    .focused_window()
-                    .ok_or(CaptureError::NoFocusedWindow)?;
-                Ok(sc.capture_output_region(
-                    focused.output_name.as_deref(),
-                    focused.rect.to_capture_region(),
-                    args.show_cursor,
-                )?)
-            }
+    let output_path = selected_path(args)?;
+    let managed = args.reviewed_parent.is_some();
+    let pending = if let Some(expected) = args.reviewed_parent {
+        if !args.json || !transport::owner_connected()? {
+            return Err(CaptureError::Cancelled);
         }
+        PendingStream::create_reviewed(&output_path, expected)?
+    } else {
+        PendingStream::create(&output_path)?
     };
 
-    let first_frame = capture_once(&mut client)?;
+    let mut source = source::Source::new(args, managed)?;
+    let first_frame = source.next()?.ok_or(CaptureError::Cancelled)?;
     let width = first_frame.width;
     let height = first_frame.height;
     let fps = args.fps.clamp(1, 240);
 
-    let spec = FfmpegRecordSpec {
+    // The user can spend up to a minute in the source chooser. Enumerate
+    // devices at the time of use, after runtime power state may have changed.
+    let (render_node, driver) = discover_primary_render_node()
+        .map(|(node, driver)| (Some(node), driver))
+        .unwrap_or_default();
+    let selection =
+        select_encoder_backend(driver.as_deref(), &encoders_out, args.codec, render_node);
+    let hardware = selection.backend != HardwareEncoderBackend::SoftwareX264;
+    let mut spec = FfmpegRecordSpec {
         width,
         height,
         fps,
-        output_path: output_path.clone(),
-        selection: selection.clone(),
+        output_path: "/proc/self/fd/1".into(),
+        selection,
         include_desktop_audio: args.include_desktop_audio,
         include_microphone: args.include_microphone,
         desktop_audio_source: "@DEFAULT_MONITOR@".to_string(),
         microphone_source: "@DEFAULT_SOURCE@".to_string(),
     };
-    let ffmpeg_args = build_ffmpeg_record_args(&spec);
-    let ffmpeg_bin =
-        resolve_ffmpeg_in_path().ok_or_else(|| CaptureError::MissingTool("ffmpeg".into()))?;
-    let mut cmd = Command::new(&ffmpeg_bin);
-    cmd.args(&ffmpeg_args)
-        .env_clear()
-        .env("PATH", SANITIZED_PATH)
-        .env("LC_ALL", "C")
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        // Isolate `ffmpeg` in its own process group so terminal `SIGINT` hits only our signal
-        // handler, letting us close stdin and finalize `-movflags +faststart` cleanly.
-        .process_group(0);
-    for key in FFMPEG_ALLOWED_ENV_KEYS {
-        if let Some(val) = env::var_os(key)
-            && is_safe_ffmpeg_env(key, &val)
-        {
-            cmd.env(key, val);
+    preflight::choose(&mut spec, &encoders_out, managed)?;
+    // Re-poll the original source after the blank test. Permission, the
+    // connected display or its dimensions can change during initialization.
+    let first_frame = if hardware {
+        let fresh = source.next()?.ok_or(CaptureError::Cancelled)?;
+        if (fresh.width, fresh.height) != (width, height) {
+            return Err(CaptureError::Cancelled);
         }
-    }
-    let mut child = cmd.spawn().map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            CaptureError::MissingTool("ffmpeg".into())
-        } else {
-            CaptureError::Io(err)
-        }
-    })?;
-
-    // Immediately drain stderr on a dedicated thread to prevent 64 KiB OS pipe deadlocks during
-    // long or warning-heavy recordings.
-    let stderr_handle = child.stderr.take().and_then(|stderr| {
-        thread::Builder::new()
-            .name("niridesk-capture-ffmpeg-stderr".to_string())
-            .spawn(move || drain_stream_tail_bounded(stderr, MAX_FFMPEG_STDERR_BYTES))
-            .ok()
-    });
-
-    install_stop_signal_handlers();
+        fresh
+    } else {
+        first_frame
+    };
+    pending.verify()?;
+    let mut encoder = transport::Encoder::start(&spec, pending.file())?;
     let started_at = Instant::now();
-    let frame_interval = Duration::from_secs_f64(1.0 / f64::from(fps));
-    let mut frames_written: u64 = 0;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let first_bgra = first_frame.to_bgra();
-        if stdin.write_all(&first_bgra).is_ok() {
-            frames_written += 1;
+    let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
+    if !encoder.send(&first_frame.pixels, &STOP)? {
+        return Err(CaptureError::Cancelled);
+    }
+    let mut frames_written = 1;
+    if managed {
+        // Private controller channel only. An unacknowledged spawn is not
+        // evidence that screencopy or the encoder accepted a single frame.
+        std::io::stdout()
+            .lock()
+            .write_all(b"NIRIDESK_RECORD_READY_1\n")?;
+    }
+    let mut next = started_at + interval;
+    while !STOP.load(Ordering::Relaxed) {
+        if managed && !transport::owner_connected()? {
+            break;
+        }
+        let now = Instant::now();
+        if now < next {
+            if !source.wait((next - now).min(Duration::from_millis(20)))? {
+                break;
+            }
+            continue;
+        }
+        let frame = match source.next() {
+            Ok(Some(frame)) => frame,
+            Ok(None) => break,
+            Err(_) if STOP.load(Ordering::Relaxed) => break,
+            Err(error) => return Err(error),
+        };
+        if (frame.width, frame.height) != (width, height) {
+            // Preserve the verified prefix of a video when the compositor
+            // renegotiates geometry. Never splice a second source or size.
+            break;
+        }
+        if !encoder.send(&frame.pixels, &STOP)? {
+            break;
+        }
+        frames_written += 1;
+        let after = Instant::now();
+        next = if after > next + interval {
+            after + interval
         } else {
-            STOP_REQUESTED.store(true, Ordering::Relaxed);
-        }
-
-        let mut next_tick = started_at + frame_interval;
-        while !STOP_REQUESTED.load(Ordering::Relaxed) {
-            let now = Instant::now();
-            if now < next_tick {
-                std::thread::sleep((next_tick - now).min(Duration::from_millis(20)));
-                continue;
-            }
-            match capture_once(&mut client) {
-                Ok(frame) => {
-                    if frame.width != width || frame.height != height {
-                        // Ignore transient resize mismatch rather than corrupting rawvideo stream.
-                        next_tick += frame_interval;
-                        continue;
-                    }
-                    let buf = frame.to_bgra();
-                    if stdin.write_all(&buf).is_err() {
-                        break;
-                    }
-                    frames_written += 1;
-                }
-                Err(err) => {
-                    tracing::warn!(%err, "screencopy frame dropped during recording");
-                    break;
-                }
-            }
-            let after = Instant::now();
-            next_tick = if after > next_tick + frame_interval {
-                after + frame_interval
-            } else {
-                next_tick + frame_interval
-            };
-        }
-        let _ = stdin.flush();
-        // `stdin` drops here so `ffmpeg` flushes buffers and finalizes `-movflags +faststart`.
+            next + interval
+        };
     }
 
-    let status_res = wait_child_bounded(
-        &mut child,
-        Duration::from_secs(15),
-        "ffmpeg finalization",
-    );
-    let stderr_bytes = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let status = status_res?;
     let duration_ms = started_at.elapsed().as_millis() as u64;
-    if !status.success() {
-        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
-        return Err(CaptureError::CommandFailed(if stderr.is_empty() {
-            "ffmpeg exited non-zero while finalizing MP4".into()
-        } else {
-            stderr
-        }));
-    }
-
-    let file_size_bytes = fs::metadata(&output_path).map_or(0, |m| m.len());
+    drop(source);
+    encoder.finish()?;
+    let length = movie::verify(pending.file(), frames_written, width, height)?;
+    let published = pending.publish(length)?;
     Ok(RecordReport {
         output_path,
-        backend: selection.backend.as_str().to_string(),
-        ffmpeg_encoder: selection.ffmpeg_encoder,
+        backend: preflight::label(&spec.selection).to_owned(),
+        ffmpeg_encoder: spec.selection.ffmpeg_encoder,
         frames_written,
         duration_ms,
-        file_size_bytes,
+        file_size_bytes: published.length,
+        file_device: published.stamp.dev,
+        file_inode: published.stamp.ino,
+        file_modified: published.stamp.mtime,
+        file_changed: published.stamp.ctime,
     })
 }

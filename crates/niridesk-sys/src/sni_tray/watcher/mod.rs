@@ -6,6 +6,7 @@
 
 mod dbus_ifaces;
 mod handle;
+mod ownership;
 mod registry;
 
 #[cfg(test)]

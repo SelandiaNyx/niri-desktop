@@ -63,19 +63,19 @@ pub(super) fn format_ocr_error(err: &str, loc: UiLocale) -> String {
     }
 }
 
-/// Localized tooltip describing which OCR backend is active.
+/// No claim about installed language packs is made from a binary lookup.
 pub(super) fn ocr_engine_tooltip(native: bool, loc: UiLocale) -> &'static str {
     if native {
         tr(
             loc,
-            "离线屏幕识字 OCR (niridesk-capture)",
-            "Offline Screen OCR (niridesk-capture)",
+            "在本机识别一次框选的内容",
+            "Recognize a single selection on this device",
         )
     } else {
         tr(
             loc,
-            "离线屏幕识字 OCR (tesseract)",
-            "Offline Screen OCR (tesseract)",
+            "缺少截图助手，无法框选",
+            "Screen selection requires the capture helper",
         )
     }
 }
@@ -88,41 +88,24 @@ pub(super) fn format_swatch_count_badge(count: usize, locale: UiLocale) -> Strin
     }
 }
 
-/// Localized badge kind and text reporting OCR engine / language pack readiness.
+/// A missing helper blocks both modes. Text and barcode readers are independent.
 pub(super) fn format_ocr_engine_badge(
-    native_capture: bool,
-    has_tesseract: bool,
-    has_chi_sim: bool,
+    capture: bool,
+    text: bool,
+    code: bool,
     locale: UiLocale,
 ) -> (BadgeKind, &'static str) {
-    match (native_capture, has_tesseract, has_chi_sim) {
-        (true, _, true) => (
-            BadgeKind::Ok,
-            tr(locale, "原生中英双语就绪", "Native ZH+EN Ready"),
-        ),
-        (true, true, false) => (
-            BadgeKind::Ok,
-            tr(locale, "原生英文识字就绪", "Native EN Ready"),
-        ),
-        (true, false, false) => (
-            BadgeKind::Ok,
-            tr(
-                locale,
-                "niridesk-capture OCR 就绪",
-                "niridesk-capture OCR Ready",
-            ),
-        ),
-        (false, _, true) => (
-            BadgeKind::Ok,
-            tr(locale, "中英双语包已就绪", "Chinese + English Ready"),
-        ),
-        (false, true, false) => (
-            BadgeKind::Accent,
-            tr(locale, "英文识别包已就绪", "English Pack Ready"),
-        ),
-        (false, false, false) => (
+    match (capture, text, code) {
+        (false, _, _) => (
             BadgeKind::Warn,
-            tr(locale, "未安装 OCR 语言包", "OCR Language Pack Missing"),
+            tr(locale, "缺少截图助手", "Capture unavailable"),
+        ),
+        (true, true, true) => (BadgeKind::Ok, tr(locale, "识字和扫码", "Text and codes")),
+        (true, true, false) => (BadgeKind::Accent, tr(locale, "仅识字", "Text only")),
+        (true, false, true) => (BadgeKind::Accent, tr(locale, "仅扫码", "Codes only")),
+        (true, false, false) => (
+            BadgeKind::Warn,
+            tr(locale, "缺少识别组件", "Readers missing"),
         ),
     }
 }

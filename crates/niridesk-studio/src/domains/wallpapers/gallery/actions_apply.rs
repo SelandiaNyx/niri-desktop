@@ -2,12 +2,11 @@
 //! and `Next Wallpaper` cycle wiring for `"wallpapers-gallery"`.
 
 use std::rc::Rc;
-use std::sync::Arc;
-use std::time::Duration;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
-use niridesk_ipc::{DaemonRequest, IpcClient, UiLocale};
+use niridesk_ipc::{DaemonRequest, UiLocale};
+use crate::domains::wallpapers::Change;
 use niridesk_sys::{WallpaperFitMode, WallpaperKind};
 
 use super::super::{WallpaperDomainShared, selection};
@@ -62,34 +61,12 @@ pub(super) fn wire_apply_and_cycle(
             let Some(key) = sh.selected_key.borrow().clone() else {
                 return;
             };
-            let props_snap = {
-                let mut g = sh.wp_state.borrow_mut();
-                g.set_per_wallpaper_alignment(&key, target_opt);
-                g.extra.get("wallpaper_properties").cloned()
-            };
+            sh.wp_state.borrow_mut().set_per_wallpaper_alignment(&key, target_opt);
             upd();
             if rt.read_only_mode {
                 return;
             }
-            let ctrl = Arc::clone(&rt.wallpaper_ctrl);
-            let sock = rt.socket_path.clone();
-            rt.tokio_rt.spawn(async move {
-                {
-                    let mut guard = ctrl.lock().await;
-                    if let Some(props) = props_snap {
-                        guard
-                            .state_mut()
-                            .extra
-                            .insert("wallpaper_properties".to_string(), props);
-                    }
-                    let _ = guard.save_state();
-                }
-                let _ = tokio::time::timeout(
-                    Duration::from_millis(800),
-                    IpcClient::send_oneshot(&sock, DaemonRequest::WallpaperReloadDisplay),
-                )
-                .await;
-            });
+            sh.changed(Change::Live);
         });
     }
 
@@ -116,13 +93,7 @@ pub(super) fn wire_apply_and_cycle(
                 it.favorite = now_fav;
             }
             if !rt.read_only_mode {
-                let favs = sh.wp_state.borrow().favorites.clone();
-                let ctrl = Arc::clone(&rt.wallpaper_ctrl);
-                rt.tokio_rt.spawn(async move {
-                    let mut guard = ctrl.lock().await;
-                    guard.state_mut().favorites = favs;
-                    let _ = guard.save_state();
-                });
+                sh.changed(Change::Catalog);
             }
             sync_favorite_button(btn, &fav_icon_c, now_fav, loc);
             if fav_only_ref.get() && !now_fav {
@@ -151,34 +122,18 @@ pub(super) fn wire_apply_and_cycle(
                 .iter()
                 .find(|i| i.canonical_key == key)
                 .map_or(WallpaperKind::Image, |i| i.kind);
-            let mode = if kind == WallpaperKind::Image {
-                "preview"
-            } else {
+            // A scene or web project contributes only its still preview.
+            // Declaring it live would allow a later change of media type
+            // to start a video the user did not add to the playlist.
+            let mode = if kind == WallpaperKind::Video {
                 "live"
+            } else {
+                "preview"
             };
-            let (now_in, items_snap) = {
-                let mut g = sh.wp_state.borrow_mut();
-                let in_list = g.toggle_playlist_item(&key, mode);
-                (in_list, g.playlist.items.clone())
-            };
+            let now_in = sh.wp_state.borrow_mut().toggle_playlist_item(&key, mode);
             sync_playlist_button(btn, &pl_icon_c, now_in, loc);
             if !rt.read_only_mode {
-                let ctrl = Arc::clone(&rt.wallpaper_ctrl);
-                let sock = rt.socket_path.clone();
-                rt.tokio_rt.spawn(async move {
-                    let mut guard = ctrl.lock().await;
-                    guard.state_mut().playlist.items = items_snap;
-                    let _ = guard.save_state();
-                    drop(guard);
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(500),
-                        niridesk_ipc::IpcClient::send_oneshot(
-                            &sock,
-                            niridesk_ipc::DaemonRequest::WallpaperReloadDisplay,
-                        ),
-                    )
-                    .await;
-                });
+                sh.changed(Change::Live);
             }
             sh.notify_playlist_changed();
             if chip_ref.get() == FilterChip::PlaylistOnly && !now_in {

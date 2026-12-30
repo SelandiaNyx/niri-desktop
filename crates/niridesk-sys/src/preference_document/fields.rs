@@ -20,6 +20,9 @@ const MAX_EDITS: usize = 32;
 
 impl File {
     pub(super) fn permits(self, key: &str) -> bool {
+        if self == Self::Recording {
+            return super::recording::FIELDS.contains(&key);
+        }
         if self == Self::RailLayout {
             return super::layout::FIELDS.contains(&key);
         }
@@ -121,6 +124,12 @@ pub(super) fn known(file: File, text: &str) -> io::Result<String> {
 pub(crate) fn validate(file: File, text: &str) -> io::Result<()> {
     // EMPTY stands for absence when reproducing the initial create. The
     // typed reader requires an explicit kind for every actual file.
+    if file == File::Recording {
+        if text != super::EMPTY {
+            super::recording::decode(text)?;
+        }
+        return Ok(());
+    }
     if file == File::DayNight {
         if text != super::EMPTY {
             super::schedule::decode(text)?;
@@ -170,6 +179,11 @@ pub(crate) fn render(file: File, current: &str, changes: &[(&str, String)]) -> i
     let mut seen = HashSet::new();
     let mut out = current.to_owned();
     for (name, value) in changes {
+        // The capture card has no output-directory editor. A replay or
+        // forged undo must not redirect an existing recording profile.
+        if file == File::Recording && *name == "output_dir" && current != super::EMPTY {
+            return Err(ErrorKind::InvalidInput.into());
+        }
         if !file.permits(name) || !seen.insert(name) || value.trim() != value || value.len() > LIMIT
         {
             return Err(ErrorKind::InvalidInput.into());

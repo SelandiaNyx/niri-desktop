@@ -2,6 +2,7 @@
 //! pixel-level privacy redaction, and offline Tesseract OCR engine replacing `grim` + `slurp` + `satty`.
 
 pub mod annotations;
+mod child_group;
 pub mod cli;
 pub mod error;
 pub mod niri_snap;
@@ -9,6 +10,7 @@ pub mod output;
 pub mod overlay;
 pub mod pin_window;
 pub mod qr_scan;
+mod recognition;
 pub mod recorder;
 pub mod sanitize;
 pub mod self_test;
@@ -86,7 +88,7 @@ pub fn execute_screen_capture(args: &ScreenArgs) -> Result<CaptureResult, Captur
     let mut qr_summary = None;
     let mut copied_qr_text = false;
     if args.qr {
-        let qr = scan_png_bytes_for_qr(&png_bytes, true)?;
+        let qr = scan_png_bytes_for_qr(&png_bytes, args.copy_text && !args.copy)?;
         if let Some(primary) = qr.primary() {
             qr_text = Some(primary.preferred_copy_text().to_string());
             qr_kind = Some(primary.kind_slug().to_string());
@@ -97,7 +99,12 @@ pub fn execute_screen_capture(args: &ScreenArgs) -> Result<CaptureResult, Captur
 
     let mut pinned = false;
     if args.pin {
-        let pin_res = run_pin_window(surf, frame.output_name.as_deref(), PinViewState::default())?;
+        let pin_res = pin_window::run_pin_window_with_options(
+            surf,
+            frame.output_name.as_deref(),
+            PinViewState::default(),
+            args.copy_text,
+        )?;
         pinned = pin_res.pinned;
     }
 
@@ -164,7 +171,7 @@ pub fn execute_window_capture(args: &WindowArgs) -> Result<CaptureResult, Captur
     let mut qr_summary = None;
     let mut copied_qr_text = false;
     if args.qr {
-        let qr = scan_png_bytes_for_qr(&png_bytes, true)?;
+        let qr = scan_png_bytes_for_qr(&png_bytes, args.copy_text && !args.copy)?;
         if let Some(primary) = qr.primary() {
             qr_text = Some(primary.preferred_copy_text().to_string());
             qr_kind = Some(primary.kind_slug().to_string());
@@ -175,7 +182,12 @@ pub fn execute_window_capture(args: &WindowArgs) -> Result<CaptureResult, Captur
 
     let mut pinned = false;
     if args.pin {
-        let pin_res = run_pin_window(surf, focused.output_name.as_deref(), PinViewState::default())?;
+        let pin_res = pin_window::run_pin_window_with_options(
+            surf,
+            focused.output_name.as_deref(),
+            PinViewState::default(),
+            args.copy_text,
+        )?;
         pinned = pin_res.pinned;
     }
 
@@ -231,7 +243,10 @@ pub fn execute_edit(args: &EditArgs) -> Result<CaptureResult, CaptureError> {
     if args.qr && !args.pin {
         let surf = load_image_file_to_surface(&args.file)?;
         let png_bytes = surface_to_png_bytes(&surf)?;
-        let qr = scan_png_bytes_for_qr(&png_bytes, true)?;
+        let qr = scan_png_bytes_for_qr(&png_bytes, args.copy_text && !args.copy)?;
+        if args.copy {
+            copy_png_to_clipboard(&png_bytes)?;
+        }
         let locale = CaptureTheme::load_active().locale;
         let primary = qr.primary();
         return Ok(CaptureResult {
@@ -242,7 +257,7 @@ pub fn execute_edit(args: &EditArgs) -> Result<CaptureResult, CaptureError> {
                 height: surf.height().max(0) as u32,
             }),
             saved_path: None,
-            copied_image: false,
+            copied_image: args.copy,
             ocr_text: None,
             ocr_language: None,
             copied_ocr_text: false,
@@ -256,15 +271,25 @@ pub fn execute_edit(args: &EditArgs) -> Result<CaptureResult, CaptureError> {
         });
     }
     if args.pin && !args.copy && args.output.is_none() && !args.qr {
-        return run_pin_file(&args.file, PinViewState::default());
+        return pin_window::run_pin_file_with_options(
+            &args.file,
+            PinViewState::default(),
+            args.copy_text,
+        );
     }
-    let mut res = run_edit_window(&args.file, args.output.as_deref(), args.copy)?;
+    let mut res = overlay::run_edit_window_with_options(
+        &args.file,
+        args.output.as_deref(),
+        args.copy,
+        args.copy_text,
+    )?;
     if args.pin && !res.pinned {
         let surf = load_image_file_to_surface(res.saved_path.as_deref().unwrap_or(&args.file))?;
-        let pin_res = run_pin_window(
+        let pin_res = pin_window::run_pin_window_with_options(
             surf,
             args.file.file_name().and_then(|n| n.to_str()),
             PinViewState::default(),
+            args.copy_text,
         )?;
         res.pinned = pin_res.pinned;
     }
@@ -274,7 +299,7 @@ pub fn execute_edit(args: &EditArgs) -> Result<CaptureResult, CaptureError> {
 /// Execute `niridesk-capture pin <FILE>`.
 pub fn execute_pin(args: &PinArgs) -> Result<CaptureResult, CaptureError> {
     let initial = PinViewState::from_args(args);
-    run_pin_file(&args.file, initial)
+    pin_window::run_pin_file_with_options(&args.file, initial, args.copy_text)
 }
 
 #[cfg(test)]

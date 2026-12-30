@@ -59,6 +59,11 @@ fn wire_open_folder(
             &rt_open,
             async move {
                 tokio::task::spawn_blocking(move || {
+                    let candidate = if candidate.as_os_str().is_empty() {
+                        niridesk_sys::default_recordings_dir()
+                    } else {
+                        candidate
+                    };
                     let home = niridesk_sys::fs_safe::resolve_home_dir_trusted().ok();
                     resolve_existing_folder_target(&candidate, home.as_deref())
                 })

@@ -19,7 +19,7 @@ mod ui_enums;
 pub use self::performance::{PerformanceAction, PerformanceReview, PerformanceSettings, PerformanceUndo, PowerProfile, PowerStatus};
 pub use self::rpc_messages::{
     DaemonEvent, DaemonRequest, DaemonResponse, ErrorCode, RailPlacementStatus, RpcRequestEnvelope,
-    RpcResponseEnvelope,
+    RpcResponseEnvelope, WallpaperIntent, WallpaperPresentation,
 };
 pub use self::scenes::{
     SceneAction, SceneAwake, SceneGoal, SceneNight, ScenePart, SceneParts, ScenePower,

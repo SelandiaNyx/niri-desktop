@@ -112,8 +112,8 @@ fn save_to_writes_0600_roundtrips_extra_and_load_from_handles_bom_errors_and_lim
     let big_path = big_parent.join("big.json");
     assert!(oversize.save_to(&big_path).is_err());
     assert!(!big_path.exists());
-    // NOTE: `save_to` creates `parent` via `fs::create_dir_all` before checking the 4 MiB cap.
-    assert!(big_parent.is_dir());
+    // Validation precedes any filesystem change, including first-launch directories.
+    assert!(!big_parent.exists());
 
     let too_big_on_disk = dir.path().join("too_big.json");
     fs::write(&too_big_on_disk, vec![b' '; 4 * 1024 * 1024 + 1]).expect("write oversize");

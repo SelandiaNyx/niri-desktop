@@ -141,6 +141,8 @@ pub(super) unsafe extern "C" fn mpv_get_proc_address(
 #[derive(Debug, Clone)]
 pub struct MpvInitConfig {
     pub hwdec: String,
+    /// Bind libmpv to the null output throughout this player's lifetime.
+    /// Used for headless probes and non-speaking managed video outputs.
     pub headless_audio_null: bool,
     pub muted: bool,
     pub volume: u8,

@@ -1,24 +1,20 @@
 //! Offline unit tests for `assignment_card`: canonical 17 Bidi/invisible format char stripping,
 //! C0/C1/Unicode whitespace collapsing, scalar-bounded `'…'` truncation, single-language error
-//! copy purity, output/path validation, finite float clamping, and validated IPC request builders.
+//! copy purity, output/path validation, connector snapshots and draft boundaries.
 //!
 //! - **What this file owns**: Pure unit tests requiring no GTK display, compositor, or daemon socket.
 //! - **Explicitly does NOT own**: Widget realization (`mod.rs`) or live IPC integration tests.
 
 use niridesk_design::validate_single_language_copy;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{WallpaperDisplayPrefs, WallpaperdFitMode, WallpaperdLoadRequest, WallpaperdSetFitModeRequest};
+use niridesk_sys::{NiriOutput, WallpaperSelectionEntry};
 
 use super::copy_and_sanitize::{
-    ASSIGNMENT_ERROR_MAX_CHARS, ASSIGNMENT_LOG_TOKEN_MAX_CHARS, clamp_finite_f64,
+    ASSIGNMENT_ERROR_MAX_CHARS, ASSIGNMENT_LOG_TOKEN_MAX_CHARS,
     format_save_output_error, format_shuffle_displays_error, format_sync_displays_error,
     is_safe_output_name, is_safe_wallpaper_path, sanitize_assignment_display_text,
 };
-use super::persist::{build_validated_fit_request, build_validated_load_request};
-
-type LoadReq = WallpaperdLoadRequest;
-type FitReq = WallpaperdSetFitModeRequest;
-type AudioPlayback = (bool, u8, bool);
+use super::persist::{checked_outputs, valid_selection};
 
 /// Canonical 17 Unicode Bidi, zero-width, word-joiner, and BOM invisible format characters.
 const ALL_17_BIDI_CHARS: [char; 17] = [
@@ -26,25 +22,6 @@ const ALL_17_BIDI_CHARS: [char; 17] = [
     '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
     '\u{FEFF}',
 ];
-
-fn make_prefs(
-    mode: &str,
-    align_x: f64,
-    align_y: f64,
-    zoom: f64,
-    blur_backdrop: bool,
-    bg_color: &str,
-) -> WallpaperDisplayPrefs {
-    WallpaperDisplayPrefs {
-        mode: mode.to_string(),
-        align_x,
-        align_y,
-        zoom,
-        blur_backdrop,
-        bg_color: bg_color.to_string(),
-        ..WallpaperDisplayPrefs::default()
-    }
-}
 
 fn assert_single_lang(loc: UiLocale, text: &str) {
     assert_eq!(
@@ -278,163 +255,44 @@ fn wallpaper_path_validation_allows_unicode_spaces_and_rejects_controls_bidi() {
     }
 }
 
-#[test]
-fn clamp_finite_f64_handles_non_finite_inverted_bounds_and_extremes() {
-    const ZOOM_MIN: f64 = 0.5;
-    const ZOOM_MAX: f64 = 2.5;
-    const ALIGN_MIN: f64 = -1.0;
-    const ALIGN_MAX: f64 = 1.0;
-    const {
-        assert!(ZOOM_MIN.is_finite() && ZOOM_MAX.is_finite() && ZOOM_MIN < ZOOM_MAX);
-        assert!(ALIGN_MIN.is_finite() && ALIGN_MAX.is_finite() && ALIGN_MIN < ALIGN_MAX);
-    }
-
-    // Non-finite values always return fallback.
-    assert_eq!(clamp_finite_f64(f64::NAN, -1.0, 1.0, 0.0), 0.0);
-    assert_eq!(clamp_finite_f64(f64::INFINITY, 0.5, 2.5, 1.0), 1.0);
-    assert_eq!(clamp_finite_f64(f64::NEG_INFINITY, 0.5, 2.5, 1.0), 1.0);
-
-    // Non-finite bounds always return fallback even for finite in-range values.
-    assert_eq!(clamp_finite_f64(0.5, f64::NAN, 1.0, 0.0), 0.0);
-    assert_eq!(clamp_finite_f64(0.5, 0.0, f64::NAN, 0.25), 0.25);
-    assert_eq!(clamp_finite_f64(0.5, f64::NEG_INFINITY, 1.0, 0.5), 0.5);
-    assert_eq!(clamp_finite_f64(0.5, 0.0, f64::INFINITY, 1.0), 1.0);
-
-    // Normal, inverted, and degenerate equal bounds.
-    assert_eq!(clamp_finite_f64(9.0, 0.5, 2.5, 1.0), 2.5);
-    assert_eq!(clamp_finite_f64(-9.0, 0.5, 2.5, 1.0), 0.5);
-    assert_eq!(clamp_finite_f64(1.5, 2.5, 0.5, 1.0), 1.5);
-    assert_eq!(clamp_finite_f64(9.0, 2.5, 0.5, 1.0), 2.5);
-    assert_eq!(clamp_finite_f64(-9.0, 2.5, 0.5, 1.0), 0.5);
-    assert_eq!(clamp_finite_f64(0.0, 1.25, 1.25, 0.0), 1.25);
-    assert_eq!(clamp_finite_f64(f64::NAN, 1.25, 1.25, 0.0), 0.0);
-
-    // Extreme finite values and exact boundary hits.
-    assert_eq!(clamp_finite_f64(f64::MAX, -1.0, 1.0, 0.0), 1.0);
-    assert_eq!(clamp_finite_f64(f64::MIN, -1.0, 1.0, 0.0), -1.0);
-    assert_eq!(clamp_finite_f64(f64::MIN_POSITIVE, 0.0, 1.0, 0.5), f64::MIN_POSITIVE);
-    assert_eq!(clamp_finite_f64(-f64::MIN_POSITIVE, 0.0, 1.0, 0.5), 0.0);
-    assert_eq!(clamp_finite_f64(-1.0, -1.0, 1.0, 0.0), -1.0);
-    assert_eq!(clamp_finite_f64(1.0, -1.0, 1.0, 0.0), 1.0);
+fn connector(name: &str, active: bool) -> NiriOutput {
+    serde_json::from_value(serde_json::json!({
+        "name": name, "current_mode": active.then_some(0),
+        "make": "acme\n corp", "model": "Model\u{200B} Desk"
+    })).unwrap()
 }
 
 #[test]
-fn build_validated_load_request_rejects_unsafe_inputs_and_clamps_all_fields() {
-    let poisoned = make_prefs(
-        "cover",
-        f64::NAN,
-        f64::INFINITY,
-        f64::NEG_INFINITY,
-        true,
-        "not-a-color\u{202E}",
-    );
-
-    assert!(build_validated_load_request("DP-1\n", "walls/a.png".to_string(), &poisoned, None).is_none());
-    assert!(build_validated_load_request(" DP-1", "walls/a.png".to_string(), &poisoned, None).is_none());
-    assert!(build_validated_load_request("DP-1", "walls/a\0.png".to_string(), &poisoned, None).is_none());
-    assert!(build_validated_load_request("DP-1", String::new(), &poisoned, None).is_none());
-
-    for ch in ALL_17_BIDI_CHARS {
-        let bad_out = format!("DP-{ch}1");
-        let bad_path = format!("walls/{ch}a.png");
-        assert!(build_validated_load_request(&bad_out, "walls/a.png".to_string(), &poisoned, None).is_none());
-        assert!(build_validated_load_request("DP-1", bad_path, &poisoned, None).is_none());
+fn ambiguous_active_names_reject_the_entire_offer() {
+    for bad in ["a", "", "all", "*", "ALL", "a\n", " a", "z\u{200B}"] {
+        assert!(checked_outputs([connector("a",true),connector(bad, true)]).is_none());
     }
-
-    // Audio tuple present with volume > 100 clamps to 100; non-finite geometry defaults safely.
-    let audio: AudioPlayback = (true, 250, true);
-    let req: LoadReq = build_validated_load_request(
-        "DP-1",
-        "media/valid wall.png".to_string(),
-        &poisoned,
-        Some(audio),
-    )
-    .expect("valid output and path should construct load request");
-    assert_eq!(req.output.as_deref(), Some("DP-1"));
-    assert_eq!(req.fit_mode, Some(WallpaperdFitMode::Cover));
-    assert_eq!(req.align_x, Some(0.0));
-    assert_eq!(req.align_y, Some(0.0));
-    assert_eq!(req.zoom, Some(1.0));
-    assert_eq!(req.bg_color.as_deref(), Some("#0b0f14"));
-    assert_eq!(req.blur_backdrop, Some(true));
-    assert_eq!(req.volume, Some(100));
-    assert_eq!(req.finite_playback, Some(true));
-    assert_eq!(req.muted, Some(true));
-
-    // Audio tuple None leaves playback/volume/muted unset; out-of-range finite values clamp cleanly.
-    let ranged = make_prefs("contain", -5.0, 5.0, 0.0, false, "#FF112233");
-    let req_no_audio: LoadReq = build_validated_load_request(
-        "HDMI-A-1",
-        "media/wall.mp4".to_string(),
-        &ranged,
-        None,
-    )
-    .expect("valid request without audio");
-    assert_eq!(req_no_audio.fit_mode, Some(WallpaperdFitMode::Contain));
-    assert_eq!(req_no_audio.align_x, Some(-1.0));
-    assert_eq!(req_no_audio.align_y, Some(1.0));
-    assert_eq!(req_no_audio.zoom, Some(1.0));
-    assert_eq!(req_no_audio.bg_color.as_deref(), Some("#112233"));
-    assert_eq!(req_no_audio.blur_backdrop, Some(false));
-    assert_eq!(req_no_audio.finite_playback, None);
-    assert_eq!(req_no_audio.volume, None);
-    assert_eq!(req_no_audio.muted, None);
-
-    // Sub-minimum and super-maximum positive zoom values clamp to [0.5, 2.5].
-    let low_zoom = make_prefs("stretch", 0.2, -0.3, 0.1, false, "#AABBCC");
-    let req_low = build_validated_load_request("eDP-1", "walls/w.png".to_string(), &low_zoom, Some((false, 0, false)))
-        .expect("valid low zoom request");
-    assert_eq!(req_low.zoom, Some(0.5));
-    assert_eq!(req_low.volume, Some(0));
-    assert_eq!(req_low.finite_playback, Some(false));
-    assert_eq!(req_low.muted, Some(false));
-
-    let high_zoom = make_prefs("center", 0.0, 0.0, 9.0, true, "#001122");
-    let req_high = build_validated_load_request("eDP-1", "walls/w.png".to_string(), &high_zoom, Some((true, u8::MAX, false)))
-        .expect("valid high zoom request");
-    assert_eq!(req_high.zoom, Some(2.5));
-    assert_eq!(req_high.volume, Some(100));
+    let list = checked_outputs([connector("a", true),connector("b", false)]).unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].make, "acme corp");
+    assert_eq!(list[0].model, "Model Desk");
+    assert!(checked_outputs([connector("a",false)]).unwrap().is_empty());
 }
 
 #[test]
-fn build_validated_fit_request_validates_outputs_and_maps_all_fit_modes() {
-    let poisoned = make_prefs("auto", f64::NAN, f64::INFINITY, f64::NEG_INFINITY, true, "bad");
-    assert!(build_validated_fit_request("", &poisoned, false).is_none());
-    assert!(build_validated_fit_request(" HDMI-A-1", &poisoned, false).is_none());
-    for ch in ALL_17_BIDI_CHARS {
-        assert!(build_validated_fit_request(&format!("{ch}HDMI-A-1"), &poisoned, false).is_none());
+fn draft_checks_choice_and_fallback_without_reading_files() {
+    let mut item = WallpaperSelectionEntry {
+        path: "冬日 snow".into(), mode: "live".into(), fallback: None,
+    };
+    for mode in ["live", "preview", "image", "video"] {
+        item.mode = mode.into();
+        assert!(valid_selection(&item));
     }
-
-    let fit: FitReq = build_validated_fit_request("DP-1", &poisoned, true)
-        .expect("valid output should construct fit request");
-    assert_eq!(fit.output.as_deref(), Some("DP-1"));
-    assert_eq!(fit.fit_mode, WallpaperdFitMode::Auto);
-    assert_eq!(fit.align_x, Some(0.0));
-    assert_eq!(fit.align_y, Some(0.0));
-    assert_eq!(fit.zoom, Some(1.0));
-    assert_eq!(fit.bg_color.as_deref(), Some("#0b0f14"));
-    assert_eq!(fit.blur_backdrop, Some(true));
-    assert_eq!(fit.finite_playback, Some(true));
-
-    for (mode_str, expected_mode) in [
-        ("auto", WallpaperdFitMode::Auto),
-        ("cover", WallpaperdFitMode::Cover),
-        ("contain", WallpaperdFitMode::Contain),
-        ("stretch", WallpaperdFitMode::Stretch),
-        ("center", WallpaperdFitMode::Center),
-        ("unknown-fallback", WallpaperdFitMode::Auto),
-    ] {
-        let prefs = make_prefs(mode_str, -1.0, 1.0, 2.5, false, "#224466");
-        let req = build_validated_fit_request("DP-2", &prefs, false)
-            .expect("valid fit request");
-        assert_eq!(req.fit_mode, expected_mode);
-        assert_eq!(req.align_x, Some(-1.0));
-        assert_eq!(req.align_y, Some(1.0));
-        assert_eq!(req.zoom, Some(2.5));
-        assert_eq!(req.bg_color.as_deref(), Some("#224466"));
-        assert_eq!(req.blur_backdrop, Some(false));
-        assert_eq!(req.finite_playback, Some(false));
+    for invalid in ["", "  ", "test\n", "test\u{200B}"] {
+        item.fallback = Some(invalid.into());
+        assert!(!valid_selection(&item));
+        item.fallback = None;
+        let path = std::mem::replace(&mut item.path, invalid.into());
+        assert!(!valid_selection(&item));
+        item.path = path;
     }
+    item.mode = "shell".into();
+    assert!(!valid_selection(&item));
 }
 
 #[test]
@@ -475,39 +333,4 @@ fn error_formatters_preserve_unicode_and_bound_multibyte_payloads() {
     assert_eq!(tok.chars().count(), ASSIGNMENT_LOG_TOKEN_MAX_CHARS);
     assert!(tok.ends_with('…'));
     assert_eq!(sanitize_assignment_display_text(&tok, ASSIGNMENT_LOG_TOKEN_MAX_CHARS), tok);
-}
-
-#[test]
-fn request_builders_boundary_volumes_colors_and_degenerate_floats() {
-    // Negative zero and subnormal values stay finite within bounds.
-    let neg_zero = clamp_finite_f64(-0.0, -1.0, 1.0, 0.5);
-    assert!(neg_zero.is_finite() && neg_zero == 0.0);
-    let subnormal = f64::MIN_POSITIVE / 2.0;
-    assert_eq!(clamp_finite_f64(subnormal, 0.0, 1.0, 0.5), subnormal);
-
-    // Volume boundary values: 99, 100, and 101 clamp cleanly to max 100.
-    let prefs = make_prefs("cover", 0.0, 0.0, 1.0, false, "");
-    for (raw_vol, expected_vol) in [(0_u8, 0_u8), (99, 99), (100, 100), (101, 100)] {
-        let req = build_validated_load_request(
-            "DP-1",
-            "walls/space\u{00A0}name.png".to_string(),
-            &prefs,
-            Some((false, raw_vol, false)),
-        )
-        .expect("valid request with volume boundary");
-        assert_eq!(req.volume, Some(expected_vol));
-        assert_eq!(req.bg_color.as_deref(), Some("#0b0f14"));
-    }
-
-    // Fit request rejects output names with internal/trailing Unicode space or control chars.
-    for bad_out in ["DP-1\u{00A0}", "DP\u{2003}-1", "DP-1\x7f", "DP-1\u{0085}"] {
-        assert!(build_validated_fit_request(bad_out, &prefs, true).is_none());
-    }
-
-    // Case/whitespace-padded fit mode strings normalize cleanly to Cover.
-    let fallback_prefs = make_prefs(" COVER ", 0.0, 0.0, 1.0, true, "#123456");
-    let fit = build_validated_fit_request("DP-1", &fallback_prefs, false)
-        .expect("valid fit request with normalized mode");
-    assert_eq!(fit.fit_mode, WallpaperdFitMode::Cover);
-    assert_eq!(fit.bg_color.as_deref(), Some("#123456"));
 }

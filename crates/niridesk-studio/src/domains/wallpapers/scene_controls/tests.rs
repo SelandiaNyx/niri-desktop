@@ -11,8 +11,9 @@ use niridesk_sys::WallpaperFitMode;
 
 use super::display_fit_card::{
     ALIGN_PCT_MAX, ALIGN_PCT_MIN, ZOOM_PCT_MAX, ZOOM_PCT_MIN, clamp_align_percent,
-    clamp_zoom_percent, take_slot,
+    clamp_zoom_percent,
 };
+use super::super::shared::take_slot;
 use super::helpers::{
     clamp_scene_slider_value, format_scene_layer_badge, format_scene_slider_value,
     format_signed_percent, parse_lwe_rgb_tuple, parse_lwe_rgb_tuple_strict,

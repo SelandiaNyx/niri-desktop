@@ -11,8 +11,7 @@ use niridesk_sys::{
     AppearanceDocument, ArchPackageReport, AudioController, AudioSnapshot, BluetoothSnapshot,
     ConfigFilesManager, ContainerVirtReport, CpuTopologyInfo, GamingSchedulerStatus,
     LanguageConfigFile, MangoHudPosition, MangoHudPreset, MangoHudStatus, NiriClient,
-    NiriSnapshotManager, RemoteSecurityReport, ScreenRecorderController, StorageOverview,
-    WallpaperBackendController, WallpaperStateFile,
+    NiriSnapshotManager, RemoteSecurityReport, StorageOverview, WallpaperStateFile,
     default_mangohud_config_path, load_user_desktop_state, read_system_timezone, state_root_dir,
 };
 
@@ -70,11 +69,21 @@ impl StudioRuntime {
         } else {
             LanguageConfigFile::load_from(&LanguageConfigFile::default_path())
         };
-        let wp_state = if gallery {
-            WallpaperStateFile::default()
-        } else {
-            WallpaperStateFile::load_default()
-        };
+        // This runs on the startup worker. Keep the exact bytes and
+        // metadata for later Studio edits. An unsafe file is read-only
+        // until the user can successfully reload it.
+        let wallpaper = (!gallery)
+            .then(|| {
+                niridesk_sys::wallpaper_engine::WallpaperDocument::open(
+                    &WallpaperStateFile::default_path(),
+                )
+                .ok()
+            })
+            .flatten();
+        let wp_state = wallpaper
+            .as_ref()
+            .map(|document| document.values().clone())
+            .unwrap_or_default();
 
         let socket_path = default_socket_path();
         let niri = if gallery {
@@ -93,11 +102,6 @@ impl StudioRuntime {
         let snapshot_mgr = NiriSnapshotManager::new(niri_dir, state_dir.join("recovery-snapshots"));
 
         let hw_monitor = Arc::new(Mutex::new(None));
-        let screen_recorder = Arc::new(tokio::sync::Mutex::new(ScreenRecorderController::new()));
-        let wallpaper_ctrl = Arc::new(tokio::sync::Mutex::new(WallpaperBackendController::new(
-            WallpaperStateFile::default_path(),
-            wp_state.clone(),
-        )));
 
         let theme_cfg = ActiveThemeConfig::from_files(&user_state, &app_file, &lang_file, 1.25);
 
@@ -222,8 +226,6 @@ impl StudioRuntime {
             snapshot_mgr,
             config_mgr,
             hw_monitor,
-            screen_recorder,
-            wallpaper_ctrl,
             niri_root_config,
         };
 
@@ -234,6 +236,7 @@ impl StudioRuntime {
             services,
             theme: theme_cfg,
             appearance,
+            wallpaper,
             initial,
         }
     }

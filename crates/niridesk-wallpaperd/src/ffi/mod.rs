@@ -124,6 +124,12 @@ const REQUIRED_WAYLAND_EGL_SYMBOLS: &[&str] = &[
 
 const REQUIRED_PIXBUF_SYMBOLS: &[&str] = &[
     "gdk_pixbuf_new_from_file",
+    "gdk_pixbuf_loader_new",
+    "gdk_pixbuf_loader_set_size",
+    "gdk_pixbuf_loader_write",
+    "gdk_pixbuf_loader_close",
+    "gdk_pixbuf_loader_get_pixbuf",
+    "g_signal_connect_data",
     "gdk_pixbuf_get_width",
     "gdk_pixbuf_get_height",
     "gdk_pixbuf_get_rowstride",

@@ -4,27 +4,33 @@
 //! so MP4 `-movflags +faststart` container headers finalize cleanly. Does NOT own screenshots
 //! ([`super::screenshot`]) or OCR/color swatches ([`super::ocr_and_color`]).
 
-use std::fs;
+mod receipt;
+mod settings;
+mod sources;
+
+use niridesk_fs::transaction::Directory;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use tokio::process::Child;
 
-use super::screenshot::{resolve_niridesk_capture_binary, sanitized_niridesk_capture_tokio_command};
+use super::screenshot::{
+    resolve_niridesk_capture_binary, sanitized_niridesk_capture_tokio_command,
+};
 use super::{CaptureError, command_in_path, default_recordings_dir, unique_capture_path};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecordTarget {
-    /// Capture primary/all desktop screens (`-w screen`).
+    /// Lock to a single Wayland output at recording start.
     Screen,
-    /// Capture via XDG Desktop Portal ScreenCast (`-w portal`).
+    /// Capture a single monitor or window via XDG Desktop Portal ScreenCast.
     Portal,
-    /// Capture currently focused window (`-w focused`).
+    /// Require an explicitly selected window stream from the system picker.
     FocusedWindow,
-    /// Capture a specific connector output such as `"DP-6"` (`-w DP-6`).
+    /// Capture one explicitly selected connector.
     Output(String),
 }
 
@@ -167,6 +173,8 @@ pub struct ScreenRecordingResult {
 
 struct ActiveRecording {
     child: Child,
+    ready: bool,
+    parent: Directory,
     pid: u32,
     fps: u32,
     started_at: Instant,
@@ -174,10 +182,7 @@ struct ActiveRecording {
 }
 
 /// Build the exact `niridesk-capture record` command line.
-pub fn build_native_recorder_args(
-    cfg: &ScreenRecorderConfig,
-    output_file: &Path,
-) -> Vec<String> {
+pub fn build_native_recorder_args(cfg: &ScreenRecorderConfig, output_file: &Path) -> Vec<String> {
     let audio = match (cfg.include_desktop_audio, cfg.include_microphone) {
         (true, true) => "both",
         (true, false) => "desktop",
@@ -266,7 +271,7 @@ impl ScreenRecorderController {
             return Ok(self.status());
         }
         if let RecordTarget::Output(name) = &cfg.target
-            && !is_safe_record_output_name(name)
+            && !ScreenRecorderConfig::valid_output(name)
         {
             return Err(CaptureError::CommandFailed(
                 "rejected unsafe recording output target".into(),
@@ -277,100 +282,98 @@ impl ScreenRecorderController {
             return Err(CaptureError::MissingTool("ffmpeg".into()));
         }
 
-        fs::create_dir_all(&cfg.output_dir)?;
+        if !cfg.output_dir.is_absolute() || cfg.output_dir.to_str().is_none() {
+            return Err(CaptureError::CommandFailed(
+                "recording needs an absolute UTF-8 output directory".into(),
+            ));
+        }
+        let parent = Directory::output_parent(&cfg.output_dir)?;
+        let (device, inode) = parent.identity()?;
         let output_path = unique_capture_path(&cfg.output_dir, "Recording", "mp4");
         let args = build_native_recorder_args(cfg, &output_path);
 
         let child = cmd
             .args(&args)
-            .stdout(Stdio::null())
+            .arg("--json")
+            // Old capture helpers could ignore an environment marker and
+            // record a screen rectangle for a requested window. Require a
+            // versioned argument that they reject before opening any file.
+            .arg(format!("--managed-v1={device}:{inode}"))
+            // No bytes are sent through stdin. Its write end is our
+            // lifetime token if this controller dies without sending SIGINT.
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
-        let pid = child.id().unwrap_or(0);
+        let pid = child.id().filter(|pid| *pid > 1).ok_or_else(|| {
+            CaptureError::CommandFailed("recording helper exited before launch".into())
+        })?;
 
         self.active = Some(ActiveRecording {
             child,
+            ready: false,
+            parent,
             pid,
             fps: cfg.fps.as_u32(),
             started_at: Instant::now(),
             output_path,
         });
-        Ok(self.status())
+        let status = self.status();
+        if !status.active {
+            return Err(CaptureError::CommandFailed(
+                "recording helper exited during startup".into(),
+            ));
+        }
+        Ok(status)
     }
 
-    /// Stop the active recording by sending `SIGINT` (required to finalize MP4 `-movflags +faststart` headers).
-    pub async fn stop(&mut self) -> Result<Option<ScreenRecordingResult>, CaptureError> {
-        self.prune_if_exited();
+    /// Wait for a complete first frame before reporting that recording is
+    /// active. A cancelled startup owns its child until kill_on_drop runs.
+    pub async fn start_confirmed(
+        &mut self,
+        cfg: &ScreenRecorderConfig,
+    ) -> Result<ScreenRecorderStatus, CaptureError> {
+        let begin = Instant::now();
+        // A stale UI or legacy shortcut may address an older capture
+        // executable. It must not substitute a screen region for a window.
+        if matches!(cfg.target, RecordTarget::Portal | RecordTarget::FocusedWindow)
+            && !Self::picker_targets().await.contains(&cfg.target)
+        {
+            return Err(CaptureError::CommandFailed(
+                "system recording source chooser unavailable".into(),
+            ));
+        }
+        self.start(cfg)?;
         let Some(mut rec) = self.active.take() else {
-            return Ok(None);
+            return Err(CaptureError::CommandFailed(
+                "no recording to confirm".into(),
+            ));
         };
-
-        let duration_ms = rec.started_at.elapsed().as_millis() as u64;
-        if let Ok(pid_i32) = i32::try_from(rec.pid)
-            && pid_i32 > 1
-        {
-            // SAFETY: `pid_i32` is strictly within `2..=i32::MAX` (never `-1`/group) and is our
-            // own unreaped `niridesk-capture record` child PID.
-            unsafe {
-                let _ = libc::kill(pid_i32, libc::SIGINT);
-            }
+        rec.confirm(&cfg.target, begin.elapsed()).await?;
+        self.active = Some(rec);
+        let status = self.status();
+        if !status.active {
+            return Err(CaptureError::CommandFailed(
+                "recording stopped during startup".into(),
+            ));
         }
+        Ok(status)
+    }
 
-        if tokio::time::timeout(Duration::from_secs(5), rec.child.wait())
-            .await
-            .is_err()
-        {
-            if let Ok(pid_i32) = i32::try_from(rec.pid)
-                && pid_i32 > 1
-            {
-                // SAFETY: `pid_i32` is strictly within `2..=i32::MAX` and is our own unresponsive
-                // unreaped child PID.
-                unsafe {
-                    let _ = libc::kill(pid_i32, libc::SIGTERM);
-                }
-            }
-            if tokio::time::timeout(Duration::from_secs(1), rec.child.wait())
-                .await
-                .is_err()
-            {
-                let _ = rec.child.kill().await;
-            }
+    /// A successful stop requires a valid receipt and the exact file from
+    /// that receipt. Never turn a nonzero exit or deadline into a save.
+    pub async fn stop(&mut self) -> Result<Option<ScreenRecordingResult>, CaptureError> {
+        match self.active.take() {
+            Some(rec) => rec.finish().await.map(Some),
+            None => Ok(None),
         }
-
-        let file_size_bytes = fs::metadata(&rec.output_path).map_or(0, |m| m.len());
-        Ok(Some(ScreenRecordingResult {
-            output_path: rec.output_path,
-            duration_ms,
-            file_size_bytes,
-        }))
     }
 }
 
 impl Drop for ScreenRecorderController {
     fn drop(&mut self) {
-        let Some(mut rec) = self.active.take() else {
-            return;
-        };
-        if let Ok(pid_i32) = i32::try_from(rec.pid)
-            && pid_i32 > 1
-        {
-            // Send SIGINT so `niridesk-capture record` can finalize MP4 headers rather than instant SIGKILL.
-            // SAFETY: `pid_i32` is strictly within `2..=i32::MAX` and is our own unreaped child PID.
-            unsafe {
-                let _ = libc::kill(pid_i32, libc::SIGINT);
-            }
-            for _ in 0..50 {
-                if matches!(rec.child.try_wait(), Ok(Some(_))) {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            // SAFETY: `pid_i32` is strictly within `2..=i32::MAX`; fallback SIGTERM + reap if child
-            // ignored SIGINT during Drop.
-            unsafe {
-                let _ = libc::kill(pid_i32, libc::SIGTERM);
-            }
-            let _ = rec.child.start_kill();
+        if let Some(rec) = self.active.take() {
+            rec.shutdown();
         }
     }
 }

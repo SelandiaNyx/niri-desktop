@@ -25,10 +25,14 @@ pub use clipboard_queue::{ClipboardIntent, ClipboardPacket};
 mod events;
 mod model;
 mod paste;
+mod stage_tray;
+pub use stage_tray::TrayPublication;
 pub use paste::PasteTarget;
 pub(crate) mod storage;
 mod theme_catalog;
 mod time_calendar;
+mod tray;
+pub use tray::{TrayDestination, TrayMenuRequest};
 #[cfg(test)]
 mod tests;
 

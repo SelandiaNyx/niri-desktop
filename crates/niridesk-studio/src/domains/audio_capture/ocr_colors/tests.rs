@@ -122,69 +122,55 @@ fn ocr_engine_badge_matrix_covers_all_eight_states_and_locale_purity() {
             true,
             true,
             BadgeKind::Ok,
-            "原生中英双语就绪",
-            "Native ZH+EN Ready",
+            "识字和扫码",
+            "Text and codes",
         ),
-        (
-            true,
-            false,
-            true,
-            BadgeKind::Ok,
-            "原生中英双语就绪",
-            "Native ZH+EN Ready",
-        ),
-        (
-            true,
-            true,
-            false,
-            BadgeKind::Ok,
-            "原生英文识字就绪",
-            "Native EN Ready",
-        ),
+        (true, true, false, BadgeKind::Accent, "仅识字", "Text only"),
+        (true, false, true, BadgeKind::Accent, "仅扫码", "Codes only"),
         (
             true,
             false,
             false,
-            BadgeKind::Ok,
-            "niridesk-capture OCR 就绪",
-            "niridesk-capture OCR Ready",
+            BadgeKind::Warn,
+            "缺少识别组件",
+            "Readers missing",
         ),
         (
             false,
             true,
             true,
-            BadgeKind::Ok,
-            "中英双语包已就绪",
-            "Chinese + English Ready",
-        ),
-        (
-            false,
-            false,
-            true,
-            BadgeKind::Ok,
-            "中英双语包已就绪",
-            "Chinese + English Ready",
+            BadgeKind::Warn,
+            "缺少截图助手",
+            "Capture unavailable",
         ),
         (
             false,
             true,
             false,
-            BadgeKind::Accent,
-            "英文识别包已就绪",
-            "English Pack Ready",
+            BadgeKind::Warn,
+            "缺少截图助手",
+            "Capture unavailable",
+        ),
+        (
+            false,
+            false,
+            true,
+            BadgeKind::Warn,
+            "缺少截图助手",
+            "Capture unavailable",
         ),
         (
             false,
             false,
             false,
             BadgeKind::Warn,
-            "未安装 OCR 语言包",
-            "OCR Language Pack Missing",
+            "缺少截图助手",
+            "Capture unavailable",
         ),
     ];
 
-    for (native, tess, chi, want_kind, want_zh, want_en) in MATRIX {
-        let (zh_kind, zh_txt) = format_ocr_engine_badge(native, tess, chi, UiLocale::ZhCn);
+    for (native, text, code, want_kind, want_zh, want_en) in MATRIX {
+        let (zh_kind, zh_txt) = format_ocr_engine_badge(native, text, code, UiLocale::ZhCn);
         assert_eq!(zh_kind, want_kind);
         assert_eq!(zh_txt, want_zh);
         assert_eq!(
@@ -192,7 +178,7 @@ fn ocr_engine_badge_matrix_covers_all_eight_states_and_locale_purity() {
             Ok(())
         );
 
-        let (en_kind, en_txt) = format_ocr_engine_badge(native, tess, chi, UiLocale::EnUs);
+        let (en_kind, en_txt) = format_ocr_engine_badge(native, text, code, UiLocale::EnUs);
         assert_eq!(en_kind, want_kind);
         assert_eq!(en_txt, want_en);
         assert_eq!(
@@ -213,12 +199,8 @@ fn ocr_tooltip_swatch_badges_and_cancel_error_obey_single_language_copy() {
                 niridesk_design::validate_single_language_copy(d_loc, tip),
                 Ok(())
             );
-            let expected_engine = if native {
-                "niridesk-capture"
-            } else {
-                "tesseract"
-            };
-            assert!(tip.contains(expected_engine));
+            assert!(!tip.is_empty());
+            assert_ne!(tip, ocr_engine_tooltip(!native, loc));
         }
 
         // Raw formatter reflects its input; production callers (`mod.rs` via

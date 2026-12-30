@@ -451,10 +451,7 @@ pub(crate) fn resolve_stage_rail_tooltip_rich(
                 ));
             }
             if let Some(item_id) = other.strip_prefix("tray:")
-                && let Some(item) = model
-                    .tray_items
-                    .iter()
-                    .find(|it| it.registered_id == item_id)
+                && let Some(item) = model.stage_tray_item(item_id)
             {
                 return Some(resolve_tray_item_identity(item, &model.desktop_apps, loc));
             }

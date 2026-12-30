@@ -12,8 +12,8 @@
 //! (`launchers/`).
 //!
 //! ## Fault-Isolation & Sync Invariants
-//! - `niridesk-wallpaperd` EOF notifications and 30s playlist ticks both reload `wallpaper.json`
-//!   if its mtime changed so edits saved in `niridesk-studio` take effect immediately.
+//! - Passive file notifications can only tighten audio and pause limits.
+//!   New playback and playlist settings require a confirmed request.
 //! - Disk fallback resolution releases the library `RwLock` before invoking
 //!   `tokio::task::spawn_blocking` so filesystem I/O never blocks a Tokio worker thread.
 
@@ -22,7 +22,9 @@ mod lifecycle;
 mod playlist_and_sync;
 mod prepare;
 mod requests;
+mod review;
 mod stage_bridge;
+mod topology;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -38,13 +40,12 @@ use tokio::sync::{Notify, RwLock, mpsc, oneshot};
 use crate::state::UiEvent;
 
 #[cfg(test)]
-pub(super) use self::helpers::{
-    dispatch_wallpaper_render_action, resolve_wallpaper_item_for_path,
-};
+pub(super) use self::helpers::{dispatch_wallpaper_render_action, resolve_wallpaper_item_for_path};
 use self::helpers::{find_wallpaper_item_in_library, resolve_wallpaper_item_from_disk};
 
 /// Read-only compositor, audio, and performance context needed when applying or syncing wallpapers.
 pub(super) struct WallpaperEnv<'a> {
+    pub(super) connected: Vec<String>,
     pub(super) primary_output: Option<String>,
     pub(super) primary_dims: Option<(u32, u32)>,
     pub(super) occluded: bool,
@@ -80,6 +81,9 @@ pub(super) struct WallpaperWorker {
     pub(super) boot_done: bool,
     boot_retry_left: u8,
     last_wp_mtime: Option<SystemTime>,
+    topology: topology::Recovery,
+    layout_revision: Option<[u8; 32]>,
+    presented: Option<niridesk_sys::wallpaper_engine::WallpaperSelectionEntry>,
     ephemeral: bool,
     ui_tx: mpsc::UnboundedSender<UiEvent>,
 }
@@ -90,7 +94,10 @@ impl WallpaperWorker {
         // Old runtime PID files cannot establish ownership. The controller
         // verifies a live endpoint before attaching to a surviving renderer.
         let mut controller = if ephemeral {
-            WallpaperBackendController::new(PathBuf::from("/dev/null"), WallpaperStateFile::default())
+            WallpaperBackendController::new(
+                PathBuf::from("/dev/null"),
+                WallpaperStateFile::default(),
+            )
         } else {
             WallpaperBackendController::from_default_state()
         };
@@ -133,6 +140,9 @@ impl WallpaperWorker {
             boot_done: ephemeral,
             boot_retry_left: if ephemeral { 0 } else { 2 },
             last_wp_mtime: None,
+            topology: topology::Recovery::default(),
+            layout_revision: None,
+            presented: None,
             ephemeral,
             ui_tx: ui_tx.clone(),
         }
@@ -151,17 +161,31 @@ impl WallpaperWorker {
                 lib.assets_dir.clone(),
             )
         };
-        if mem_hit.is_some() {
-            return (mem_hit, assets_dir);
-        }
-        let raw_owned = raw_path.to_string();
-        let state_clone = self.controller.state().clone();
-        let disk_hit = tokio::task::spawn_blocking(move || {
-            resolve_wallpaper_item_from_disk(&raw_owned, &state_clone)
-        })
-        .await
-        .ok()
-        .flatten();
+        // A catalog key is evidence about a file, never permission to
+        // replace an explicit file with its containing project. An old
+        // project entry must resolve to the same kind and media path.
+        let key = if std::path::Path::new(raw_path).is_absolute() {
+            raw_path.to_owned()
+        } else if let Some(item) = &mem_hit {
+            item.canonical_key.clone()
+        } else {
+            return (None, assets_dir);
+        };
+        let state = self.controller.state().clone();
+        let Ok(permit) = self.image_budget.clone().try_acquire_owned() else {
+            return (None, assets_dir);
+        };
+        let worker = tokio::task::spawn_blocking(move || {
+            let _guard = permit;
+            let item = resolve_wallpaper_item_from_disk(&key, &state)?;
+            if let Some(expected) = mem_hit && (expected.kind != item.kind
+                || expected.media_path.as_os_str() != item.media_path.as_os_str()) {
+                return None;
+            }
+            Some(item)
+        });
+        let disk_hit = tokio::time::timeout(Duration::from_millis(900), worker)
+            .await.ok().and_then(Result::ok).flatten();
         (disk_hit, assets_dir)
     }
 

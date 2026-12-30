@@ -1,6 +1,8 @@
 //! Per-output Wayland state, fractional-scale sizing, safe teardown, and Wayland protocol
 //! `Dispatch` implementations for `niridesk-wallpaperd`.
 
+mod frames;
+
 use std::ffi::c_void;
 
 use niridesk_wayland::official::wp_fractional_scale_v1::wp_fractional_scale_v1::{
@@ -29,12 +31,15 @@ use super::DaemonApp;
 /// Per-output runtime state in the native Wayland wallpaper daemon.
 pub(super) struct WaylandOutputState {
     pub(super) output_name: String,
+    /// Synthetic output-N labels and sanitized aliases cannot authorize
+    /// connector-specific assignments.
+    pub(super) named: bool,
     pub(super) wl_output: wl_output::WlOutput,
     pub(super) wl_surface: wl_surface::WlSurface,
     pub(super) layer_surface: ZwlrLayerSurfaceV1,
     pub(super) viewport: Option<WpViewport>,
     pub(super) fractional_scale: Option<WpFractionalScaleV1>,
-    pub(super) frame_callback: Option<wl_callback::WlCallback>,
+    pub(super) frames: frames::Frames,
 
     pub(super) logical_width: u32,
     pub(super) logical_height: u32,
@@ -64,7 +69,6 @@ pub(super) struct WaylandOutputState {
     pub(super) renderer: Option<OutputSurfaceRenderer>,
     pub(super) mpv: Option<MpvPlayer>,
 
-    pub(super) frame_ready: bool,
     pub(super) needs_redraw: bool,
     pub(super) pending_initial_load: bool,
     pub(super) color_sampled_for_current: bool,
@@ -82,6 +86,24 @@ impl WaylandOutputState {
         }
         let s = self.integer_scale.clamp(1, 4) as u32;
         (lw.saturating_mul(s), lh.saturating_mul(s), s * 120)
+    }
+
+    /// Normal videos can redraw after a resize. A parked video has
+    /// deliberately released its decoder. Keep its only surviving frame
+    /// while the window adapts to a new geometry or fractional scale.
+    fn resize_renderer(&mut self, egl: &mut EglState, width: u32, height: u32) {
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+        let (w, h) = (u32_to_i32_clamped(width), u32_to_i32_clamped(height));
+        if self.media_kind == Some(MediaKind::Video) && self.mpv.is_none() {
+            renderer.resize_window_only(w, h);
+        } else {
+            let _ = renderer.resize(egl, w, h);
+            if self.media_kind == Some(MediaKind::Image) {
+                let _ = renderer.render_static_into_curr(egl, &self.display);
+            }
+        }
     }
 
     pub(super) fn apply_surface_scale_state(&self) {
@@ -128,7 +150,7 @@ impl WaylandOutputState {
                 .as_ref()
                 .and_then(|m| m.active_hwdec().map(ToOwned::to_owned)),
             crossfade_active: self.crossfade.uses_previous_snapshot(),
-            frame_callbacks_active: self.frame_callback.is_some(),
+            frame_callbacks_active: self.frames.pending(),
         }
     }
 
@@ -152,7 +174,7 @@ impl WaylandOutputState {
         if let Some(mut rend) = self.renderer.take() {
             rend.destroy(egl);
         }
-        let _ = self.frame_callback.take();
+        self.frames.retire();
         self.layer_surface.destroy();
         if let Some(fs) = self.fractional_scale.take() {
             fs.destroy();
@@ -227,7 +249,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for DaemonApp {
                         registry.bind(name, version.min(4), qh, name);
                     if state.compositor.is_some()
                         && state.layer_shell.is_some()
-                        && state.viewporter.is_some()
+                        && (state.globals_discovered || state.viewporter.is_some())
                     {
                         state.bind_layer_surface_for_output(name, out, qh);
                     } else {
@@ -253,6 +275,17 @@ impl Dispatch<wl_output::WlOutput, u32> for DaemonApp {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+        let changed = state
+            .outputs
+            .get(global_name)
+            .is_some_and(|out| match &event {
+                wl_output::Event::Scale { factor } => (*factor).clamp(1, 4) != out.integer_scale,
+                wl_output::Event::Name { name } => name != &out.output_name,
+                _ => false,
+            });
+        if changed {
+            state.cancel_for_output(*global_name);
+        }
         let Some(out) = state.outputs.get_mut(global_name) else {
             return;
         };
@@ -264,6 +297,7 @@ impl Dispatch<wl_output::WlOutput, u32> for DaemonApp {
                     .take(128)
                     .collect();
                 let trimmed = clean.trim();
+                out.named = !trimmed.is_empty() && trimmed == name;
                 if !trimmed.is_empty() {
                     out.output_name = trimmed.to_string();
                 }
@@ -274,16 +308,7 @@ impl Dispatch<wl_output::WlOutput, u32> for DaemonApp {
                     out.integer_scale = clamped;
                     if out.configured {
                         let (pw, ph, _) = out.physical_geometry();
-                        if let Some(ref mut rend) = out.renderer {
-                            let _ = rend.resize(
-                                &mut state.egl,
-                                u32_to_i32_clamped(pw),
-                                u32_to_i32_clamped(ph),
-                            );
-                            if out.media_kind == Some(MediaKind::Image) {
-                                let _ = rend.render_static_into_curr(&mut state.egl, &out.display);
-                            }
-                        }
+                        out.resize_renderer(&mut state.egl, pw, ph);
                         out.needs_redraw = true;
                     }
                 }
@@ -304,22 +329,19 @@ impl Dispatch<WpFractionalScaleV1, u32> for DaemonApp {
     ) {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event
             && scale > 0
-            && let Some(out) = state.outputs.get_mut(global_name)
-            && out.preferred_scale_120 != Some(scale)
+            && state
+                .outputs
+                .get(global_name)
+                .is_some_and(|out| out.preferred_scale_120 != Some(scale))
         {
+            state.cancel_for_output(*global_name);
+            let Some(out) = state.outputs.get_mut(global_name) else {
+                return;
+            };
             out.preferred_scale_120 = Some(scale);
             if out.configured {
                 let (pw, ph, _) = out.physical_geometry();
-                if let Some(ref mut rend) = out.renderer {
-                    let _ = rend.resize(
-                        &mut state.egl,
-                        u32_to_i32_clamped(pw),
-                        u32_to_i32_clamped(ph),
-                    );
-                    if out.media_kind == Some(MediaKind::Image) {
-                        let _ = rend.render_static_into_curr(&mut state.egl, &out.display);
-                    }
-                }
+                out.resize_renderer(&mut state.egl, pw, ph);
                 out.needs_redraw = true;
             }
         }
@@ -342,6 +364,12 @@ impl Dispatch<ZwlrLayerSurfaceV1, u32> for DaemonApp {
                 height,
             } => {
                 layer_surface.ack_configure(serial);
+                if state.outputs.get(global_name).is_some_and(|out| {
+                    (width > 0 && width != out.logical_width)
+                        || (height > 0 && height != out.logical_height)
+                }) {
+                    state.cancel_for_output(*global_name);
+                }
                 let Some(out) = state.outputs.get_mut(global_name) else {
                     return;
                 };
@@ -374,15 +402,8 @@ impl Dispatch<ZwlrLayerSurfaceV1, u32> for DaemonApp {
                             return;
                         }
                     }
-                } else if let Some(ref mut rend) = out.renderer {
-                    let _ = rend.resize(
-                        &mut state.egl,
-                        u32_to_i32_clamped(pw),
-                        u32_to_i32_clamped(ph),
-                    );
-                    if out.media_kind == Some(MediaKind::Image) {
-                        let _ = rend.render_static_into_curr(&mut state.egl, &out.display);
-                    }
+                } else {
+                    out.resize_renderer(&mut state.egl, pw, ph);
                 }
 
                 out.configured = true;
@@ -418,12 +439,10 @@ impl Dispatch<wl_callback::WlCallback, u32> for DaemonApp {
     ) {
         if let wl_callback::Event::Done { .. } = event
             && let Some(out) = state.outputs.get_mut(global_name)
-            && out.frame_callback.as_ref() == Some(proxy)
+            && out.frames.finish(proxy)
         {
             // A Done queued before a rollback cannot acknowledge the next
             // load. Only the callback attached to this swap is eligible.
-            out.frame_callback = None;
-            out.frame_ready = true;
             state.note_frame(*global_name);
         }
     }

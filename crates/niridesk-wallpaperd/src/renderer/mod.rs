@@ -13,3 +13,4 @@ mod render_target;
 pub use egl_state::EglState;
 pub use gl_programs::RenderError;
 pub use output_renderer::OutputSurfaceRenderer;
+pub(crate) use output_renderer::is_valid_rgba_image;

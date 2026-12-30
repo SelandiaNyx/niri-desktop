@@ -74,7 +74,7 @@ pub(super) struct ScenePropsPanelCtx {
     pub(super) scene_props_box: gtk4::Box,
     pub(super) scene_props_item_badge: gtk4::Label,
     pub(super) reset_scene_props_btn: gtk4::Button,
-    pub(super) persist_scene_and_sync: Rc<dyn Fn(u64)>,
+    pub(super) persist_scene_and_sync: Rc<dyn Fn()>,
     pub(super) loc: UiLocale,
 }
 
@@ -216,7 +216,7 @@ pub(super) fn build_scene_props_rebuilder(ctx: ScenePropsPanelCtx) -> SceneProps
                                     &pk,
                                     if is_on { "1" } else { "0" },
                                 );
-                                sync_c(0);
+                                sync_c();
                                 glib::Propagation::Proceed
                             });
                             card.append(&lbl);
@@ -263,7 +263,7 @@ pub(super) fn build_scene_props_rebuilder(ctx: ScenePropsPanelCtx) -> SceneProps
                                     lbl.set_text(&formatted);
                                 }
                                 st_c.borrow_mut().set_scene_property(&ck, &pk, &formatted);
-                                sync_c(180);
+                                sync_c();
                             });
                             (card, false)
                         }
@@ -314,7 +314,7 @@ pub(super) fn build_scene_props_rebuilder(ctx: ScenePropsPanelCtx) -> SceneProps
                                         }
                                     }
                                     st_c.borrow_mut().set_scene_property(&ck, &pk, &target_val);
-                                    sync_c(0);
+                                    sync_c();
                                 });
                             }
                             card.append(&flow_opts);
@@ -405,7 +405,7 @@ pub(super) fn build_scene_props_rebuilder(ctx: ScenePropsPanelCtx) -> SceneProps
                                     entry_c.set_text(&norm);
                                     if let Some(sw_c) = sw_w.upgrade() { sw_c.queue_draw(); }
                                     st_c.borrow_mut().set_scene_property(&ck, &pk, &norm);
-                                    sync_c(0);
+                                    sync_c();
                                 })
                             };
                             let c = Rc::clone(&commit_color);
@@ -446,7 +446,7 @@ pub(super) fn build_scene_props_rebuilder(ctx: ScenePropsPanelCtx) -> SceneProps
                                     let Some(entry_c) = entry_w.upgrade() else { return; };
                                     let txt = entry_c.text().to_string();
                                     st_c.borrow_mut().set_scene_property(&ck, &pk, &txt);
-                                    sync_c(0);
+                                    sync_c();
                                 })
                             };
                             let c = Rc::clone(&commit_txt);

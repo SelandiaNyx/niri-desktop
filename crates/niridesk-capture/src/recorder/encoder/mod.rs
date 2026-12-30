@@ -2,7 +2,7 @@
 //! for the pure-Rust `niridesk-capture record` screen recorder.
 //!
 //! Decomposed into cohesive submodules under `crates/niridesk-capture/src/recorder/encoder/`:
-//! - `process_utils`: bounded pipe draining, isolated process-group wait/kill, and `ffmpeg` probe.
+//! - `process_utils`: bounded anonymous output and executable resolution for the FFmpeg probe.
 //! - `discovery_and_args`: numeric `renderD*` discovery, strict vendor-aware encoder selection
 //!   (never mis-selecting NVENC on non-NVIDIA hosts), option-injection-safe `ffmpeg` argv builder.
 //! - `synthetic`: bounded, descriptor-only MP4 self-test independent of the display and GPU.
@@ -21,14 +21,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::CaptureError;
 
+pub(super) use discovery_and_args::to_descriptor;
 pub use discovery_and_args::{
     build_ffmpeg_record_args, discover_primary_render_node, discover_render_node_in,
     ffmpeg_encoders_contains, select_encoder_backend,
 };
 pub use process_utils::probe_ffmpeg_encoders;
-pub(super) use process_utils::{
-    MAX_FFMPEG_STDERR_BYTES, drain_stream_tail_bounded, wait_child_bounded,
-};
+pub(super) use process_utils::{MAX_FFMPEG_STDERR_BYTES, SANITIZED_PATH, resolve_bin_in_abs_path};
 pub use synthetic::verify_synthetic_encode_mp4;
 
 /// Recording target mode requested on the `niridesk-capture record` command line.
@@ -39,7 +38,7 @@ pub enum RecordTargetArg {
     Screen,
     /// Acquire stream authorization via XDG Desktop Portal ScreenCast (`org.freedesktop.portal.ScreenCast`).
     Portal,
-    /// Capture the currently focused Niri window region via `SnapSolver` + `zwlr_screencopy_manager_v1`.
+    /// Ask the system picker for one window. Never crop the screen to infer a window.
     FocusedWindow,
     /// Capture a named Wayland connector output (e.g. `"HDMI-A-1"` or `"eDP-1"`).
     Output(String),

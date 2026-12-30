@@ -31,11 +31,17 @@ async fn decode_precedes_persistence_and_delivery_never_reopens_the_path() {
         .controller
         .set_wallpaperd_socket_path(dir.path().join("absent.sock"));
 
+    let reviewed = worker.controller.read_preferences().await.unwrap();
+    worker.controller.adopt_preferences(reviewed).unwrap();
     let valid = sample_png();
     fs::write(&image, &valid).unwrap();
     let item = resolve_wallpaper_item_from_disk(image.to_str().unwrap(), worker.controller.state())
         .unwrap();
     let presented = worker.apply_checked(&item, None, None, None).await.unwrap();
+    // Image preparation and replays never author a choice. Only the
+    // explicit acknowledgement path may publish this selection.
+    assert!(!state_file.exists());
+    worker.controller.persist_selection().await.unwrap();
     let previous = worker.controller.state().clone();
     let saved = fs::read(&state_file).unwrap();
     fs::remove_file(&image).unwrap();

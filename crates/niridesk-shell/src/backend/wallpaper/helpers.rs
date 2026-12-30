@@ -16,9 +16,8 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use niridesk_sys::{
-    AspectCategory, WallpaperBackendController, WallpaperItem, WallpaperKind,
-    WallpaperLibrarySnapshot, WallpaperRenderAction, WallpaperResolution, WallpaperSource,
-    WallpaperStateFile, parse_workshop_project_dir, sha256_hex,
+    WallpaperBackendController, WallpaperItem, WallpaperLibrarySnapshot, WallpaperRenderAction,
+    WallpaperStateFile, parse_workshop_project_dir, wallpaper_engine::describe_standalone_media_file,
 };
 use tokio::sync::mpsc;
 
@@ -40,49 +39,26 @@ pub(super) async fn sync_wp_controller_prefs_from_disk_if_changed(
     // Stage the timestamp locally. A failed parse must not make a broken
     // preference file look current to a later explicit reload.
     let mut candidate = *last_mtime;
-    if file_mtime_if_changed(&disk_path, &mut candidate).await && reload_from(ctrl, disk_path).await
+    if file_mtime_if_changed(&disk_path, &mut candidate).await
+        && let Ok(document) = ctrl.read_preferences().await
     {
+        // A failed reviewed replacement may already be on disk. Do not
+        // apply its audio or playlist to the previously accepted player.
+        ctrl.retain_restrictions(&document);
         *last_mtime = candidate;
     }
 }
 
-/// User requests must read a coherent snapshot even if an editor preserved
-/// the mtime. A missing file has documented defaults. Invalid JSON, unsafe
-/// paths and read errors leave the current display and selection untouched.
-pub(super) async fn reload_preferences(ctrl: &mut WallpaperBackendController) -> bool {
-    reload_from(ctrl, WallpaperStateFile::default_path()).await
-}
-
+#[cfg(test)]
 async fn reload_from(ctrl: &mut WallpaperBackendController, disk_path: std::path::PathBuf) -> bool {
-    let Ok(Ok(fresh)) =
-        tokio::task::spawn_blocking(move || WallpaperStateFile::load_from(&disk_path)).await
+    let Ok(Ok(fresh)) = tokio::task::spawn_blocking(move || {
+        niridesk_sys::wallpaper_engine::WallpaperDocument::open(&disk_path)
+    })
+    .await
     else {
         return false;
     };
-    let st = ctrl.state_mut();
-    st.roots = fresh.roots;
-    st.assets = fresh.assets;
-    st.display = fresh.display;
-    st.engine = fresh.engine;
-    st.audio = fresh.audio;
-    st.playlist = fresh.playlist;
-    st.favorites = fresh.favorites;
-    st.rating_filter = fresh.rating_filter;
-    st.manual_paused = fresh.manual_paused;
-    st.outputs = fresh.outputs;
-    if let Some(wp_props) = fresh.extra.get("wallpaper_properties") {
-        st.extra
-            .insert("wallpaper_properties".to_string(), wp_props.clone());
-    } else {
-        st.extra.remove("wallpaper_properties");
-    }
-    if let Some(scene_props) = fresh.extra.get("scene_properties") {
-        st.extra
-            .insert("scene_properties".to_string(), scene_props.clone());
-    } else {
-        st.extra.remove("scene_properties");
-    }
-    true
+    ctrl.adopt_preferences(fresh).is_ok()
 }
 
 /// Fast, allocation-minimal in-memory lookup against a scanned [`WallpaperLibrarySnapshot`].
@@ -90,19 +66,22 @@ pub(super) fn find_wallpaper_item_in_library(
     raw_path: &str,
     lib: &WallpaperLibrarySnapshot,
 ) -> Option<WallpaperItem> {
-    let trimmed = raw_path.trim();
-    if trimmed.is_empty() {
+    if raw_path.trim().is_empty() {
         return None;
     }
-    lib.items
-        .iter()
-        .find(|it| {
-            it.canonical_key == trimmed
-                || it.media_path == Path::new(trimmed)
-                || it.id == trimmed
-                || it.workshop_id.as_deref() == Some(trimmed)
-        })
-        .cloned()
+    let path = Path::new(raw_path);
+    let mut candidates = lib.items.iter().filter(|it| {
+        it.canonical_key == raw_path
+            || it.media_path.as_os_str() == path.as_os_str()
+            || (!path.is_absolute() && (it.id == raw_path || it.workshop_id.as_deref() == Some(raw_path)))
+    });
+    let first = candidates.next()?;
+    // Ambiguous short IDs cannot authorize one of several media files.
+    if candidates.any(|other| other.media_path != first.media_path ||
+        other.kind != first.kind || other.canonical_key != first.canonical_key) {
+        return None;
+    }
+    Some(first.clone())
 }
 
 /// Synchronous filesystem fallback resolver intended to run inside `tokio::task::spawn_blocking`
@@ -111,61 +90,17 @@ pub(super) fn resolve_wallpaper_item_from_disk(
     raw_path: &str,
     state: &WallpaperStateFile,
 ) -> Option<WallpaperItem> {
-    let trimmed = raw_path.trim();
-    if trimmed.is_empty() {
+    let path = Path::new(raw_path);
+    if !path.is_absolute() || raw_path.chars().any(char::is_control)
+        || path.components().any(|p| p == std::path::Component::ParentDir) {
         return None;
     }
-    let path = Path::new(trimmed);
-    if path.is_dir() {
-        let proj = path.join("project.json");
-        if proj.is_file() {
-            return parse_workshop_project_dir(path, &proj, state);
-        }
-    } else if path.is_file() {
-        if let Some(parent) = path.parent() {
-            let proj = parent.join("project.json");
-            if proj.is_file()
-                && let Some(item) = parse_workshop_project_dir(parent, &proj, state)
-            {
-                return Some(item);
-            }
-        }
-        let ext = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let kind = if matches!(ext.as_str(), "mp4" | "webm" | "mkv" | "mov" | "m4v" | "avi") {
-            WallpaperKind::Video
-        } else {
-            WallpaperKind::Image
-        };
-        let preview = (kind == WallpaperKind::Image).then(|| path.to_path_buf());
-        return Some(WallpaperItem {
-            id: sha256_hex(trimmed.as_bytes())[..16].to_string(),
-            workshop_id: None,
-            title: path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("Wallpaper")
-                .to_string(),
-            kind,
-            source: WallpaperSource::Local,
-            canonical_key: trimmed.to_string(),
-            project_dir: None,
-            media_path: path.to_path_buf(),
-            preview_path: preview,
-            tags: Vec::new(),
-            resolution: WallpaperResolution::Unknown,
-            dimensions: None,
-            aspect: AspectCategory::Standard16x9,
-            content_rating: "Everyone".to_string(),
-            favorite: state.is_favorite(trimmed),
-            file_size_bytes: std::fs::metadata(path).map_or(0, |m| m.len()),
-            modified_unix_secs: 0,
-        });
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if metadata.is_dir() {
+        // Only selecting the directory itself opts into its manifest.
+        return parse_workshop_project_dir(path, &path.join("project.json"), state);
     }
-    None
+    describe_standalone_media_file(path, state)
 }
 
 #[cfg(test)]
@@ -303,6 +238,19 @@ mod tests {
         assert_eq!(img.kind, WallpaperKind::Image);
         assert_eq!(img.preview_path, Some(png.clone()));
 
+        let other = dir.join("neighbour.mp4");
+        fs::write(&other, b"another video").unwrap();
+        fs::write(dir.join("project.json"), r#"{"type":"video","file":"neighbour.mp4","title":"Example"}"#).unwrap();
+        let direct = resolve_wallpaper_item_from_disk(mp4.to_str().unwrap(), &state).unwrap();
+        assert_eq!(direct.media_path, mp4);
+        assert_eq!(direct.canonical_key, mp4.to_str().unwrap());
+        let project = resolve_wallpaper_item_from_disk(dir.to_str().unwrap(), &state).unwrap();
+        assert_eq!(project.media_path, other);
+        let link = dir.join("link.mp4");
+        std::os::unix::fs::symlink(&mp4, &link).unwrap();
+        assert!(resolve_wallpaper_item_from_disk(link.to_str().unwrap(), &state).is_none());
+        assert!(resolve_wallpaper_item_from_disk("relative.mp4", &state).is_none());
+
         // Library hit must take precedence without falling back to disk.
         let mut lib_item = img.clone();
         lib_item.title = "FromLibrary".to_string();
@@ -314,6 +262,5 @@ mod tests {
         let hit = resolve_wallpaper_item_for_path("lib-key-1", &lib, &state)
             .expect("resolve library hit");
         assert_eq!(hit.title, "FromLibrary");
-
     }
 }

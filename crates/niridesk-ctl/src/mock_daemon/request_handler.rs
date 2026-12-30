@@ -138,6 +138,13 @@ pub(super) async fn handle_mock_request(
                 message: format!("locale={}", locale.as_code()),
             }
         }
+        // The standalone CLI mock has no media owner or durable receipt.
+        DaemonRequest::GetScreenRecording | DaemonRequest::SetScreenRecording { .. } => {
+            DaemonResponse::Error {
+                code: niridesk_ipc::ErrorCode::SubsystemUnavailable,
+                message: "recording_unconfirmed".into(),
+            }
+        }
         DaemonRequest::ScreenRecordToggle => {
             guard.snapshot.recording_active = !guard.snapshot.recording_active;
             guard.sync_snapshot_surfaces();
@@ -161,6 +168,9 @@ pub(super) async fn handle_mock_request(
                 message: "ocr captured".to_string(),
             }
         }
+        // The mock has no renderer or reviewed file and cannot issue a
+        // receipt for actual playback, including in an ephemeral session.
+        DaemonRequest::WallpaperReviewed { .. } => niridesk_ipc::WallpaperResult::Unconfirmed.response(),
         DaemonRequest::WallpaperCycle => DaemonResponse::Ack {
             message: "wallpaper cycled".to_string(),
         },

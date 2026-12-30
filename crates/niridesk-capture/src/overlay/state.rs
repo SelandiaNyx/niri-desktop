@@ -76,6 +76,8 @@ pub(super) struct CaptureSessionState {
     // Requested behaviors & outputs
     pub(super) enter_annotate_after_select: bool,
     pub(super) ocr_on_select: bool,
+    /// Kept across keyboard toggles, annotation tools and nested pin windows.
+    pub(super) copy_text_after_scan: bool,
     pub(super) qr_on_select: bool,
     pub(super) pin_on_finish: bool,
     pub(super) copy_on_finish: bool,
@@ -298,4 +300,3 @@ pub(super) fn compute_live_selection_rect(st: &CaptureSessionState) -> Option<Re
         }),
     }
 }
-

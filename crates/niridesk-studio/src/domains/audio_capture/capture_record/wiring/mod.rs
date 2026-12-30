@@ -1,7 +1,7 @@
 //! Signal wiring and off-thread task orchestration for Domain 4 card `"capture-center"`.
 //!
 //! - **What this module owns**: Thin facade coordinating cohesive sub-modules:
-//!   - `config_sync`: Off-thread `screen-recorder.json` loading and option-control bindings.
+//!   - `config_sync`: Reviewed `screen-recorder.json` load/save/undo and option-control bindings.
 //!   - `probe`: Off-thread binary availability and authoritative daemon `recording_active` probe.
 //!   - `screenshots`: Off-thread output-folder launch and region/window/screen screenshot actions.
 //!   - `recorder`: Single-owner `niridesk-shell` recording toggle with local offline fallback.
@@ -16,6 +16,8 @@ mod probe;
 mod recorder;
 mod sanitize;
 mod screenshots;
+mod session;
+mod targets;
 
 #[cfg(test)]
 mod tests;
@@ -25,7 +27,6 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use niridesk_ipc::UiLocale;
-use niridesk_sys::default_recordings_dir;
 
 use super::ui_layout::CaptureRecordWidgets;
 use crate::domains::DomainCoordinator;
@@ -42,10 +43,19 @@ pub(super) fn wire_capture_record_widgets(
     native_capture_available: bool,
     loc: UiLocale,
 ) {
-    config_sync::wire_config_load_and_options(w, runtime, coord);
-    probe::wire_availability_probe(w, runtime, coord, native_capture_available, loc);
+    let controls = recorder::Controls::new(w, runtime.read_only_mode || runtime.gallery, loc);
+    let targets = targets::Picker::wire(w, runtime, coord, controls.clone(), loc);
+    config_sync::wire_config_load_and_options(w, runtime, coord, targets, controls.clone(), loc);
+    probe::wire_availability_probe(
+        w,
+        runtime,
+        coord,
+        native_capture_available,
+        controls.clone(),
+        loc,
+    );
 
-    let last_capture_dir: Rc<RefCell<PathBuf>> = Rc::new(RefCell::new(default_recordings_dir()));
+    let last_capture_dir: Rc<RefCell<PathBuf>> = Rc::new(RefCell::new(PathBuf::new()));
     screenshots::wire_open_folder_and_screenshots(w, runtime, coord, &last_capture_dir, loc);
-    recorder::wire_recording_toggle(w, runtime, coord, last_capture_dir, loc);
+    recorder::wire_recording_toggle(w, runtime, coord, last_capture_dir, controls, loc);
 }

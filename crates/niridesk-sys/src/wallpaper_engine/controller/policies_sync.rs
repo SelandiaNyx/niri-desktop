@@ -45,6 +45,16 @@ impl WallpaperBackendController {
         perf_mode: PerfMode,
         gaming_pause_wallpaper: bool,
     ) -> WallpaperPauseState {
+        self.update_auto_pause(output_occluded, perf_mode, gaming_pause_wallpaper);
+        self.apply_effective_pause_state().await
+    }
+
+    fn update_auto_pause(
+        &mut self,
+        output_occluded: bool,
+        perf_mode: PerfMode,
+        gaming_pause_wallpaper: bool,
+    ) {
         let mut reasons = Vec::new();
         if output_occluded && self.state.engine.pause_fullscreen {
             reasons.push("fullscreen".to_string());
@@ -56,7 +66,6 @@ impl WallpaperBackendController {
             reasons.push("lock".to_string());
         }
         self.state.auto_pause_reasons = reasons;
-        self.apply_effective_pause_state().await
     }
 
     async fn apply_effective_pause_state(&mut self) -> WallpaperPauseState {
@@ -75,6 +84,37 @@ impl WallpaperBackendController {
         }
     }
 
+    /// Compute the initial controls before preparing a replacement. Do
+    /// not briefly play unmuted or unpaused while the first frame loads,
+    /// and do not send new settings to the previous renderer on failure.
+    pub fn prepare_policy(
+        &mut self,
+        output_occluded: bool,
+        snapshot: &AudioSnapshot,
+        perf_mode: PerfMode,
+        gaming_pause: bool,
+        gaming_mute: bool,
+    ) {
+        self.update_auto_pause(output_occluded, perf_mode, gaming_pause);
+        self.update_auto_mute(snapshot, perf_mode, gaming_mute);
+    }
+
+    fn update_auto_mute(
+        &mut self,
+        snapshot: &AudioSnapshot,
+        perf_mode: PerfMode,
+        gaming_mute_wallpaper: bool,
+    ) {
+        self.smart_auto_muted = should_auto_mute_wallpaper(
+            false,
+            self.state.engine.auto_mute,
+            perf_mode,
+            gaming_mute_wallpaper,
+            &snapshot.sink_inputs,
+            self.active_renderer_pid(),
+        );
+    }
+
     /// Re-evaluate smart audio mute against active PipeWire `SinkInput`s and `PerfMode::Gaming`.
     pub async fn sync_smart_mute(
         &mut self,
@@ -83,17 +123,8 @@ impl WallpaperBackendController {
         perf_mode: PerfMode,
         gaming_mute_wallpaper: bool,
     ) -> bool {
-        let wp_pid = self.active_renderer_pid();
-        let auto_triggered = should_auto_mute_wallpaper(
-            false,
-            self.state.engine.auto_mute,
-            perf_mode,
-            gaming_mute_wallpaper,
-            &snapshot.sink_inputs,
-            wp_pid,
-        );
-        self.smart_auto_muted = auto_triggered;
-        let mute_now = self.state.audio.muted || auto_triggered;
+        self.update_auto_mute(snapshot, perf_mode, gaming_mute_wallpaper);
+        let mute_now = self.effective_muted_for_live_display();
         self.effective_muted = mute_now;
 
         self.wallpaperd
@@ -123,11 +154,12 @@ impl WallpaperBackendController {
         interval: PlaylistInterval,
         order: PlaylistOrder,
     ) -> Result<(), WallpaperError> {
-        self.state.playlist.enabled = enabled;
-        self.state.playlist.trigger = trigger.as_legacy_str().to_string();
-        self.state.playlist.minutes = interval.minutes();
-        self.state.playlist.order = order.as_legacy_str().to_string();
-        self.save_state()
+        let mut playlist = self.state.playlist.clone();
+        playlist.enabled = enabled;
+        playlist.trigger = trigger.as_legacy_str().to_string();
+        playlist.minutes = interval.minutes();
+        playlist.order = order.as_legacy_str().to_string();
+        self.persist_playlist(playlist)
     }
 
     pub fn select_next_wallpaper<'a>(
@@ -135,6 +167,9 @@ impl WallpaperBackendController {
         library: &'a [WallpaperItem],
         filter: &WallpaperLibraryFilter,
     ) -> Option<&'a WallpaperItem> {
+        if self.suppress_rotation() {
+            return None;
+        }
         self.scheduler
             .select_next_wallpaper(&self.state, library, filter)
     }
@@ -145,9 +180,20 @@ impl WallpaperBackendController {
         library: &'a [WallpaperItem],
         filter: &WallpaperLibraryFilter,
     ) -> Option<&'a WallpaperItem> {
+        // A single global timer or EOF cannot replace independent sources.
+        // Leave the deck untouched until the caller returns to global mode.
+        if self.suppress_rotation() {
+            return None;
+        }
         let paused = self.is_effectively_paused();
         let playing_video = self.is_playing_video_renderer();
-        self.scheduler
-            .poll_playlist_due(&self.state, paused, playing_video, now_ms, library, filter)
+        self.scheduler.poll_playlist_due(
+            &self.state,
+            paused,
+            playing_video,
+            now_ms,
+            library,
+            filter,
+        )
     }
 }

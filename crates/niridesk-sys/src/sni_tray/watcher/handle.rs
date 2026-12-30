@@ -1,6 +1,6 @@
 //! Lifecycle handle for the session `StatusNotifierWatcher` + `StatusNotifierHost` daemon.
 //!
-//! Spawns `NameOwnerChanged` disconnect pruning and SNI item update signal monitoring,
+//! Tracks `NameOwnerChanged` transfers and disconnects and verifies SNI update signals,
 //! exposes watch/broadcast channels, and fetches bounded concurrent item snapshots.
 //! Does NOT define D-Bus interface schemas or registry eviction rules.
 
@@ -59,7 +59,7 @@ impl StatusNotifierWatcherHandle {
 
     /// Start `StatusNotifierWatcher` (`org.kde.StatusNotifierWatcher` +
     /// `org.freedesktop.StatusNotifierWatcher`) at `/StatusNotifierWatcher` on the session bus,
-    /// register `org.kde.StatusNotifierHost-<pid>`, and monitor `NameOwnerChanged` disconnects.
+    /// register `org.kde.StatusNotifierHost-<pid>`, and monitor transfers and disconnects.
     ///
     /// Enforces a shared internal [`Self::STARTUP_DBUS_TIMEOUT`] (5 s) across session connect,
     /// object serving, bus name acquisition, and host signal emission so standalone callers never
@@ -90,6 +90,19 @@ impl StatusNotifierWatcherHandle {
         timeout: Duration,
     ) -> Result<Self, SniError> {
         let (shared, items_rx, _initial_ev_rx) = WatcherSharedState::new();
+
+        // Subscribe before exporting either watcher name. Otherwise an application can
+        // register and transfer a name before the monitor task first gets scheduled.
+        let mut stream = Self::with_startup_timeout(
+            deadline,
+            timeout,
+            "StatusNotifierWatcher ownership subscription",
+            async {
+                let bus = zbus::fdo::DBusProxy::new(&conn).await?;
+                bus.receive_name_owner_changed().await
+            },
+        )
+        .await?;
 
         // Bound `object_server().at(...)`, `request_name(...)`, and initial signal emission under
         // the shared startup deadline before spawning background tasks (zero leaked tasks on timeout).
@@ -133,23 +146,22 @@ impl StatusNotifierWatcherHandle {
         let monitor_conn = conn.clone();
         let monitor_shared = Arc::clone(&shared);
         let monitor_task = tokio::spawn(async move {
-            let Ok(dbus) = zbus::fdo::DBusProxy::new(&monitor_conn).await else {
-                return;
-            };
-            let Ok(mut stream) = dbus.receive_name_owner_changed().await else {
-                return;
-            };
             while let Some(signal) = next_stream_item(&mut stream).await {
                 let Ok(args) = signal.args() else {
                     continue;
                 };
-                let new_owner_empty = args
-                    .new_owner()
-                    .as_ref()
-                    .is_none_or(|owner| owner.as_str().is_empty());
-                if new_owner_empty {
+                // A direct replacement has both old and new owners. Only the departed
+                // exporter's registration belongs to this signal.
+                if let Some(owner) = args.old_owner().as_ref() {
                     monitor_shared
-                        .prune_disconnected_bus_name(&monitor_conn, args.name().as_str())
+                        .owner_departed(
+                            &monitor_conn,
+                            args.name().as_str(),
+                            owner.as_str(),
+                            args.new_owner()
+                                .as_ref()
+                                .is_none_or(|next| next.as_str().is_empty()),
+                        )
                         .await;
                 }
             }
@@ -202,7 +214,8 @@ impl StatusNotifierWatcherHandle {
                         | "NewToolTip"
                         | "XAyatanaNewLabel"
                 ) && let Some(sender) = header.sender().map(|s| s.as_str())
-                    && sig_shared.is_registered_sender(sender).await
+                    && let Some(path) = header.path()
+                    && sig_shared.is_registered_signal(sender, path.as_str()).await
                 {
                     let next = sig_changes_tx.borrow().wrapping_add(1);
                     let _ = sig_changes_tx.send(next);
@@ -248,13 +261,24 @@ impl StatusNotifierWatcherHandle {
     /// Fetch full metadata (`Id`, `Title`, `IconName`, `IconPixmap`, `ToolTip`, `Menu`, etc.)
     /// for all currently registered tray items with bounded concurrency and per-item timeouts.
     pub async fn snapshot_all_items(&self, preferred_icon_px: u32) -> Vec<SniItemSnapshot> {
+        let mut snapshots = self.snapshot_pinned_items(preferred_icon_px).await;
+        // Preserve the public registration IDs for existing watcher consumers.
+        for item in &mut snapshots {
+            item.registered_id = format!("{}{}", item.bus_name, item.object_path);
+        }
+        snapshots
+    }
+
+    /// Fetch via unique destinations. The Shell uses these same addresses as its GTK/Stage
+    /// action IDs, so a replacement owner cannot inherit a previously rendered icon.
+    pub async fn snapshot_pinned_items(&self, preferred_icon_px: u32) -> Vec<SniItemSnapshot> {
         let icon_px = preferred_icon_px.clamp(16, 256);
-        let ids = self.registered_items().await;
+        let ids = self.shared.addresses().await;
         let total = ids.len();
         let mut ordered = vec![None; total];
         let mut set = JoinSet::new();
 
-        for (idx, reg_id) in ids.into_iter().enumerate() {
+        for (idx, address) in ids.into_iter().enumerate() {
             // Drain one in-flight task once at the concurrency cap so slow/stalled tray
             // items cannot burst-spawn unbounded D-Bus queries.
             while set.len() >= MAX_CONCURRENT_SNAPSHOT_QUERIES {
@@ -266,12 +290,25 @@ impl StatusNotifierWatcherHandle {
             }
             let conn = self.conn.clone();
             set.spawn(async move {
-                let client = SniItemClient::from_registered_id(conn, &reg_id).ok()?;
-                let res =
-                    tokio::time::timeout(ITEM_SNAPSHOT_TIMEOUT, client.query_snapshot(icon_px))
-                        .await
-                        .ok()?
-                        .ok()?;
+                let client = SniItemClient::new(conn, address.bus_name, address.object_path).ok()?;
+                let res = tokio::time::timeout(ITEM_SNAPSHOT_TIMEOUT, async {
+                    let owner = client.pin_owner().await.ok()?;
+                    // Never query an object exported by a replacement until that owner
+                    // has a verified registration for this exact object path.
+                    if address.unique_owner.as_deref() != Some(owner.bus_name()) {
+                        return None;
+                    }
+                    let item = owner.snapshot_named(icon_px, client.bus_name()).await.ok()?;
+                    // GetAll may have completed after the well-known name was transferred.
+                    if client.bus_name() != owner.bus_name()
+                        && client.pin_owner().await.ok()?.bus_name() != owner.bus_name()
+                    {
+                        return None;
+                    }
+                    Some(item)
+                })
+                .await
+                .ok()??;
                 Some((idx, res))
             });
         }

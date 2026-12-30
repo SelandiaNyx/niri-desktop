@@ -22,9 +22,17 @@ use super::state::{
 
 /// Launch a floating Pin-to-Screen sticker directly from an image file on disk.
 pub fn run_pin_file(path: &Path, initial: PinViewState) -> Result<CaptureResult, CaptureError> {
+    run_pin_file_with_options(path, initial, true)
+}
+
+pub(crate) fn run_pin_file_with_options(
+    path: &Path,
+    initial: PinViewState,
+    copy_text: bool,
+) -> Result<CaptureResult, CaptureError> {
     let surface = load_image_file_to_surface(path)?;
     let label = path.file_name().and_then(|n| n.to_str());
-    run_pin_window(surface, label, initial)
+    run_pin_window_with_options(surface, label, initial, copy_text)
 }
 
 /// Launch a lightweight borderless GTK4 floating Pin-to-Screen sticker window.
@@ -35,6 +43,15 @@ pub fn run_pin_window(
     surface: ImageSurface,
     source_name: Option<&str>,
     initial: PinViewState,
+) -> Result<CaptureResult, CaptureError> {
+    run_pin_window_with_options(surface, source_name, initial, true)
+}
+
+pub(crate) fn run_pin_window_with_options(
+    surface: ImageSurface,
+    source_name: Option<&str>,
+    initial: PinViewState,
+    copy_text: bool,
 ) -> Result<CaptureResult, CaptureError> {
     ensure_capture_prgname();
     gtk4::init().map_err(|_| CaptureError::NoDisplay)?;
@@ -117,8 +134,7 @@ pub fn run_pin_window(
     overlay.add_overlay(&badge_label);
 
     let badge_handlers = build_badge_handlers(&badge_label);
-    let show_badge = badge_handlers.show;
-    let show_badge_sticky = badge_handlers.show_sticky;
+    let show_badge = Rc::clone(&badge_handlers.show);
     let scan_guard = ScanInFlightGuard::new();
     let scan_buttons: Rc<RefCell<Vec<glib::WeakRef<gtk4::Button>>>> =
         Rc::new(RefCell::new(Vec::new()));
@@ -133,7 +149,7 @@ pub fn run_pin_window(
         })
     };
     {
-        let cancel_badge = badge_handlers.cancel;
+        let cancel_badge = Rc::clone(&badge_handlers.cancel);
         let btns_destroy = Rc::clone(&scan_buttons);
         win.connect_destroy(move |_| {
             cancel_badge();
@@ -159,8 +175,8 @@ pub fn run_pin_window(
     let actions = build_pin_actions(
         locale,
         &png_cache,
-        &show_badge,
-        &show_badge_sticky,
+        &badge_handlers,
+        copy_text,
         &outcome,
         scan_guard,
         set_scan_buttons_sensitive,

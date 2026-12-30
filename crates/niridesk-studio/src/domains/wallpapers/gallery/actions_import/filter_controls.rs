@@ -11,8 +11,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use crate::domains::wallpapers::Change;
 use std::time::Duration;
 
 use gtk4::prelude::*;
@@ -49,39 +48,18 @@ pub(super) fn wire_filter_controls(
     let suppress_type_dd = ui.suppress_type_dd.clone();
     let rebuild_gallery = Rc::clone(&grid.rebuild_gallery);
 
-    let rating_save_seq = Arc::new(AtomicU64::new(0));
     let persist_rating_filter: Rc<dyn Fn()> = {
         let rt = runtime.clone();
         let sh = shared.clone();
         let limit_ref = Rc::clone(&visible_limit);
         let reb = Rc::clone(&rebuild_gallery);
-        let seq_ref = Arc::clone(&rating_save_seq);
         Rc::new(move || {
             limit_ref.set(DEFAULT_VISIBLE_LIMIT);
             reb();
             if rt.read_only_mode {
                 return;
             }
-            let rf = sh.wp_state.borrow().rating_filter.clone();
-            let ctrl = Arc::clone(&rt.wallpaper_ctrl);
-            let seq = seq_ref.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-            let seq_bg = Arc::clone(&seq_ref);
-            rt.tokio_rt.spawn(async move {
-                let mut g = ctrl.lock_owned().await;
-                if seq_bg.load(Ordering::Acquire) != seq {
-                    return;
-                }
-                if let Err(err) = tokio::task::spawn_blocking(move || {
-                    g.state_mut().rating_filter = rf;
-                    g.save_state()
-                })
-                .await
-                .map_err(|e| std::io::Error::other(e.to_string()))
-                .and_then(|r| r.map_err(|e| std::io::Error::other(e.to_string())))
-                {
-                    tracing::warn!(%err, "failed saving wallpaper rating filter");
-                }
-            });
+            sh.changed(Change::Catalog);
         })
     };
 

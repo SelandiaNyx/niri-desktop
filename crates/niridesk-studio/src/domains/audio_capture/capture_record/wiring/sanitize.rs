@@ -194,7 +194,7 @@ pub(super) fn format_recorder_error(raw_err: &str, loc: UiLocale) -> String {
 
 pub(super) fn format_recording_started_status(fps: u32, loc: UiLocale) -> String {
     match loc {
-        UiLocale::ZhCn => format!("硬件录屏已开始 · {fps} FPS"),
+        UiLocale::ZhCn => format!("录屏已开始 · 每秒 {fps} 帧"),
         UiLocale::EnUs => format!("Recording started · {fps} FPS"),
     }
 }

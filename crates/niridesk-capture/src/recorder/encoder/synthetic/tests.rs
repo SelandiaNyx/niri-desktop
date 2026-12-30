@@ -2,6 +2,7 @@
 //! Tests never query the desktop, GPU, sound server or an installed FFmpeg.
 
 use super::*;
+use rustix::process::{Resource, getrlimit};
 use std::io::Read;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
@@ -98,9 +99,14 @@ fn exiting_group_leader_cannot_leave_an_inherited_stream_open() {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(OwnedFd::from(writer)));
-    let probe = Probe::spawn(&mut cmd).unwrap();
+    let probe = ChildGroup::spawn(&mut cmd).unwrap();
     drop(cmd);
-    assert!(probe.finish(Duration::from_secs(3)).unwrap().success());
+    assert!(
+        probe
+            .finish(Duration::from_secs(3), "mock encoder")
+            .unwrap()
+            .success()
+    );
     let mut text = String::new();
     receiver.read_to_string(&mut text).unwrap();
     assert_eq!(text, "started");

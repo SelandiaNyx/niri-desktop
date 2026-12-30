@@ -298,20 +298,18 @@ fn resolve_stage_rail_tooltip_rich_handles_tray_and_app_targets_end_to_end() {
     let mut model = ShellModel::new(true, store, UserDesktopState::default());
     model.snapshot.locale = UiLocale::ZhCn;
     model.tray_items = vec![make_tray(
-        ":1.50/StatusNotifierItem",
-        "Fcitx",
-        "输入法",
-        "键盘 - 英语（美国）",
-        "",
-        Some(500),
-        Some("fcitx5"),
+        ":1.50/StatusNotifierItem", "Fcitx", "输入法", "键盘 - 英语（美国）",
+        "", Some(500), Some("fcitx5"),
     )];
 
-    let rich = resolve_stage_rail_tooltip_rich(&model, "tray::1.50/StatusNotifierItem")
+    model.prepare_test_tray();
+    let target = format!("tray:{}", model.stage_tray_key(&model.tray_items[0]).unwrap());
+    assert!(resolve_stage_rail_tooltip_rich(&model, "tray::1.50/StatusNotifierItem").is_none());
+    let rich = resolve_stage_rail_tooltip_rich(&model, &target)
         .expect("rich tray tooltip");
     assert_eq!(rich.primary, "Fcitx5 输入法");
     assert_eq!(rich.tech_id.as_deref(), Some("fcitx5"));
-    let flat = resolve_stage_rail_tooltip(&model, "tray::1.50/StatusNotifierItem")
+    let flat = resolve_stage_rail_tooltip(&model, &target)
         .expect("flat tray tooltip");
     assert!(flat.contains("Fcitx5 输入法"));
     assert!(flat.contains("fcitx5"));

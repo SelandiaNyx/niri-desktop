@@ -26,6 +26,8 @@ mod status_pills;
 mod sync_ops;
 mod telemetry;
 pub(crate) mod tooltip_pill;
+mod transient_menu;
+mod tray_requests;
 mod workspaces;
 
 #[cfg(test)]
@@ -68,6 +70,7 @@ pub struct SpatialRailSurface {
     center: CenterZoneSection,
     telemetry: TelemetryPod,
     tray: TraySection,
+    tray_requests: tray_requests::TrayRequests,
     controls: ControlsAndActionsSection,
     layout: LayoutReflowController,
     active_popover: ActiveRailPopoverSlot,
@@ -173,6 +176,7 @@ impl SpatialRailSurface {
             center,
             telemetry,
             tray,
+            tray_requests: tray_requests::TrayRequests::default(),
             controls,
             layout,
             active_popover,

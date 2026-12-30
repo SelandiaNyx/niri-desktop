@@ -35,6 +35,9 @@ impl ShellCoordinator {
     /// Rebind Layer-Shell surfaces after GDK monitor hotplug or DPMS wake without resurrecting an
     /// intentionally suspended static wallpaper while an external renderer owns the background.
     pub fn handle_monitors_changed(&mut self) {
+        // Pending coordinates and visible menus both belong to the old output layout.
+        // Invalidate them even when the last monitor has just disappeared.
+        self.rail.invalidate_tray_anchor();
         let target_mon = gdk4::Display::default().and_then(|d| resolve_primary_gdk_monitor(&d));
         self.wallpaper.sync_outputs();
         self.wallpaper.show_outputs();

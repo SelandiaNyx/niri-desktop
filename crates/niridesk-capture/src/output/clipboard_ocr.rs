@@ -1,40 +1,27 @@
-//! Bounded subprocess runners, `wl-copy` Wayland clipboard helpers, and offline Tesseract OCR.
-//!
-//! # Responsibilities
-//! - Streams child pipes via [`read_pipe_capped_and_drain`] (zero premature `SIGPIPE`, bounded RAM)
-//!   with explicit timeout kill + thread joins on every exit path.
-//! - Keeps `wl-copy` `stdout`/`stderr` redirected to `/dev/null` so forked clipboard daemons never
-//!   block pipe joins.
-//! - Validates preferred Tesseract `-l` tokens strictly against ASCII `[A-Za-z0-9_-]` without
-//!   leading `-` so CLI `--ocr-lang` can never inject flags or path separators, and validates
-//!   `wl-copy` MIME types while passing `--type=<mime>`.
-//! - Strips Unicode Bidi format/isolate/override chars, ANSI CSI/OSC/DCS/SOS/PM/APC/non-CSI escapes,
-//!   and control characters from error/status strings, and strips Bidi/non-layout controls from OCR text.
-//!
-//! # Non-Responsibilities
-//! - Does NOT decode image files or manage filesystem temp dirs.
+//! Offline OCR and Wayland clipboard handoff. Use sealed input and bounded
+//! anonymous results on a worker. Respect a live wl-copy owner only after a
+//! complete handoff. Keep language, MIME, environment and text validation
+//! independent from child lifetime management in child_group::transfer.
 
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::child_group::transfer;
 use crate::error::CaptureError;
 
 const WL_COPY_TIMEOUT: Duration = Duration::from_secs(5);
 const TESSERACT_LIST_TIMEOUT: Duration = Duration::from_secs(5);
 const TESSERACT_OCR_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_TESSERACT_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
-const MAX_STATUS_TEXT_CHARS: usize = 512;
+const MAX_DIAGNOSTICS: usize = 64 * 1024;
 const SANITIZED_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/bin";
 
 fn is_safe_env_value(val: &OsStr) -> bool {
@@ -195,38 +182,6 @@ pub(super) fn is_valid_mime_type(mime_type: &str) -> bool {
     sections.all(|p| p.trim().split_once('=').is_some_and(|(k, v)| is_mime_token(k) && is_mime_param_value(v)))
 }
 
-/// RAII guard ensuring spawned subprocesses are killed (entire process group) and reaped on
-/// timeout, I/O error, or unexpected unwind, while allowing `disarm()` after clean exit (required
-/// so `wl-copy`'s forked clipboard daemon survives normal exit `0`).
-struct ChildReapGuard {
-    child: Option<Child>,
-}
-
-impl ChildReapGuard {
-    fn new(child: Child) -> Self { Self { child: Some(child) } }
-    fn as_mut(&mut self) -> Option<&mut Child> { self.child.as_mut() }
-    fn disarm(&mut self) { self.child = None; }
-
-    fn kill_and_reap(&mut self) {
-        if let Some(mut c) = self.child.take() {
-            if let Ok(pid) = libc::pid_t::try_from(c.id()) && pid > 0 {
-                // SAFETY: Child was spawned with `.process_group(0)` and `wait()` has not yet
-                // completed, so `pid` is still owned as a running/zombie process group leader
-                // and cannot be recycled. `-pid` targets only that isolated process group.
-                unsafe { libc::kill(-pid, libc::SIGKILL); }
-            }
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-    }
-}
-
-impl Drop for ChildReapGuard {
-    fn drop(&mut self) {
-        self.kill_and_reap();
-    }
-}
-
 /// Result of offline Tesseract OCR execution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OcrResult {
@@ -235,113 +190,13 @@ pub struct OcrResult {
     pub copied_to_clipboard: bool,
 }
 
-/// Read up to `cap` bytes from a pipe while draining the remainder into a 4 KiB scratch buffer
-/// so verbose producers never abort with premature `SIGPIPE` and memory stays strictly bounded.
-pub(super) fn read_pipe_capped_and_drain<R: Read>(mut reader: R, cap: usize) -> std::io::Result<Vec<u8>> {
-    let (mut kept, mut scratch) = (Vec::new(), [0_u8; 4096]);
-    loop {
-        let n = reader.read(&mut scratch)?;
-        if n == 0 { break; }
-        let rem = cap.saturating_sub(kept.len());
-        if rem > 0 { kept.extend_from_slice(&scratch[..n.min(rem)]); }
-    }
-    Ok(kept)
-}
-
-type PipeJoin = Option<thread::JoinHandle<std::io::Result<Vec<u8>>>>;
-
-fn join_pipe(handle: PipeJoin) -> Vec<u8> {
-    handle.and_then(|h| h.join().ok()).and_then(Result::ok).unwrap_or_default()
-}
-
-fn run_subprocess_with_timeout(
-    exe: &Path,
-    label: &str,
-    args: &[&str],
-    stdin_bytes: Option<&[u8]>,
-    timeout: Duration,
-    max_stdout: Option<usize>,
-    forward_wayland: bool,
-) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), CaptureError> {
-    let exe_bytes = exe.as_os_str().as_bytes();
-    if !exe_bytes.starts_with(b"/") || exe_bytes.contains(&0) || has_dot_segment(exe_bytes) {
-        return Err(CaptureError::CommandFailed(format!(
-            "rejected unsafe command name: {}",
-            sanitize_status_text(label, 64)
-        )));
-    }
-    let pipe_io = max_stdout.is_some();
+fn helper(exe: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new(exe);
     cmd.args(args)
         .env_clear()
         .env("PATH", SANITIZED_PATH)
-        .env("LC_ALL", "C")
-        .stdin(if stdin_bytes.is_some() { Stdio::piped() } else { Stdio::null() })
-        .stdout(if pipe_io { Stdio::piped() } else { Stdio::null() })
-        .stderr(if pipe_io { Stdio::piped() } else { Stdio::null() })
-        .process_group(0);
-    if forward_wayland {
-        if let Some(wd) = env::var_os("WAYLAND_DISPLAY") && is_safe_wayland_display(&wd) {
-            cmd.env("WAYLAND_DISPLAY", wd);
-        }
-        if let Some(rt) = env::var_os("XDG_RUNTIME_DIR") && is_safe_abs_env_path(&rt) {
-            cmd.env("XDG_RUNTIME_DIR", rt);
-        }
-    }
-    let child = cmd.spawn()?;
-    let mut guard = ChildReapGuard::new(child);
-
-    let writer_handle = stdin_bytes.and_then(|data| {
-        let owned = data.to_vec();
-        guard.as_mut().and_then(|c| c.stdin.take()).and_then(|mut stdin| {
-            thread::Builder::new().name("niridesk-capture-stdin".to_string())
-                .spawn(move || { let _ = stdin.write_all(&owned); }).ok()
-        })
-    });
-    let stdout_handle = max_stdout.and_then(|cap| {
-        guard.as_mut().and_then(|c| c.stdout.take()).and_then(|out| {
-            thread::Builder::new().name("niridesk-capture-stdout".to_string())
-                .spawn(move || read_pipe_capped_and_drain(out, cap)).ok()
-        })
-    });
-    let stderr_handle = pipe_io.then(|| {
-        guard.as_mut().and_then(|c| c.stderr.take()).and_then(|err| {
-            thread::Builder::new().name("niridesk-capture-stderr".to_string())
-                .spawn(move || read_pipe_capped_and_drain(err, 64 * 1024)).ok()
-        })
-    }).flatten();
-
-    let deadline = Instant::now().checked_add(timeout);
-    let status = loop {
-        let Some(c) = guard.as_mut() else {
-            return Err(CaptureError::CommandFailed("subprocess handle unavailable".into()));
-        };
-        match c.try_wait() {
-            Ok(Some(st)) => { guard.disarm(); break st; }
-            Ok(None) if deadline.is_some_and(|d| Instant::now() >= d) => {
-                guard.kill_and_reap();
-                if let Some(h) = writer_handle { let _ = h.join(); }
-                let _ = join_pipe(stdout_handle);
-                let _ = join_pipe(stderr_handle);
-                return Err(CaptureError::CommandFailed(format!(
-                    "{} timed out after {}ms",
-                    sanitize_status_text(label, 64),
-                    timeout.as_millis()
-                )));
-            }
-            Ok(None) => thread::sleep(Duration::from_millis(10)),
-            Err(err) => {
-                guard.kill_and_reap();
-                if let Some(h) = writer_handle { let _ = h.join(); }
-                let _ = join_pipe(stdout_handle);
-                let _ = join_pipe(stderr_handle);
-                return Err(CaptureError::Io(err));
-            }
-        }
-    };
-
-    if let Some(h) = writer_handle { let _ = h.join(); }
-    Ok((status, join_pipe(stdout_handle), join_pipe(stderr_handle)))
+        .env("LC_ALL", "C");
+    cmd
 }
 
 #[cfg(test)]
@@ -353,11 +208,17 @@ pub(super) fn run_command_with_timeout(
     max_stdout: usize,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), CaptureError> {
     let exe = resolve_program(program)?;
-    run_subprocess_with_timeout(&exe, program, args, stdin_bytes, timeout, Some(max_stdout), false)
+    let output = transfer::scan(
+        &mut helper(&exe, args),
+        program,
+        stdin_bytes,
+        timeout,
+        max_stdout,
+        64 * 1024,
+    )?;
+    Ok((output.status, output.stdout, output.stderr))
 }
 
-/// Run a stdin-only helper (such as `wl-copy`) with `stdout`/`stderr` strictly redirected to
-/// `/dev/null` so a forked clipboard daemon inheriting `fd 2` can never deadlock pipe joins.
 #[cfg(test)]
 pub(super) fn run_stdin_only_with_timeout(
     program: &str,
@@ -366,8 +227,7 @@ pub(super) fn run_stdin_only_with_timeout(
     timeout: Duration,
 ) -> Result<std::process::ExitStatus, CaptureError> {
     let exe = resolve_program(program)?;
-    run_subprocess_with_timeout(&exe, program, args, Some(stdin_bytes), timeout, None, false)
-        .map(|(st, _, _)| st)
+    transfer::clipboard(&mut helper(&exe, args), stdin_bytes, timeout)
 }
 
 /// Publish raw bytes with `mime_type` to the Wayland clipboard via `wl-copy` with bounded timeout.
@@ -382,11 +242,32 @@ pub fn copy_bytes_to_wl_clipboard(mime_type: &str, bytes: &[u8]) -> Result<(), C
         return Err(CaptureError::MissingTool("wl-copy".into()));
     };
     let type_arg = format!("--type={mime_type}");
-    let status = run_subprocess_with_timeout(
-        &wl_copy_bin, "wl-copy", &[type_arg.as_str()], Some(bytes), WL_COPY_TIMEOUT, None, true,
-    ).map(|(st, _, _)| st)?;
-    if status.success() { Ok(()) } else {
-        Err(CaptureError::CommandFailed(format!("wl-copy {type_arg} exited with status {status}")))
+    let mut cmd = helper(&wl_copy_bin, &[type_arg.as_str()]);
+    // Reject a malformed explicit address instead of silently selecting a
+    // different display. With an unset address Wayland uses its default.
+    if let Some(wd) = env::var_os("WAYLAND_DISPLAY") {
+        if !is_safe_wayland_display(&wd) {
+            return Err(CaptureError::CommandFailed(
+                "invalid Wayland display".into(),
+            ));
+        }
+        cmd.env("WAYLAND_DISPLAY", wd);
+    }
+    if let Some(rt) = env::var_os("XDG_RUNTIME_DIR") {
+        if !is_safe_abs_env_path(&rt) {
+            return Err(CaptureError::CommandFailed(
+                "invalid runtime directory".into(),
+            ));
+        }
+        cmd.env("XDG_RUNTIME_DIR", rt);
+    }
+    let status = transfer::clipboard(&mut cmd, bytes, WL_COPY_TIMEOUT)?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(CaptureError::CommandFailed(format!(
+            "wl-copy {type_arg} failed ({status})"
+        )))
     }
 }
 
@@ -403,9 +284,12 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), CaptureError> {
 /// Parse `tesseract --list-langs` output into validated installed language codes
 /// (e.g. `["chi_sim", "eng", "osd"]`), discarding flags, Bidi/control chars, and path tokens.
 pub fn parse_tesseract_list_langs(stdout: &str) -> Vec<String> {
+    // Even within the byte cap an unexpected helper can return tens of
+    // thousands of distinct short tokens. Keep first-seen order in linear time.
+    let mut seen = std::collections::HashSet::new();
     let mut langs = Vec::new();
     for line in stdout.lines().map(str::trim) {
-        if is_valid_tesseract_lang_token(line) && !langs.iter().any(|l| l == line) {
+        if is_valid_tesseract_lang_token(line) && seen.insert(line) {
             langs.push(line.to_string());
         }
     }
@@ -413,11 +297,28 @@ pub fn parse_tesseract_list_langs(stdout: &str) -> Vec<String> {
 }
 
 fn list_installed_tesseract_langs_at(tesseract_bin: &Path) -> Result<Vec<String>, CaptureError> {
-    let (_, stdout, stderr) = run_subprocess_with_timeout(
-        tesseract_bin, "tesseract", &["--list-langs"], None, TESSERACT_LIST_TIMEOUT, Some(256 * 1024), false,
-    )?;
-    let combined = format!("{}\n{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr));
-    Ok(parse_tesseract_list_langs(&combined))
+    let output = transfer::scan(
+        &mut helper(tesseract_bin, &["--list-langs"]),
+        "tesseract",
+        None,
+        TESSERACT_LIST_TIMEOUT,
+        256 * 1024,
+        MAX_DIAGNOSTICS,
+    )?
+    .complete()?;
+    if !output.status.success() {
+        return Err(CaptureError::CommandFailed(format!(
+            "tesseract language query failed ({})",
+            output.status
+        )));
+    }
+    // Some older versions print this list on stderr. A diagnostic must
+    // never inject a language into a separate, successfully returned list.
+    let mut languages = parse_tesseract_list_langs(&String::from_utf8_lossy(&output.stdout));
+    if languages.is_empty() {
+        languages = parse_tesseract_list_langs(&String::from_utf8_lossy(&output.stderr));
+    }
+    Ok(languages)
 }
 
 /// Query installed Tesseract traineddata packs on the host with bounded timeout.
@@ -429,8 +330,12 @@ pub fn list_installed_tesseract_langs() -> Result<Vec<String>, CaptureError> {
 }
 
 fn is_valid_tesseract_lang_token(part: &str) -> bool {
-    !part.is_empty() && part.len() <= 32 && !part.starts_with('-')
-        && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    !part.is_empty()
+        && part.len() <= 32
+        && !part.starts_with('-')
+        && part
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 /// Resolve the optimal `-l` language spec (`"chi_sim+eng"` when available, automatically falling
@@ -440,11 +345,20 @@ fn is_valid_tesseract_lang_token(part: &str) -> bool {
 pub fn resolve_ocr_language_spec(preferred: Option<&str>, installed: &[String]) -> String {
     let has_lang = |code: &str| installed.iter().any(|l| l == code);
 
-    if let Some(pref) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
-        let valid_parts: Vec<&str> = pref.split('+').map(str::trim)
-            .filter(|part| is_valid_tesseract_lang_token(part) && (installed.is_empty() || has_lang(part)))
+    if let Some(pref) = preferred
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 64)
+    {
+        let valid_parts: Vec<&str> = pref
+            .split('+')
+            .map(str::trim)
+            .filter(|part| {
+                is_valid_tesseract_lang_token(part) && (installed.is_empty() || has_lang(part))
+            })
             .collect();
-        if !valid_parts.is_empty() { return valid_parts.join("+"); }
+        if !valid_parts.is_empty() {
+            return valid_parts.join("+");
+        }
     }
 
     if has_lang("chi_sim") && has_lang("eng") {
@@ -454,7 +368,11 @@ pub fn resolve_ocr_language_spec(preferred: Option<&str>, installed: &[String]) 
     } else if has_lang("eng") || installed.is_empty() {
         "eng".to_string()
     } else {
-        installed.iter().find(|l| l.as_str() != "osd").cloned().unwrap_or_else(|| "eng".to_string())
+        installed
+            .iter()
+            .find(|l| l.as_str() != "osd")
+            .cloned()
+            .unwrap_or_else(|| "eng".to_string())
     }
 }
 
@@ -468,21 +386,26 @@ pub fn run_ocr_on_png_bytes(
     let Some(tesseract_bin) = resolve_bin_in_abs_path("tesseract") else {
         return Err(CaptureError::MissingTool("tesseract".into()));
     };
+    super::validate_scan_png(png_bytes)?;
     let installed = list_installed_tesseract_langs_at(&tesseract_bin)?;
     let lang_spec = resolve_ocr_language_spec(preferred_lang, &installed);
-    let (status, stdout, stderr) = run_subprocess_with_timeout(
-        &tesseract_bin, "tesseract", &["stdin", "stdout", "-l", &lang_spec],
-        Some(png_bytes), TESSERACT_OCR_TIMEOUT, Some(MAX_TESSERACT_OUTPUT_BYTES), false,
-    )?;
-    if !status.success() {
-        let stderr_raw = String::from_utf8_lossy(&stderr);
-        let stderr_str = sanitize_status_text(&stderr_raw, MAX_STATUS_TEXT_CHARS);
+    let output = transfer::scan(
+        &mut helper(&tesseract_bin, &["stdin", "stdout", "-l", &lang_spec]),
+        "tesseract",
+        Some(png_bytes),
+        TESSERACT_OCR_TIMEOUT,
+        MAX_TESSERACT_OUTPUT_BYTES,
+        MAX_DIAGNOSTICS,
+    )?
+    .complete()?;
+    if !output.status.success() {
         return Err(CaptureError::CommandFailed(format!(
-            "tesseract -l {lang_spec} failed: {stderr_str}"
+            "tesseract failed ({})",
+            output.status
         )));
     }
 
-    let text = sanitize_ocr_text(&String::from_utf8_lossy(&stdout));
+    let text = sanitize_ocr_text(&String::from_utf8_lossy(&output.stdout));
     let mut copied_to_clipboard = false;
     if copy_text && !text.is_empty() {
         copied_to_clipboard = copy_text_to_clipboard(&text).is_ok();

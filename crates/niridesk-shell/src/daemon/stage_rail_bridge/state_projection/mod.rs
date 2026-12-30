@@ -17,7 +17,6 @@ mod telemetry;
 mod tests;
 
 pub(crate) use hashing::match_desktop_app_for_stage;
-#[cfg(test)]
 pub(crate) use hashing::compute_tray_icon_hash;
 pub(super) use hashing::{
     FNV1A_OFFSET_BASIS, fnv1a_update, preferred_sni_icon_name, sni_pixmap_has_visible_pixels,

@@ -158,6 +158,13 @@ pub fn run_studio(args: StudioCliArgs) -> Result<(), String> {
 
     let raw_os_args: Vec<_> = std::env::args_os().collect();
     let exit_code = app.run_with_args_os(&raw_os_args);
+    if !session.finish_recording() {
+        return Err(tr(
+            locale,
+            "退出时无法确认本地录屏已保存。请检查目标目录。",
+            "The local recording could not be verified on exit. Check the recording folder.",
+        ).into());
+    }
     if session.failed.get() {
         return Err(tr(locale, "设置中心启动失败。", "Studio could not start.").into());
     }

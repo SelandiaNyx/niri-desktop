@@ -289,6 +289,32 @@ impl OutputSurfaceRenderer {
         bg_rgb: (f32, f32, f32),
         mpv_for_swap_report: Option<&MpvPlayer>,
     ) -> Result<(), RenderError> {
+        self.present_in_viewport(egl, mix, bg_rgb, mpv_for_swap_report, None)
+    }
+
+    /// Only an ownerless video keeps its former output-sized texture
+    /// across resizes. Its original pixels are also the rollback source.
+    pub(crate) fn frozen_viewport(&self) -> Option<[i32; 4]> {
+        let frame = self.curr_target.as_ref()?;
+        super::validation::frozen_viewport((frame.width, frame.height), self.physical_size())
+    }
+
+    pub(crate) fn present_frozen(
+        &mut self,
+        egl: &mut EglState,
+        bg_rgb: (f32, f32, f32),
+    ) -> Result<(), RenderError> {
+        self.present_in_viewport(egl, 1.0, bg_rgb, None, self.frozen_viewport())
+    }
+
+    fn present_in_viewport(
+        &mut self,
+        egl: &mut EglState,
+        mix: f32,
+        bg_rgb: (f32, f32, f32),
+        mpv_for_swap_report: Option<&MpvPlayer>,
+        viewport: Option<[i32; 4]>,
+    ) -> Result<(), RenderError> {
         if self.egl_surface == egl::EGL_NO_SURFACE {
             return Ok(());
         }
@@ -298,12 +324,20 @@ impl OutputSurfaceRenderer {
         // SAFETY: Context is current.
         unsafe {
             gles::glBindFramebuffer(gles::GL_FRAMEBUFFER, 0);
-            gles::glViewport(0, 0, self.width, self.height);
+            let [x, y, w, h] = viewport.unwrap_or([0, 0, self.width, self.height]);
+            gles::glViewport(x, y, w, h);
             gles::glDisable(gles::GL_BLEND);
             gles::glDisable(gles::GL_SCISSOR_TEST);
             gles::glDisable(gles::GL_DEPTH_TEST);
             gles::glDisable(gles::GL_STENCIL_TEST);
 
+            if viewport.is_some() {
+                // With scissoring disabled the clear also covers both
+                // margins, including stale pixels in a reused backbuffer.
+                let (r, g, b) = sanitize_rgb(bg_rgb);
+                gles::glClearColor(r, g, b, 1.0);
+                gles::glClear(gles::GL_COLOR_BUFFER_BIT);
+            }
             let prev_tex = self.prev_target.as_ref().map(|t| t.tex).unwrap_or(0);
             let curr_tex = self.curr_target.as_ref().map(|t| t.tex).unwrap_or(0);
             let crossfade_inputs = match (self.has_prev_frame, self.has_curr_frame) {

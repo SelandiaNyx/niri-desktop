@@ -203,7 +203,7 @@ fn localize_ack_covers_every_static_and_prefix_branch_zh_purity() {
         ("session lock dispatched", "会话已锁定"),
         ("ocr captured", "已启动选区屏幕识字"),
         ("ocr_dispatched", "已启动选区屏幕识字"),
-        ("screen_record_toggled", "已切换硬件屏幕录制状态"),
+        ("screen_record_toggled", "已切换屏幕录制状态"),
         ("notification rules reloaded", "已重载通知过滤规则"),
         ("power timers reloaded", "已重载空闲电源计时器"),
         ("performance policy reloaded", "已重载性能与游戏策略"),
@@ -447,5 +447,34 @@ fn wallpaper_submission_distinguishes_acceptance_rejection_and_lost_reply() {
     ] {
         assert_eq!(localize_ack_message(raw, UiLocale::ZhCn), zh);
         assert_eq!(localize_ack_message(raw, UiLocale::EnUs), en);
+    }
+}
+
+#[test]
+fn human_recording_results_never_show_internal_reply_codes() {
+    for loc in UiLocale::ALL {
+        for ack in ["screen_record_toggled", "recording_cancel_requested"] {
+            let text = localize_ack_message(ack, loc);
+            assert_ne!(text, ack);
+            assert!(validate_single_language_copy(loc, &text).is_ok());
+        }
+        for raw in [
+            "recording_busy",
+            "recording_cancelled",
+            "recording_unconfirmed",
+            "recording_changed",
+            "recording_settings",
+            "recording_not_saved",
+            "recording_start_failed",
+        ] {
+            let text =
+                super::super::labels::daemon_failure(ErrorCode::SubsystemUnavailable, raw, loc);
+            assert!(!text.contains(raw));
+            assert_ne!(
+                text,
+                super::super::labels::error_code(ErrorCode::SubsystemUnavailable, loc)
+            );
+            assert!(validate_single_language_copy(loc, &text).is_ok());
+        }
     }
 }

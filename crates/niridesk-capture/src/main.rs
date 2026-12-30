@@ -1,144 +1,121 @@
-//! CLI binary entry point for `niridesk-capture`.
+//! Dispatch the capture CLI. Parse all arguments before touching a display
+//! or output. One fallible stdout path serves both terminal and controller,
+//! including an owner disconnect during final movie publication.
 
-use std::env;
-use std::process::ExitCode;
+mod console;
 
 use niridesk_capture::{
-    CLI_HELP_TEXT, CaptureError, CaptureResult, CliCommand, execute_edit, execute_pin,
-    execute_record, execute_region_capture, execute_screen_capture, execute_window_capture,
-    parse_cli_args, run_record_check, run_self_test,
+    CaptureError, CaptureResult, CliCommand, execute_edit, execute_pin, execute_record,
+    execute_region_capture, execute_screen_capture, execute_window_capture, parse_cli_args,
+    run_record_check, run_self_test,
+};
+use niridesk_design::UiLocale;
+use std::{
+    env,
+    io::{self, Write},
+    process::ExitCode,
 };
 
 fn main() -> ExitCode {
-    let cmd = match parse_cli_args(env::args().skip(1)) {
+    run().unwrap_or(ExitCode::FAILURE)
+}
+
+fn run() -> io::Result<ExitCode> {
+    let locale = UiLocale::from_env();
+    // os arguments and user-selected filenames may not be UTF-8. Neither
+    // panicking nor replacing bytes is safe for a destination path.
+    let args = env::args_os()
+        .skip(1)
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|_| CaptureError::Cli("invalid UTF-8".into()))
+        })
+        .collect::<Result<Vec<_>, _>>();
+    let cmd = match args.and_then(parse_cli_args) {
         Ok(c) => c,
         Err(err) => {
-            eprintln!("error: {err}\n\n{CLI_HELP_TEXT}");
-            return ExitCode::from(2);
+            let mut stderr = io::stderr().lock();
+            writeln!(
+                stderr,
+                "{}\n\n{}",
+                console::diagnostic(locale, &err),
+                console::help(locale)
+            )?;
+            return Ok(ExitCode::from(2));
         }
     };
-
+    let mut out = io::stdout();
+    let mut status = ExitCode::SUCCESS;
     match cmd {
-        CliCommand::Help => {
-            print!("{CLI_HELP_TEXT}");
-            ExitCode::SUCCESS
-        }
-        CliCommand::Version => {
-            println!("niridesk-capture {}", env!("CARGO_PKG_VERSION"));
-            ExitCode::SUCCESS
-        }
+        CliCommand::Help => write!(out, "{}", console::help(locale))?,
+        CliCommand::Version => writeln!(out, "niridesk-capture {}", env!("CARGO_PKG_VERSION"))?,
         CliCommand::SelfTest { json } => match run_self_test() {
             Ok(report) => {
                 if json {
-                    if let Ok(text) = serde_json::to_string_pretty(&report) {
-                        println!("{text}");
-                    }
+                    console::json(&mut out, &report)?;
                 } else {
-                    println!("niridesk-capture --self-test: PASS ({} checks)", report.checks.len());
-                    for chk in &report.checks {
-                        println!("  [PASS] {}: {}", chk.name, chk.detail);
-                    }
+                    console::checks(&mut out, locale, &report)?;
                 }
-                ExitCode::SUCCESS
             }
-            Err(err) => {
-                eprintln!("niridesk-capture --self-test: FAIL ({err})");
-                ExitCode::FAILURE
-            }
+            Err(err) => status = console::failure(locale, &err)?,
         },
-        CliCommand::Region(args) => handle_capture_result("region", args.json, execute_region_capture(&args)),
-        CliCommand::Screen(args) => handle_capture_result("screen", args.json, execute_screen_capture(&args)),
-        CliCommand::Window(args) => handle_capture_result("window", args.json, execute_window_capture(&args)),
-        CliCommand::Edit(args) => handle_capture_result("edit", args.json, execute_edit(&args)),
-        CliCommand::Pin(args) => handle_capture_result("pin", args.json, execute_pin(&args)),
-        CliCommand::Record(args) => {
-            if args.check {
-                let report = run_record_check(args.codec);
-                if args.json {
-                    if let Ok(text) = serde_json::to_string_pretty(&report) {
-                        println!("{text}");
-                    }
-                } else {
-                    println!(
-                        "ffmpeg={} backend={} encoder={} driver={} node={} portal={}",
-                        report.ffmpeg_available,
-                        report.backend,
-                        report.ffmpeg_encoder,
-                        report.driver.as_deref().unwrap_or("none"),
-                        report
-                            .render_node
-                            .as_ref()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_else(|| "none".to_string()),
-                        report.portal_screencast_available
-                    );
-                }
-                return if report.ffmpeg_available {
-                    ExitCode::SUCCESS
-                } else {
-                    ExitCode::FAILURE
-                };
+        CliCommand::Record(args) if args.check => {
+            let report = run_record_check(args.codec);
+            if args.json {
+                console::json(&mut out, &report)?;
+            } else {
+                console::capabilities(&mut out, locale, &report)?;
             }
-            match execute_record(&args) {
-                Ok(report) => {
-                    if args.json {
-                        if let Ok(text) = serde_json::to_string_pretty(&report) {
-                            println!("{text}");
-                        }
-                    } else {
-                        println!("{}", report.output_path.display());
-                    }
-                    ExitCode::SUCCESS
-                }
-                Err(CaptureError::Cancelled) => ExitCode::FAILURE,
-                Err(err) => {
-                    eprintln!("niridesk-capture (record) failed: {err}");
-                    ExitCode::FAILURE
-                }
+            if !report.encoder_available {
+                status = ExitCode::FAILURE;
             }
         }
+        CliCommand::Record(args) => match execute_record(&args) {
+            Ok(report) => {
+                if args.json {
+                    console::json(&mut out, &report)?;
+                } else {
+                    console::path(&mut out, &report.output_path)?;
+                }
+            }
+            Err(err) => status = console::failure(locale, &err)?,
+        },
+        CliCommand::Region(args) => {
+            status = finish(locale, "region", args.json, execute_region_capture(&args))?
+        }
+        CliCommand::Screen(args) => {
+            status = finish(locale, "screen", args.json, execute_screen_capture(&args))?
+        }
+        CliCommand::Window(args) => {
+            status = finish(locale, "window", args.json, execute_window_capture(&args))?
+        }
+        CliCommand::Edit(args) => status = finish(locale, "edit", args.json, execute_edit(&args))?,
+        CliCommand::Pin(args) => status = finish(locale, "pin", args.json, execute_pin(&args))?,
     }
+    out.flush()?;
+    Ok(status)
 }
 
-fn handle_capture_result(
+fn finish(
+    locale: UiLocale,
     mode: &str,
-    emit_json: bool,
-    res: Result<CaptureResult, CaptureError>,
-) -> ExitCode {
-    match res {
-        Ok(outcome) => {
-            if emit_json {
-                if let Ok(text) = serde_json::to_string_pretty(&outcome) {
-                    println!("{text}");
-                }
+    json: bool,
+    result: Result<CaptureResult, CaptureError>,
+) -> io::Result<ExitCode> {
+    let mut out = io::stdout().lock();
+    match result {
+        Ok(value) => {
+            if json {
+                console::json(&mut out, &value)?;
             } else {
-                if let Some(ref path) = outcome.saved_path {
-                    println!("{}", path.display());
-                }
-                if let Some(ref ocr_text) = outcome.ocr_text
-                    && !ocr_text.is_empty()
-                {
-                    println!("{ocr_text}");
-                }
-                if let Some(ref qr_text) = outcome.qr_text
-                    && !qr_text.is_empty()
-                {
-                    println!("{qr_text}");
-                }
+                console::capture(&mut out, locale, &value)?;
             }
-            ExitCode::SUCCESS
+            Ok(ExitCode::SUCCESS)
         }
-        Err(CaptureError::Cancelled) => {
-            if emit_json
-                && let Ok(text) = serde_json::to_string_pretty(&CaptureResult::cancelled(mode))
-            {
-                println!("{text}");
-            }
-            ExitCode::FAILURE
+        Err(CaptureError::Cancelled) if json => {
+            console::json(&mut out, &CaptureResult::cancelled(mode))?;
+            Ok(ExitCode::FAILURE)
         }
-        Err(err) => {
-            eprintln!("niridesk-capture ({mode}) failed: {err}");
-            ExitCode::FAILURE
-        }
+        Err(err) => console::failure(locale, &err),
     }
 }

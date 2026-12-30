@@ -53,6 +53,11 @@ pub(super) struct Session {
 }
 
 impl Session {
+    pub(super) fn finish_recording(&self) -> bool {
+        let workers = self.workers.borrow().clone();
+        workers.is_none_or(|workers| workers.finish_recording())
+    }
+
     /// Only the transition from no pending destination to one starts a worker.
     /// A plain second activation asks us to raise the window. It must not erase
     /// a deep link, whereas a new explicit destination supersedes the old one.

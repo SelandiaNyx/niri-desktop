@@ -17,6 +17,8 @@ mod layout;
 pub use layout::RailLayoutDocument;
 mod rail;
 pub use rail::{RailPlacement, RailPlacementDocument};
+mod recording;
+pub use recording::RecordingDocument;
 mod storage;
 pub(crate) use storage::writable_root;
 #[cfg(test)]
@@ -42,6 +44,7 @@ pub(crate) enum File {
     Power,
     RailPlacement,
     RailLayout,
+    Recording,
 }
 
 impl File {
@@ -54,6 +57,7 @@ impl File {
             Self::Power => "power.json",
             Self::RailLayout => "rail-layout.json",
             Self::RailPlacement => "rail-placement.json",
+            Self::Recording => "screen-recorder.json",
         }
     }
 }

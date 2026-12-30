@@ -3,7 +3,7 @@
 //!
 //! - **Owns**: binding `import_file_btn` to pick an image/video, copy/deduplicate into
 //!   `~/Pictures/Wallpapers` on a blocking worker, preserve every user scan root, send
-//!   `DaemonRequest::WallpaperSet`, and update gallery selection/filters on completion.
+//!   a reviewed choice, and update gallery selection/filters on completion.
 //! - **Does NOT own**: file-copy/hash algorithms (`niridesk-sys`) or text sanitization
 //!   (`copy_and_sanitize.rs`).
 //! - **Safety & lifecycle**: keeps raw `src_path`/`dest_path` `PathBuf` untouched for backend
@@ -11,11 +11,10 @@
 //!   work to `spawn_blocking`, and stores only `glib::WeakRef` handles in async callbacks.
 
 use std::rc::Rc;
-use std::sync::Arc;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
-use niridesk_ipc::{DaemonRequest, UiLocale, WallpaperResult};
+use niridesk_ipc::{protocol::WallpaperIntent, UiLocale, WallpaperResult};
 use niridesk_sys::{describe_standalone_media_file, import_file_to_local_wallpapers_dir};
 
 use super::super::super::{WallpaperDomainShared, selection};
@@ -144,8 +143,6 @@ pub(super) fn wire_import_local(
             let reb_done = Rc::clone(&reb_c);
             let widgets_done = widgets_c.clone();
             let coord_done = coord_c.clone();
-            let sock = rt_c.socket_path.clone();
-            let ctrl = Arc::clone(&rt_c.wallpaper_ctrl);
             let unsupported_err = tr(
                 loc,
                 "不支持的壁纸媒体格式",
@@ -155,7 +152,7 @@ pub(super) fn wire_import_local(
             coord_c.spawn_scoped(
                 &rt_bg,
                 async move {
-                    let imported = tokio::task::spawn_blocking(move || {
+                    tokio::task::spawn_blocking(move || {
                         let (dest_path, newly_copied) =
                             import_file_to_local_wallpapers_dir(&src_path)
                                 .map_err(|e| e.to_string())?;
@@ -164,27 +161,13 @@ pub(super) fn wire_import_local(
                         Ok::<_, String>((dest_path, newly_copied, item))
                     })
                     .await
-                    .map_err(|e| e.to_string())??;
-                    let (dest_path, newly_copied, item) = imported;
-                    // The scanner already includes this directory. Import is
-                    // independent of, and must not overwrite, configured roots.
-                    let Some(path) = dest_path.to_str() else {
-                        return Ok::<_, String>((item, newly_copied, None));
-                    };
-                    let receipt = selection::submit(
-                        sock,
-                        ctrl,
-                        DaemonRequest::WallpaperSet {
-                            path: path.to_owned(),
-                        },
-                    )
-                    .await;
-                    Ok((item, newly_copied, Some(receipt)))
+                    .map_err(|e| e.to_string())?
                 },
                 move |outcome| {
                     drop(pending);
                     widgets_done.set_import_sensitive(true);
-                    let (item, newly_copied, resp) = match outcome {
+                    if !sh_done.current_editor() { return; }
+                    let (dest_path, newly_copied, item) = match outcome {
                         Ok(val) => val,
                         Err(err) => {
                             let msg = format_import_error_message(&err, loc);
@@ -215,19 +198,25 @@ pub(super) fn wire_import_local(
                     }
                     reb_done();
                     sh_done.trigger_outputs_refresh();
-                    let result = resp.as_ref().map_or(WallpaperResult::Failed, |r| r.result);
-                    if let Some(receipt) = resp {
-                        receipt.publish(&sh_done);
-                    }
-                    let applied = result == WallpaperResult::Accepted;
-                    let head = format_import_outcome_message(newly_copied, applied, loc);
-                    let msg = if applied {
-                        head.to_owned()
-                    } else {
-                        format!("{} {}", head, selection::label(result, loc))
+                    let imported = format_import_outcome_message(newly_copied, false, loc);
+                    widgets_done.set_status(imported);
+                    let Some(path) = dest_path.to_str() else {
+                        coord_done.toast(imported);
+                        return;
                     };
-                    widgets_done.set_status(&msg);
-                    coord_done.toast(&msg);
+                    // Copy and selection are distinct outcomes. Never send
+                    // a path after the initiating view was replaced.
+                    let generation = coord_done.generation();
+                    sh_done.choose(WallpaperIntent::Choose { path:path.to_owned() }, Box::new(move |result| {
+                        if coord_done.generation() != generation || widgets_done.import_btn.upgrade().is_none() { return; }
+                        let applied = result == WallpaperResult::Accepted;
+                        let head = format_import_outcome_message(newly_copied, applied, loc);
+                        let msg = if applied { head.to_owned() } else {
+                            format!("{} {}", head, selection::label(result, loc))
+                        };
+                        widgets_done.set_status(&msg);
+                        coord_done.toast(&msg);
+                    }));
                 },
             );
         });

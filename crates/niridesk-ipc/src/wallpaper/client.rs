@@ -10,6 +10,7 @@ use crate::renderer::RendererPeer;
 
 use niridesk_protocol::wallpaper::WallpaperLayer;
 
+use super::ManagedOutput;
 use super::paths_and_types::{
     DaemonStatus, IpcError, IpcRequest, IpcResponse, LoadRequest, ManagedRequest, ManagedState,
     SetFitModeRequest, WallpaperEvent, default_socket_path,
@@ -70,7 +71,9 @@ impl WallpaperdClient {
                 .ok_or(IpcError::ConnectionClosed)?;
             let response = serde_json::from_str::<IpcResponse>(&line)?;
             match &response {
-                IpcResponse::Managed { state } if !state.compatible(peer.pid()) => {
+                IpcResponse::Managed { state } | IpcResponse::ManagedOutputs { state, .. }
+                    if !state.compatible(peer.pid()) =>
+                {
                     return Err(IpcError::UnexpectedResponse(
                         "invalid renderer generation".into(),
                     ));
@@ -118,6 +121,28 @@ impl WallpaperdClient {
             IpcResponse::Status(status) => Ok(status),
             IpcResponse::Error { message } => Err(IpcError::DaemonError(message)),
             other => Err(IpcError::UnexpectedResponse(format!("{other:?}"))),
+        }
+    }
+
+    /// Discover support without claiming an old daemon. Keep this on the
+    /// same pinned renderer for both preparation and final readback.
+    pub async fn managed_outputs(&self) -> Result<(ManagedState, Vec<ManagedOutput>), IpcError> {
+        if self.peer.is_none() {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
+        }
+        let request = ManagedRequest::InspectOutputs;
+        match self.request(&IpcRequest::Managed { request }).await? {
+            IpcResponse::ManagedOutputs { state, outputs }
+                if ManagedOutput::valid_layout(&outputs) =>
+            {
+                Ok((state, outputs))
+            }
+            IpcResponse::Error { .. } => {
+                Err(IpcError::DaemonError("managed outputs unavailable".into()))
+            }
+            _ => Err(IpcError::UnexpectedResponse(
+                "invalid managed output layout".into(),
+            )),
         }
     }
 

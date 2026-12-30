@@ -1,11 +1,13 @@
 //! `DaemonApp` mpv event pumping, EGL/GLES frame rendering, poll timeout, and teardown logic.
 
+mod pacing;
+
 use std::path::Path;
 use std::time::Instant;
 
 use wayland_client::{Proxy, QueueHandle};
 
-use crate::image_decode::{MediaKind, classify_media_path, decode_static_image};
+use crate::image_decode::{MediaKind, decode_candidate};
 use crate::ipc::{LoadRequest, WallpaperEvent};
 use crate::mpv_player::{MpvEvent, MpvPlayer};
 
@@ -117,7 +119,7 @@ impl DaemonApp {
         }
 
         for (key, fb_path) in fallback_loads {
-            if let Ok(img) = decode_static_image(Path::new(&fb_path)) {
+            if let Some(img) = decode_candidate(Path::new(&fb_path)) {
                 let mut req = LoadRequest::new(fb_path);
                 req.crossfade_ms = Some(self.config.default_crossfade_ms);
                 let _ = self.apply_load_to_output(key, &req, MediaKind::Image, Some(&img));
@@ -130,28 +132,8 @@ impl DaemonApp {
     /// When an output is paused (or displaying a settled static image) and not crossfading,
     /// NO frame callbacks are requested, keeping CPU/GPU utilization near 0%.
     pub(super) fn render_ready_outputs(&mut self, qh: &QueueHandle<Self>) {
-        // Trigger initial wallpaper load on freshly configured outputs.
-        if let Some(default_req) = self.default_media.clone() {
-            let pending_keys: Vec<u32> = self
-                .outputs
-                .iter()
-                .filter(|(_, o)| o.configured && o.pending_initial_load)
-                .map(|(&k, _)| k)
-                .collect();
-            if !pending_keys.is_empty() {
-                let kind = classify_media_path(Path::new(&default_req.path));
-                let decoded = if kind == MediaKind::Image {
-                    decode_static_image(Path::new(&default_req.path)).ok()
-                } else {
-                    None
-                };
-                for key in pending_keys {
-                    let _ =
-                        self.apply_load_to_output(key, &default_req, kind, decoded.as_ref());
-                }
-            }
-        }
-
+        self.apply_standalone_defaults();
+        let require_media = self.managed.is_some() || self.default_media.is_some();
         let now = Instant::now();
         let keys: Vec<u32> = self.outputs.keys().copied().collect();
         for key in keys {
@@ -161,11 +143,7 @@ impl DaemonApp {
             let Some(out) = self.outputs.get_mut(&key) else {
                 continue;
             };
-            if (self.managed.is_some() && out.active_path.is_none())
-                || !out.configured
-                || out.closed
-                || !out.frame_ready
-            {
+            if !out.can_draw(require_media) {
                 continue;
             }
 
@@ -180,9 +158,6 @@ impl DaemonApp {
                 continue;
             }
 
-            if out.renderer.is_none() {
-                continue;
-            }
             out.apply_surface_scale_state();
 
             let mut mpv_swapped = false;
@@ -243,17 +218,20 @@ impl DaemonApp {
             // (active crossfade or unpaused video playback); paused/static surfaces stay idle at 0%!
             let keep_ticking = out.crossfade.is_animating()
                 || (out.media_kind == Some(MediaKind::Video) && !out.paused && !out.at_eof);
-            if keep_ticking {
-                let cb = out.wl_surface.frame(qh, key);
-                out.frame_callback = Some(cb);
-                out.frame_ready = false;
-            } else {
-                out.frame_ready = true;
-            }
+            out.frames
+                .pace(keep_ticking, || out.wl_surface.frame(qh, key));
 
             let swap_mpv = if mpv_swapped { out.mpv.as_ref() } else { None };
             if let Some(ref mut rend) = out.renderer {
-                if let Err(err) = rend.present(&mut self.egl, mix, bg_rgb, swap_mpv) {
+                let result = if self.managed.is_some()
+                    && out.media_kind == Some(MediaKind::Video)
+                    && out.mpv.is_none()
+                {
+                    rend.present_frozen(&mut self.egl, bg_rgb)
+                } else {
+                    rend.present(&mut self.egl, mix, bg_rgb, swap_mpv)
+                };
+                if let Err(err) = result {
                     tracing::warn!("present failed on output {}: {err}", out.output_name);
                 }
                 if !out.crossfade.uses_previous_snapshot() && rend.has_prev_target() {
@@ -264,30 +242,9 @@ impl DaemonApp {
         }
     }
 
-    pub(super) fn compute_poll_timeout_ms(&self) -> i32 {
-        // Active crossfades tick via compositor frame callbacks, with a 16ms safety ceiling
-        // in case a compositor throttles hidden background callbacks.
-        if self
-            .outputs
-            .iter()
-            .any(|(&key, o)| !self.reserved(key) && o.crossfade.is_animating())
-        {
-            return 16;
-        }
-        // If any unpaused video has a pending mpv callback/event already queued, return immediately.
-        if self.outputs.iter().any(|(&key, o)| {
-            !self.reserved(key)
-                && o.frame_ready
-                && !o.paused
-                && o.mpv.as_ref().is_some_and(MpvPlayer::has_pending_work)
-        }) {
-            return 0;
-        }
-        // Completely idle (paused or static settled image): block indefinitely until Wayland/IPC/mpv wakes us!
-        -1
-    }
-
     pub(super) fn teardown_all(&mut self) {
+        // Cancel without reviving a previously playing backup on exit.
+        self.should_shutdown = true;
         self.cancel_reservation(false);
         let keys: Vec<u32> = self.outputs.keys().copied().collect();
         for key in keys {

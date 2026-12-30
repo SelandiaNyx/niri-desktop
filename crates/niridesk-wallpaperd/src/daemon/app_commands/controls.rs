@@ -7,7 +7,9 @@ use crate::fit::{
     FitDisplayOptions, WallpaperFitMode, WallpaperLayer, resolve_effective_fit_mode,
     sanitize_bg_hex,
 };
-use crate::ipc::{IpcResponse, SetFitModeRequest, WallpaperEvent, normalize_output_target};
+use crate::ipc::{
+    IpcResponse, MediaKind, SetFitModeRequest, WallpaperEvent, normalize_output_target,
+};
 
 /// Apply optional display overrides to `display`, guarding `align_x`/`align_y` (`-1.0..=1.0`)
 /// and `zoom` (`0.5..=2.5`) against non-finite or out-of-range values.
@@ -52,6 +54,11 @@ impl DaemonApp {
         let keys = self.matching_output_keys(output);
         for key in keys {
             if let Some(out) = self.outputs.get_mut(&key) {
+                if self.managed.is_some()
+                    && (out.media_kind != Some(MediaKind::Video) || out.mpv.is_none())
+                {
+                    continue;
+                }
                 out.paused = paused;
                 if let Some(ref mut mpv) = out.mpv {
                     let _ = mpv.set_paused(paused);
@@ -78,9 +85,10 @@ impl DaemonApp {
     ) -> IpcResponse {
         let keys = self.matching_output_keys(output);
         for key in keys {
+            let audio_allowed = self.audio_allowed(key);
             if let Some(out) = self.outputs.get_mut(&key) {
                 if let Some(m) = muted {
-                    out.muted = m;
+                    out.muted = m || !audio_allowed;
                 }
                 if let Some(v) = volume {
                     out.volume = v.min(100);

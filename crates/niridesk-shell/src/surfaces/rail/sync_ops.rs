@@ -243,6 +243,7 @@ impl SpatialRailSurface {
     }
 
     fn sync_telemetry_island_state(&self, model: &ShellModel) {
+        self.reconcile_tray_request(model);
         let (show_tele, has_tray, show_divider) = telemetry_island_flags(
             model.snapshot.rail_show_telemetry,
             model.rail_layout.show_tray,

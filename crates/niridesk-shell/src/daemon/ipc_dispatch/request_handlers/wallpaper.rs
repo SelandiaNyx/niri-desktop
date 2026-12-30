@@ -19,6 +19,32 @@ pub(super) fn defer(
     call: &DaemonRequest,
     reply: &mut Option<oneshot::Sender<DaemonResponse>>,
 ) -> bool {
+    if let DaemonRequest::WallpaperReviewed { revision, intent } = call {
+        let Some(tx) = reply.take() else { return false };
+        let guard = rc.borrow();
+        if tx.is_closed() { return true; }
+        if guard.model.ephemeral {
+            let _ = tx.send(unconfirmed());
+            return true;
+        }
+        if let niridesk_ipc::protocol::WallpaperIntent::Choose { path } = intent
+            && !matches!(validate_wallpaper_ipc_path(path), Ok(checked) if checked == *path)
+        {
+            let _ = tx.send(WallpaperResult::Failed.response());
+            return true;
+        }
+        // Forward the original sender. A cancelled transport closes it, so a
+        // queued request cannot start after its caller already gave up.
+        let command = BackendCommand::WallpaperReviewed {
+            revision: *revision, intent: intent.clone(), reply: tx,
+        };
+        if let Err(error) = guard.backend.cmd_tx.send(command)
+            && let BackendCommand::WallpaperReviewed { reply, .. } = error.0
+        {
+            let _ = reply.send(unconfirmed());
+        }
+        return true;
+    }
     if !matches!(
         call,
         DaemonRequest::WallpaperSet { .. }

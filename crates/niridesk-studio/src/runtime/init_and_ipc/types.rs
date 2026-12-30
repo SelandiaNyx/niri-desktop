@@ -19,13 +19,11 @@ use std::sync::{Arc, Mutex};
 use niridesk_ipc::ShellStateSnapshot;
 use niridesk_sys::{
     ArchPackageReport, AudioController, AudioSnapshot, BluetoothSnapshot, ConfigFilesManager,
-    ContainerVirtReport, CpuTopologyInfo, DefaultAppRole, DesktopAppEntry,
-    GamingSchedulerStatus, HardwareMonitor, MangoHudStatus,
-    NetworkStatus, NiriClient, NiriKeybind, NiriOutput, NiriSnapshotManager, NotificationRule,
-    PickedColorSwatch, RemoteSecurityReport,
-    ScreenRecorderController, StorageOverview, SystemHealthAuditReport, SystemTelemetrySnapshot,
-    UserDesktopState, WallpaperBackendController, WallpaperLibrarySnapshot,
-    WallpaperStateFile, WifiAccessPoint,
+    ContainerVirtReport, CpuTopologyInfo, DefaultAppRole, DesktopAppEntry, GamingSchedulerStatus,
+    HardwareMonitor, MangoHudStatus, NetworkStatus, NiriClient, NiriKeybind, NiriOutput,
+    NiriSnapshotManager, NotificationRule, PickedColorSwatch, RemoteSecurityReport,
+    StorageOverview, SystemHealthAuditReport, SystemTelemetrySnapshot, UserDesktopState,
+    WallpaperLibrarySnapshot, WallpaperStateFile, WifiAccessPoint,
 };
 
 use crate::runtime::applications::{Library, Seed};
@@ -77,6 +75,7 @@ pub struct StudioInitialData {
 #[derive(Clone)]
 pub struct StudioRuntime {
     pub(crate) applications: Rc<Library>,
+    pub(crate) wallpapers: Rc<crate::domains::wallpapers::Editor>,
     /// Export uses an inert data source. Ordinary read-only sessions can
     /// still use the actual backends for diagnostics and integration tests.
     pub(crate) gallery: bool,
@@ -113,6 +112,7 @@ pub(crate) struct PreparedStudio {
     pub(super) services: StudioServices,
     pub(super) theme: ActiveThemeConfig,
     pub(super) appearance: Option<niridesk_sys::AppearanceDocument>,
+    pub(super) wallpaper: Option<niridesk_sys::wallpaper_engine::WallpaperDocument>,
     pub(super) initial: StudioInitialData,
 }
 
@@ -125,6 +125,10 @@ impl PreparedStudio {
             std::mem::take(&mut self.initial.desktop_index),
         );
         let runtime = StudioRuntime {
+            wallpapers: Rc::new(crate::domains::wallpapers::Editor::new(
+                self.wallpaper,
+                &self.initial.wallpaper_state,
+            )),
             hostname_history: Rc::default(),
             time_sync_history: Rc::default(),
             maintenance_history: Default::default(),
@@ -163,8 +167,6 @@ pub struct StudioServices {
     pub snapshot_mgr: NiriSnapshotManager,
     pub config_mgr: Arc<ConfigFilesManager>,
     pub hw_monitor: Arc<Mutex<Option<HardwareMonitor>>>,
-    pub screen_recorder: Arc<tokio::sync::Mutex<ScreenRecorderController>>,
-    pub wallpaper_ctrl: Arc<tokio::sync::Mutex<WallpaperBackendController>>,
     pub niri_root_config: PathBuf,
 }
 

@@ -14,10 +14,11 @@ use zbus::Connection;
 use zbus::message::Header;
 
 use super::super::icon_decode::{SniServiceAddress, parse_sni_service_registration};
-use super::super::{OWNER_PID_QUERY_TIMEOUT, is_disallowed_control_or_bidi};
+use super::super::is_disallowed_control_or_bidi;
 use super::dbus_ifaces::{
     emit_watcher_host_registered, emit_watcher_item_registered, emit_watcher_item_unregistered,
 };
+use super::ownership;
 
 pub(super) const MAX_WATCHER_ITEMS: usize = 128;
 pub(super) const MAX_ITEMS_PER_OWNER: usize = 32;
@@ -59,6 +60,7 @@ pub(super) struct WatcherRegistry {
     pub(super) items: Vec<SniServiceAddress>,
     /// Additional external hosts (`niridesk-shell` itself is always a built-in host).
     pub(super) hosts: HashSet<String>,
+    pending: ownership::Pending,
 }
 
 impl WatcherRegistry {
@@ -191,6 +193,30 @@ impl WatcherRegistry {
         self.hosts.remove(exited_name);
         removed_ids
     }
+
+    /// A well-known name can be transferred without disconnecting its previous owner.
+    /// A late signal must not prune registrations already made by the replacement, or
+    /// other names and objects still exported by the previous connection.
+    pub(super) fn departed(&mut self, name: &str, owner: &str, vacant: bool) -> Vec<String> {
+        self.pending.departed(name, owner);
+        if name == owner {
+            return self.prune_owner(name);
+        }
+        // Host names have no per-item ownership record. Preserve the existing
+        // host cleanup policy, removing a name only when it becomes unowned.
+        if vacant {
+            self.hosts.remove(name);
+        }
+        let mut removed = Vec::new();
+        self.items.retain(|item| {
+            if item.bus_name == name && item.unique_owner.as_deref() == Some(owner) {
+                removed.push(item.registered_id.clone());
+                return false;
+            }
+            true
+        });
+        removed
+    }
 }
 
 pub(super) struct WatcherSharedState {
@@ -220,15 +246,19 @@ impl WatcherSharedState {
         guard.registered_ids()
     }
 
-    pub(super) async fn is_registered_sender(&self, sender: &str) -> bool {
-        if sender.is_empty() {
+    pub(super) async fn addresses(&self) -> Vec<SniServiceAddress> {
+        self.registry.read().await.items.clone()
+    }
+
+    pub(super) async fn is_registered_signal(&self, sender: &str, path: &str) -> bool {
+        if sender.is_empty() || path.is_empty() {
             return false;
         }
         let guard = self.registry.read().await;
         guard
             .items
             .iter()
-            .any(|it| it.bus_name == sender || it.unique_owner.as_deref() == Some(sender))
+            .any(|it| it.object_path == path && it.unique_owner.as_deref() == Some(sender))
     }
 
     pub(super) async fn register_item(
@@ -237,40 +267,35 @@ impl WatcherSharedState {
         header: &Header<'_>,
         raw_service: &str,
     ) -> zbus::fdo::Result<()> {
-        let sender_str = header.sender().map(|s| s.as_str());
-        let mut addr = parse_sni_service_registration(raw_service, sender_str)
+        let caller = header.sender().ok_or_else(|| {
+            zbus::fdo::Error::AccessDenied("Missing SNI registration sender".into())
+        })?.as_str();
+        let addr = parse_sni_service_registration(raw_service, Some(caller))
             .map_err(|e| zbus::fdo::Error::InvalidArgs(e.to_string()))?;
 
-        // Resolve unique owner if the app registered a well-known name without a `:1.x` sender match.
-        if addr.unique_owner.is_none()
-            && let Ok(Some(owner)) = tokio::time::timeout(OWNER_PID_QUERY_TIMEOUT, async {
-                let dbus = zbus::fdo::DBusProxy::new(conn).await.ok()?;
-                let bus_name = zbus::names::BusName::try_from(addr.bus_name.as_str()).ok()?;
-                dbus.get_name_owner(bus_name).await.ok()
-            })
-            .await
-        {
-            let owner = owner.to_string();
-            if !owner.is_empty() {
-                addr.unique_owner = Some(owner);
-            }
-        }
+        let addr = ownership::resolve(conn, addr).await?;
+        self.registry.write().await.pending.begin(&addr)?;
+        ownership::authorize(conn, &addr, caller).await?;
 
         let reg_id = addr.registered_id.clone();
         // Publish the updated snapshot while holding the write lock (`watch::Sender::send` is
         // synchronous) so concurrent registrations/prunes cannot publish out-of-order item lists.
-        let inserted = {
+        let changed = {
             let mut guard = self.registry.write().await;
+            guard.pending.finish(&addr)?;
+            let replacement = guard.items.iter().any(|item| {
+                item.registered_id == reg_id && item.unique_owner != addr.unique_owner
+            });
             let inserted = guard
-                .insert_item(addr)
+                .insert_item((*addr).clone())
                 .map_err(|e| zbus::fdo::Error::LimitsExceeded(e.to_string()))?;
-            if inserted {
+            if inserted || replacement {
                 let _ = self.items_tx.send(guard.registered_ids());
             }
-            inserted
+            inserted || replacement
         };
 
-        if inserted {
+        if changed {
             let _ = self
                 .event_tx
                 .send(SniWatcherEvent::ItemRegistered(reg_id.clone()));
@@ -315,13 +340,19 @@ impl WatcherSharedState {
         Ok(())
     }
 
-    pub(super) async fn prune_disconnected_bus_name(&self, conn: &Connection, exited_name: &str) {
-        if exited_name.is_empty() {
+    pub(super) async fn owner_departed(
+        &self,
+        conn: &Connection,
+        name: &str,
+        owner: &str,
+        vacant: bool,
+    ) {
+        if name.is_empty() || owner.is_empty() {
             return;
         }
         let removed_ids = {
             let mut guard = self.registry.write().await;
-            let removed = guard.prune_owner(exited_name);
+            let removed = guard.departed(name, owner, vacant);
             if !removed.is_empty() {
                 let _ = self.items_tx.send(guard.registered_ids());
             }

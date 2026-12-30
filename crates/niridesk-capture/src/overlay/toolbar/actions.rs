@@ -13,7 +13,7 @@ use crate::output::{
     copy_png_to_clipboard, default_screenshots_dir, resolve_save_path, run_ocr_on_png_bytes,
     unique_screenshot_path, write_bytes_atomic,
 };
-use crate::qr_scan::{format_qr_error_toast, format_qr_result_toast, scan_png_bytes_for_qr};
+use crate::qr_scan::{format_qr_error_toast, format_qr_receipt, scan_png_bytes_for_qr};
 
 use super::toast_and_scan::ToastAndScanHandles;
 use crate::overlay::copy::{
@@ -39,6 +39,7 @@ pub(super) fn build_action_controls(
     locale: UiLocale,
     is_zh: bool,
 ) -> ActionToolbarHandles {
+    let copy_text = state.borrow().copy_text_after_scan;
     let win_w = win.downgrade();
     let finished = Rc::new(Cell::new(false));
 
@@ -71,14 +72,15 @@ pub(super) fn build_action_controls(
             let set_btns_done = Rc::clone(&set_btns);
             let gone_done = Rc::clone(&gone);
             glib::MainContext::default().spawn_local(async move {
-                let res = gio::spawn_blocking(move || scan_png_bytes_for_qr(&png_bytes, true)).await;
+                let res =
+                    gio::spawn_blocking(move || scan_png_bytes_for_qr(&png_bytes, copy_text)).await;
                 drop(permit);
                 if gone_done.get() {
                     return;
                 }
                 set_btns_done(true);
                 match res {
-                    Ok(Ok(qr)) => toast_done(&format_qr_result_toast(locale, &qr)),
+                    Ok(Ok(qr)) => toast_done(&format_qr_receipt(locale, &qr, copy_text)),
                     Ok(Err(err)) => toast_done(&format_qr_error_toast(locale, &err)),
                     Err(_) => toast_done(&format_qr_error_toast(
                         locale,
@@ -170,7 +172,7 @@ pub(super) fn build_action_controls(
             let gone_done = Rc::clone(&gone);
             glib::MainContext::default().spawn_local(async move {
                 let res = gio::spawn_blocking(move || {
-                    run_ocr_on_png_bytes(&png_bytes, lang_pref.as_deref(), true)
+                    run_ocr_on_png_bytes(&png_bytes, lang_pref.as_deref(), copy_text)
                 })
                 .await;
                 drop(permit);
@@ -181,12 +183,21 @@ pub(super) fn build_action_controls(
                 match res {
                     Ok(Ok(ocr)) => {
                         let count = ocr.text.chars().count();
-                        let msg = format_ocr_result_toast(
-                            locale,
-                            count,
-                            &ocr.language_used,
-                            ocr.copied_to_clipboard,
-                        );
+                        let msg = if count > 0 && !copy_text {
+                            tr(
+                                locale,
+                                "已识别文字，未自动复制",
+                                "Text recognized. Automatic copying is off.",
+                            )
+                            .into()
+                        } else {
+                            format_ocr_result_toast(
+                                locale,
+                                count,
+                                &ocr.language_used,
+                                ocr.copied_to_clipboard,
+                            )
+                        };
                         toast_done(&msg);
                     }
                     Ok(Err(err)) => {

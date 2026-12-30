@@ -10,6 +10,9 @@ use thiserror::Error;
 
 use crate::ffi::pixbuf;
 
+mod managed;
+pub(crate) use managed::decode_candidate;
+
 /// Supported static image file extensions (matching `niridesk-sys`).
 pub const IMAGE_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "webp", "bmp", "svg", "gif", "avif", "jxl",
@@ -255,7 +258,13 @@ pub fn decode_static_image(path: &Path) -> Result<DecodedImage, ImageDecodeError
         }
     }
     let _guard = PixbufGuard(pb);
+    // SAFETY: The guard retains the owned pixbuf throughout extraction.
+    unsafe { copy_pixels(pb) }
+}
 
+/// # Safety
+/// The caller holds a non-null GdkPixbuf readable for this entire copy.
+unsafe fn copy_pixels(pb: *mut pixbuf::GdkPixbuf) -> Result<DecodedImage, ImageDecodeError> {
     // SAFETY: `pb` is a valid non-null `GdkPixbuf`.
     let (width, height, rowstride, channels, has_alpha, bits_per_sample, pixels) = unsafe {
         (

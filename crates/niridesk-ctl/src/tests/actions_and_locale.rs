@@ -483,7 +483,7 @@ fn absolute_volume_brightness_and_zh_ack_localization_match_daemon_strings() {
     for (raw_ack, expected_not_generic) in [
         ("session lock dispatched", "会话已锁定"),
         ("ocr_dispatched", "已启动选区屏幕识字"),
-        ("screen_record_toggled", "已切换硬件屏幕录制状态"),
+        ("screen_record_toggled", "已切换屏幕录制状态"),
         ("rail_style=floating_islands telemetry=true", "多段悬浮岛"),
         ("wallpaper display updated", "壁纸显示参数"),
     ] {

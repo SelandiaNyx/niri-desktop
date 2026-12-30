@@ -4,13 +4,13 @@
 //! - Creating, measuring, anchoring, and safely tearing down the transient `niridesk-tray-menu`
 //!   Layer-Shell window when `niridesk-stage --role full` owns the optical rail (so GTK4 rail
 //!   islands remain unrealized).
-//! - Guarded `WeakRef` + one-shot `retired` dismissal, `Esc` capture, and focus-loss auto-close.
+//! - `Esc` capture and focus-loss auto-close through the shared transient menu owner.
 //!
 //! ## What This Module Does NOT Own
 //! - Pure placement math (`super::placement`), menu row building (`super::dbusmenu`), or the
-//!   owning `TraySection::drop` guard (`super`).
+//!   shared close requests and teardown (`super::super::transient_menu`).
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
 
 use gtk4::prelude::*;
@@ -20,35 +20,26 @@ use niridesk_ipc::{DockEdge, UiLocale};
 use niridesk_sys::TrayMenuNode;
 use tokio::sync::mpsc::UnboundedSender;
 
+use super::super::transient_menu::TransientMenu;
 use super::dbusmenu::{DbusMenuRenderCtx, append_dbusmenu_children};
 use super::placement::compute_standalone_tray_menu_placement;
+use crate::state::TrayMenuRequest;
 use crate::state::UiEvent;
-use crate::surfaces::{
-    init_layer_window, resolve_primary_gdk_monitor, retire_and_destroy_transient_window,
-    sync_window_monitor,
-};
+use std::sync::Arc;
+use crate::surfaces::{init_layer_window, resolve_primary_gdk_monitor, sync_window_monitor};
 
 /// Open a lightweight transient Layer-Shell popup window for `com.canonical.dbusmenu`.
-// Flat menu state, anchor geometry, and dbusmenu tree params (8 args) avoid a single-use struct.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn present_standalone_menu(
-    standalone_menu: &Rc<RefCell<Option<gtk4::Window>>>,
+    standalone_menu: &TransientMenu,
     ui_tx: &UnboundedSender<UiEvent>,
-    registered_id: &str,
-    menu_path: &str,
+    request: &Arc<TrayMenuRequest>,
     root: &TrayMenuNode,
     locale: UiLocale,
     edge: DockEdge,
-    anchor_xy: Option<(i32, i32)>,
 ) {
-    if let Some(prev) = standalone_menu.borrow_mut().take() {
-        retire_and_destroy_transient_window(prev);
-    }
-
     let win = gtk4::Window::new();
     win.set_decorated(false);
     win.set_resizable(false);
-    win.set_hide_on_close(false);
     init_layer_window(
         &win,
         "niridesk-tray-menu",
@@ -71,31 +62,9 @@ pub(super) fn present_standalone_menu(
     let menu_list = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
     menu_list.add_css_class("nd-tray-menu-list");
 
-    // WeakRef + one-shot `retired` guard ensure menu rows, Esc, and focus-loss handlers never
-    // leak the transient window or destroy it twice.
-    let slot_for_close = Rc::clone(standalone_menu);
-    let win_weak = win.downgrade();
-    let retired = Rc::new(Cell::new(false));
-    let close_fn: Rc<dyn Fn()> = Rc::new(move || {
-        if retired.replace(true) {
-            return;
-        }
-        let Some(w_close) = win_weak.upgrade() else {
-            return;
-        };
-        let matches = slot_for_close
-            .borrow()
-            .as_ref()
-            .is_some_and(|w| w == &w_close);
-        if matches {
-            let _ = slot_for_close.borrow_mut().take();
-        }
-        retire_and_destroy_transient_window(w_close);
-    });
-
+    let close_fn = standalone_menu.attach(&win);
     let ctx = DbusMenuRenderCtx {
-        registered_id,
-        menu_path,
+        request,
         on_close: Rc::clone(&close_fn),
         tx: ui_tx,
     };
@@ -129,7 +98,7 @@ pub(super) fn present_standalone_menu(
         sync_window_monitor(&win, mon.as_ref());
         win.set_exclusive_zone(0);
         let placement =
-            compute_standalone_tray_menu_placement(edge, mon_w, mon_h, menu_w, menu_h, anchor_xy);
+            compute_standalone_tray_menu_placement(edge, mon_w, mon_h, menu_w, menu_h, Some(request.xy));
         win.set_anchor(Edge::Top, placement.anchor_top);
         win.set_anchor(Edge::Bottom, placement.anchor_bottom);
         win.set_anchor(Edge::Left, placement.anchor_left);
@@ -168,7 +137,6 @@ pub(super) fn present_standalone_menu(
     });
 
     win.set_child(Some(&frame));
-    *standalone_menu.borrow_mut() = Some(win.clone());
     win.set_visible(true);
     // Layer-shell `KeyboardMode::Exclusive` + `wl_surface.commit` grants focus directly;
     // calling `win.present()` on a layer-shell surface triggers GTK4's synchronous

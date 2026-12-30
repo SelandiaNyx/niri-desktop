@@ -13,7 +13,8 @@ use std::path::PathBuf;
 
 use crate::error::CaptureError;
 use crate::pin_window::{parse_opacity_milli, parse_scale_milli};
-use crate::recorder::{RecordArgs, RecordCodecArg, RecordTargetArg};
+mod record;
+use record::parse_record_args;
 
 use super::{CliCommand, EditArgs, PinArgs, RegionArgs, SaveTarget, ScreenArgs, WindowArgs};
 
@@ -113,6 +114,7 @@ fn parse_save_eq_value(path: &str) -> Result<SaveTarget, CaptureError> {
 }
 
 fn parse_region_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
+    let mut copy_text = true;
     let mut annotate = false;
     let mut ocr = false;
     let mut qr = false;
@@ -142,6 +144,7 @@ fn parse_region_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
                 "--pin" | "-p" => pin = true,
                 "--copy" | "-c" => copy_explicit = true,
                 "--save" | "-s" => save = take_optional_save_path(tokens, &mut i)?,
+                "--no-copy-text" => copy_text = false,
                 "--json" => json = true,
                 "--cursor" => show_cursor = true,
                 "--output" | "-o" => output_name = Some(take_required_value(tokens, &mut i, tok)?),
@@ -165,6 +168,7 @@ fn parse_region_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
     };
 
     Ok(CliCommand::Region(RegionArgs {
+        copy_text,
         annotate,
         ocr,
         qr,
@@ -179,6 +183,7 @@ fn parse_region_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
 }
 
 fn parse_screen_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
+    let mut copy_text = true;
     let mut qr = false;
     let mut pin = false;
     let mut copy_explicit = false;
@@ -201,6 +206,7 @@ fn parse_screen_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
                 "--pin" | "-p" => pin = true,
                 "--copy" | "-c" => copy_explicit = true,
                 "--save" | "-s" => save = take_optional_save_path(tokens, &mut i)?,
+                "--no-copy-text" => copy_text = false,
                 "--json" => json = true,
                 "--cursor" => show_cursor = true,
                 "--output" | "-o" => output_name = Some(take_required_value(tokens, &mut i, tok)?),
@@ -221,6 +227,7 @@ fn parse_screen_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
     };
 
     Ok(CliCommand::Screen(ScreenArgs {
+        copy_text,
         qr,
         pin,
         copy,
@@ -232,6 +239,7 @@ fn parse_screen_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
 }
 
 fn parse_window_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
+    let mut copy_text = true;
     let mut qr = false;
     let mut pin = false;
     let mut copy_explicit = false;
@@ -251,6 +259,7 @@ fn parse_window_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
                 "--pin" | "-p" => pin = true,
                 "--copy" | "-c" => copy_explicit = true,
                 "--save" | "-s" => save = take_optional_save_path(tokens, &mut i)?,
+                "--no-copy-text" => copy_text = false,
                 "--json" => json = true,
                 "--cursor" => show_cursor = true,
                 other => {
@@ -270,6 +279,7 @@ fn parse_window_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
     };
 
     Ok(CliCommand::Window(WindowArgs {
+        copy_text,
         qr,
         pin,
         copy,
@@ -280,6 +290,7 @@ fn parse_window_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
 }
 
 fn parse_edit_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
+    let mut copy_text = true;
     let mut file: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
     let mut copy = false;
@@ -301,6 +312,7 @@ fn parse_edit_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
                 "--copy" | "-c" => copy = true,
                 "--qr" => qr = true,
                 "--pin" | "-p" => pin = true,
+                "--no-copy-text" => copy_text = false,
                 "--json" => json = true,
                 other if other.starts_with('-') => {
                     return Err(CaptureError::Cli(format!(
@@ -328,6 +340,7 @@ fn parse_edit_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
     };
 
     Ok(CliCommand::Edit(EditArgs {
+        copy_text,
         file,
         output,
         copy,
@@ -338,6 +351,7 @@ fn parse_edit_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
 }
 
 fn parse_pin_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
+    let mut copy_text = true;
     let mut file: Option<PathBuf> = None;
     let mut opacity_milli: Option<u16> = None;
     let mut scale_milli: Option<u16> = None;
@@ -361,6 +375,7 @@ fn parse_pin_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
                     let val = take_required_value(tokens, &mut i, tok)?;
                     scale_milli = Some(parse_scale_milli(&val)?);
                 }
+                "--no-copy-text" => copy_text = false,
                 "--json" => json = true,
                 other if other.starts_with('-') => {
                     return Err(CaptureError::Cli(format!(
@@ -388,100 +403,10 @@ fn parse_pin_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
     };
 
     Ok(CliCommand::Pin(PinArgs {
+        copy_text,
         file,
         opacity_milli,
         scale_milli,
         json,
     }))
-}
-
-fn parse_record_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
-    let mut cfg = RecordArgs::default();
-    let mut i = 0;
-    while i < tokens.len() {
-        let tok = tokens[i].as_str();
-        if let Some(val) = tok.strip_prefix("--target=") {
-            cfg.target = RecordTargetArg::from_cli_str(&validate_non_empty_no_nul(val, "--target")?);
-        } else if let Some(val) = tok.strip_prefix("--fps=") {
-            cfg.fps = parse_record_fps(val)?;
-        } else if let Some(val) = tok.strip_prefix("--codec=") {
-            cfg.codec = RecordCodecArg::from_cli_str(val)?;
-        } else if let Some(val) = tok.strip_prefix("--audio=") {
-            apply_audio_spec(&mut cfg, val)?;
-        } else if let Some(val) = tok.strip_prefix("--output=") {
-            cfg.output = Some(PathBuf::from(validate_non_empty_no_nul(val, "--output")?));
-        } else {
-            match tok {
-                "-h" | "--help" => return Ok(CliCommand::Help),
-                "--target" | "-t" => {
-                    cfg.target =
-                        RecordTargetArg::from_cli_str(&take_required_value(tokens, &mut i, tok)?);
-                }
-                "--fps" | "-f" => {
-                    cfg.fps = parse_record_fps(&take_required_value(tokens, &mut i, tok)?)?;
-                }
-                "--codec" | "-k" => {
-                    cfg.codec =
-                        RecordCodecArg::from_cli_str(&take_required_value(tokens, &mut i, tok)?)?;
-                }
-                "--audio" | "-a" => {
-                    apply_audio_spec(&mut cfg, &take_required_value(tokens, &mut i, tok)?)?;
-                }
-                "--output" | "-o" => {
-                    cfg.output = Some(PathBuf::from(take_required_value(tokens, &mut i, tok)?));
-                }
-                "--cursor" => cfg.show_cursor = true,
-                "--no-cursor" => cfg.show_cursor = false,
-                "--check" => cfg.check = true,
-                "--json" => cfg.json = true,
-                other => {
-                    return Err(CaptureError::Cli(format!(
-                        "unexpected argument '{other}' for 'record'"
-                    )));
-                }
-            }
-        }
-        i += 1;
-    }
-    Ok(CliCommand::Record(cfg))
-}
-
-fn parse_record_fps(raw: &str) -> Result<u32, CaptureError> {
-    let fps: u32 = raw
-        .trim()
-        .parse()
-        .map_err(|_| CaptureError::Cli(format!("invalid --fps '{raw}'")))?;
-    if !(1..=240).contains(&fps) {
-        return Err(CaptureError::Cli(format!(
-            "--fps must be between 1 and 240, got {fps}"
-        )));
-    }
-    Ok(fps)
-}
-
-fn apply_audio_spec(cfg: &mut RecordArgs, raw: &str) -> Result<(), CaptureError> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "none" | "off" => {
-            cfg.include_desktop_audio = false;
-            cfg.include_microphone = false;
-        }
-        "desktop" | "output" => {
-            cfg.include_desktop_audio = true;
-            cfg.include_microphone = false;
-        }
-        "mic" | "input" | "microphone" => {
-            cfg.include_desktop_audio = false;
-            cfg.include_microphone = true;
-        }
-        "both" | "all" => {
-            cfg.include_desktop_audio = true;
-            cfg.include_microphone = true;
-        }
-        other => {
-            return Err(CaptureError::Cli(format!(
-                "invalid --audio '{other}' (expected none, desktop, mic, or both)"
-            )));
-        }
-    }
-    Ok(())
 }

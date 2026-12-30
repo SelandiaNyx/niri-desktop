@@ -107,3 +107,53 @@ pub(super) fn sanitize_uv_rect(uv_rect: [f32; 4]) -> [f32; 4] {
         scale(uv_rect[3]),
     ]
 }
+
+/// Contain the already composed frame, including the user's previous crop
+/// and margins. Reapplying the media's fit options would crop it twice.
+/// Work in physical pixels and round once to avoid repeated resize drift.
+pub(super) fn frozen_viewport(frame: (i32, i32), window: (i32, i32)) -> Option<[i32; 4]> {
+    let (fw, fh) = frame;
+    let (w, h) = window;
+    if fw <= 0 || fh <= 0 || w <= 0 || h <= 0 {
+        return None;
+    }
+    // i64 covers two positive i32 dimensions plus half a divisor.
+    let scaled = |length: i32, numerator: i32, denominator: i32, limit: i32| {
+        ((i64::from(length) * i64::from(numerator) + i64::from(denominator) / 2)
+            / i64::from(denominator))
+        .clamp(1, i64::from(limit)) as i32
+    };
+    let width = scaled(h, fw, fh, w);
+    let height = scaled(w, fh, fw, h);
+    (width != w || height != h).then_some([(w - width) / 2, (h - height) / 2, width, height])
+}
+
+#[cfg(test)]
+mod frozen_tests {
+    use super::frozen_viewport;
+
+    #[test]
+    fn rotation_preserves_the_complete_last_texture() {
+        let frame = (640, 480);
+        assert_eq!(frozen_viewport(frame, (480, 640)), Some([0, 140, 480, 360]));
+        assert_eq!(
+            frozen_viewport(frame, (1200, 450)),
+            Some([300, 0, 600, 450])
+        );
+        assert_eq!(frozen_viewport(frame, (801, 533)), Some([45, 0, 711, 533]));
+        assert_eq!(frozen_viewport(frame, (1280, 960)), None);
+        assert_eq!(frozen_viewport(frame, frame), None);
+    }
+
+    #[test]
+    fn extreme_ratios_never_overflow_or_hide_the_frame() {
+        assert_eq!(frozen_viewport((1, i32::MAX), (5, 2)), Some([2, 0, 1, 2]));
+        assert_eq!(frozen_viewport((i32::MAX, 1), (2, 5)), Some([0, 2, 2, 1]));
+        assert_eq!(
+            frozen_viewport((i32::MAX, i32::MAX), (i32::MAX, i32::MAX)),
+            None
+        );
+        assert_eq!(frozen_viewport((1, 0), (1, 1)), None);
+        assert_eq!(frozen_viewport((1, 1), (-1, 1)), None);
+    }
+}

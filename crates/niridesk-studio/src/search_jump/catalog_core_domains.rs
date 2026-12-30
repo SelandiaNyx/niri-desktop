@@ -405,11 +405,11 @@ pub(super) const CORE_DOMAIN_CARDS: &[StaticCardSpec] = &[
     StaticCardSpec {
         tab: StudioTab::AudioCapture,
         card_id: "capture-ocr-swatches",
-        zh: "离线屏幕识字 OCR 与 24 色取色盘",
-        en: "Offline Screen OCR & 24-Color Swatch History",
-        sub_zh: "使用离线 OCR 识字引擎识别屏幕文字，并管理最近 24 个屏幕吸管取色记录",
-        sub_en: "Run offline Chinese/English screen OCR and copy from 24 recent screen color swatches",
-        kw: "ocr tesseract color picker swatch hex 识字 取色 色板 颜色",
+        zh: "屏幕识字、扫码与取色",
+        en: "Screen OCR, Codes & Colors",
+        sub_zh: "识别文字和条码，可选自动复制，查看最近 24 个取色记录",
+        sub_en: "Read text and codes, choose automatic copying and browse 24 recent colors",
+        kw: "ocr tesseract color picker swatch hex 识字 取色 色板 颜色 qr barcode zbar 自动复制 二维码 条形码 扫码",
     },
     // Domain 5: Network & Remote
     StaticCardSpec {

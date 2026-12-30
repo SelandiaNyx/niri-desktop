@@ -47,32 +47,66 @@ pub fn discover_render_node_in(
     let mut nodes: Vec<(u32, String, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with("renderD") {
+        let Some(num) = name
+            .strip_prefix("renderD")
+            .filter(|digits| !digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit()))
+            .and_then(|digits| digits.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if entry
+            .file_type()
+            .is_ok_and(|t| t.is_symlink() || t.is_dir())
+        {
             continue;
         }
-        let num = name
-            .strip_prefix("renderD")
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(u32::MAX);
         nodes.push((num, name, entry.path()));
     }
     nodes.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
     let mut fallback: Option<(PathBuf, Option<String>)> = None;
+    let mut boot = None;
+    let mut nvidia = 0usize;
     for (_, name, path) in nodes {
         let dev_dir = sysfs_drm.join(&name).join("device");
+        // CUDA device indices need not follow the kernel DRM order. FFmpeg
+        // with a default NVENC adapter is safe only for a single NVIDIA GPU.
+        // Count driver links even for suspended cards, without opening DRM.
         let driver = read_driver_basename(&dev_dir);
+        if driver
+            .as_deref()
+            .is_some_and(|d| d.eq_ignore_ascii_case("nvidia"))
+        {
+            nvidia += 1;
+        }
+        // A diagnostic or a blank encoder probe must not pull a suspended
+        // secondary GPU out of runtime PM. An absent status attribute is
+        // normal on machines whose driver has no runtime PM support.
+        if !dev_dir.is_dir() || !awake(&dev_dir) {
+            continue;
+        }
         let is_boot_vga = read_string_bounded(&dev_dir.join("boot_vga"), MAX_SYSFS_ATTR_BYTES)
             .ok()
             .is_some_and(|v| v.trim() == "1");
-        if is_boot_vga {
-            return Some((path, driver));
-        }
-        if fallback.is_none() {
+        if is_boot_vga && boot.is_none() {
+            boot = Some((path, driver));
+        } else if fallback.is_none() {
             fallback = Some((path, driver));
         }
     }
-    fallback
+    boot.or(fallback).filter(|(_, driver)| {
+        nvidia < 2
+            || !driver
+                .as_deref()
+                .is_some_and(|d| d.eq_ignore_ascii_case("nvidia"))
+    })
+}
+
+fn awake(device: &Path) -> bool {
+    match read_string_bounded(&device.join("power/runtime_status"), MAX_SYSFS_ATTR_BYTES) {
+        Ok(status) => matches!(status.trim(), "active" | "unsupported"),
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+    }
 }
 
 fn read_driver_basename(device_dir: &Path) -> Option<String> {
@@ -173,6 +207,12 @@ pub fn select_encoder_backend(
         RecordCodecArg::Av1 if ffmpeg_encoders_contains(ffmpeg_encoders_out, "libsvtav1") => {
             "libsvtav1"
         }
+        RecordCodecArg::Auto if !ffmpeg_encoders_contains(ffmpeg_encoders_out, "libx264") => {
+            ["libx265", "libsvtav1"]
+                .into_iter()
+                .find(|name| ffmpeg_encoders_contains(ffmpeg_encoders_out, name))
+                .unwrap_or("libx264")
+        }
         _ => "libx264",
     };
     EncoderSelection {
@@ -213,6 +253,16 @@ fn safe_pulse_source_arg(raw: &str, fallback: &str) -> String {
 
 /// Build the exact `ffmpeg` argv for streaming raw `bgr0` frames from `pipe:0` into an MP4 file.
 pub fn build_ffmpeg_record_args(spec: &FfmpegRecordSpec) -> Vec<String> {
+    arguments(spec, false)
+}
+
+/// Only for a process whose stdout is an already checked, seekable file.
+/// Never pass the final destination to the muxer, even with -n.
+pub(in crate::recorder) fn to_descriptor(spec: &FfmpegRecordSpec) -> Vec<String> {
+    arguments(spec, true)
+}
+
+fn arguments(spec: &FfmpegRecordSpec, descriptor: bool) -> Vec<String> {
     let fps_str = spec.fps.clamp(1, 240).to_string();
     let size_str = format!("{}x{}", spec.width.max(2), spec.height.max(2));
     let mut args = vec![
@@ -243,10 +293,10 @@ pub fn build_ffmpeg_record_args(spec: &FfmpegRecordSpec) -> Vec<String> {
 
     let has_desktop = spec.include_desktop_audio;
     let has_mic = spec.include_microphone;
+    // Let FFmpeg choose input buffering. Current builds expose
+    // -thread_queue_size only on the output muxer and reject it here.
     if has_desktop {
         args.extend([
-            "-thread_queue_size".to_string(),
-            "1024".to_string(),
             "-f".to_string(),
             "pulse".to_string(),
             "-i".to_string(),
@@ -255,8 +305,6 @@ pub fn build_ffmpeg_record_args(spec: &FfmpegRecordSpec) -> Vec<String> {
     }
     if has_mic {
         args.extend([
-            "-thread_queue_size".to_string(),
-            "1024".to_string(),
             "-f".to_string(),
             "pulse".to_string(),
             "-i".to_string(),
@@ -326,7 +374,10 @@ pub fn build_ffmpeg_record_args(spec: &FfmpegRecordSpec) -> Vec<String> {
     }
 
     if has_desktop || has_mic {
+        // Pulse sources outlive EOF on video stdin. Stop at the short stream
+        // so a normal stop can finalize instead of recording audio forever.
         args.extend([
+            "-shortest".to_string(),
             "-c:a".to_string(),
             "aac".to_string(),
             "-b:a".to_string(),
@@ -334,12 +385,14 @@ pub fn build_ffmpeg_record_args(spec: &FfmpegRecordSpec) -> Vec<String> {
         ]);
     }
 
-    args.extend([
-        "-movflags".to_string(),
-        "+faststart".to_string(),
-        "-y".to_string(),
-        safe_ffmpeg_output_arg(&spec.output_path),
-    ]);
+    args.extend(["-movflags".to_string(), "+faststart".to_string()]);
+    if descriptor {
+        // MP4 faststart reopens this path while moving its index. Both
+        // opens resolve to our own inode, even if a user moved the folder.
+        args.extend(["-f", "mp4", "-y", "/proc/self/fd/1"].map(String::from));
+    } else {
+        args.extend(["-n".to_string(), safe_ffmpeg_output_arg(&spec.output_path)]);
+    }
     args
 }
 

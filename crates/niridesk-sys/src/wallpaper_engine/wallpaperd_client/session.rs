@@ -29,6 +29,8 @@ use super::super::state::{
 };
 use super::super::{clamp_playback_speed, is_process_alive, resolve_suite_binary};
 use super::ActiveWallpaperdState;
+use super::batch::ActiveWallpaperdBatch;
+use super::controls::Control;
 use super::sanitize::{
     MAX_WALLPAPERD_RECENT_EVENTS, WALLPAPERD_AVAIL_TIMEOUT, WALLPAPERD_CONTROL_TIMEOUT,
     clamp_unit_align, clamp_volume, clamp_zoom, validate_runtime_socket_path,
@@ -43,6 +45,8 @@ pub(crate) struct WallpaperdSession {
     pub(super) instance: Option<RendererInstance>,
     pub(super) managed: Option<niridesk_ipc::wallpaper::ManagedState>,
     pub(crate) active: Option<ActiveWallpaperdState>,
+    pub(super) batch: Option<ActiveWallpaperdBatch>,
+    pub(super) installation: Arc<()>,
     pub(super) pending_eof: Arc<Mutex<Option<String>>>,
     pub(super) eof_notify: Arc<Notify>,
     pub(super) latest_color_field: Arc<Mutex<Option<WallpaperdEvent>>>,
@@ -59,6 +63,8 @@ impl WallpaperdSession {
             instance: None,
             managed: None,
             active: None,
+            batch: None,
+            installation: Arc::new(()),
             pending_eof: Arc::new(Mutex::new(None)),
             eof_notify: Arc::new(Notify::new()),
             latest_color_field: Arc::new(Mutex::new(None)),
@@ -117,7 +123,7 @@ impl WallpaperdSession {
     }
 
     pub(crate) fn is_active(&self) -> bool {
-        self.active.is_some()
+        self.active.is_some() || self.is_batch()
     }
 
     pub(crate) fn spawned_by_self(&self) -> bool {
@@ -136,11 +142,15 @@ impl WallpaperdSession {
     }
 
     pub(crate) fn active_pid(&self) -> Option<u32> {
-        self.active.as_ref().map(|w| w.pid)
+        self.active
+            .as_ref()
+            .map(|w| w.pid)
+            .or_else(|| self.batch.as_ref().map(|w| w.pid))
     }
 
     pub(crate) fn is_paused(&self) -> bool {
         self.active.as_ref().is_some_and(|w| w.paused)
+            || self.batch.as_ref().is_some_and(|w| w.paused)
     }
 
     pub(crate) fn resolve_binary(&self) -> Option<PathBuf> {
@@ -169,18 +179,22 @@ impl WallpaperdSession {
 
     /// Reap an unexpected `niridesk-wallpaperd` exit and return its static backdrop fallback.
     pub(crate) fn poll_exited(&mut self) -> Option<Option<PathBuf>> {
-        let wd = self.active.as_ref()?;
+        let pid = self.active_pid()?;
         if self.instance.as_ref().map_or_else(
-            || wd.pid <= 1 || is_process_alive(wd.pid),
+            || pid <= 1 || is_process_alive(pid),
             RendererInstance::alive,
         ) {
             return None;
         }
-        let old = self.active.take()?;
+        let fallback = self
+            .active
+            .take()
+            .and_then(|active| active.backdrop_fallback);
+        self.batch = None;
         self.reset_events();
         self.instance = None;
         self.managed = None;
-        Some(old.backdrop_fallback)
+        Some(fallback)
     }
 
     /// Check whether `niridesk-wallpaperd` delivered `VideoEof` matching the currently active video.
@@ -214,6 +228,8 @@ impl WallpaperdSession {
     }
 
     pub(crate) fn set_active(&mut self, state: ActiveWallpaperdState) {
+        self.batch = None;
+        self.installation = Arc::new(());
         self.active = Some(state);
     }
 
@@ -229,7 +245,7 @@ impl WallpaperdSession {
         finite_playback: bool,
         output_dims: Option<(u32, u32)>,
     ) -> bool {
-        if !self.can_control().await {
+        if self.is_batch() || !self.can_control().await {
             return false;
         }
         let speed = clamp_playback_speed(engine_prefs.speed);
@@ -276,18 +292,22 @@ impl WallpaperdSession {
         if validate_runtime_socket_path(&self.socket).is_err() {
             return;
         }
-        let Some((was_paused, output_name)) =
-            self.active.as_ref().map(|w| (w.paused, w.output_name.clone()))
-        else {
+        let output_name = self.active.as_ref().and_then(|w| w.output_name.clone());
+        if !self.has_video() || self.is_paused() == should_pause {
             return;
-        };
-        if was_paused == should_pause || !self.can_control().await {
-            return;
+        }
+        match self.control_scope().await {
+            Control::Verified => {}
+            Control::QuietOnly if should_pause => {}
+            _ => return,
         }
         let client = self.client().with_timeout(WALLPAPERD_CONTROL_TIMEOUT);
         if client.set_paused(should_pause, output_name).await.is_ok() {
             if let Some(ref mut wd) = self.active {
                 wd.paused = should_pause;
+            }
+            if let Some(batch) = &mut self.batch {
+                batch.paused = should_pause;
             }
             if !should_pause && self.pending_eof.lock().is_ok_and(|slot| slot.is_some()) {
                 self.eof_notify.notify_one();
@@ -296,16 +316,17 @@ impl WallpaperdSession {
     }
 
     pub(crate) async fn sync_audio(&self, mute_now: bool, volume: u8) {
-        if !self.can_control().await {
+        if !self.has_video() {
             return;
         }
-        let Some(output_name) = self.active.as_ref().map(|w| w.output_name.clone()) else {
-            return;
+        let volume = match self.control_scope().await {
+            Control::Verified => Some(clamp_volume(volume)),
+            Control::QuietOnly if mute_now => None,
+            _ => return,
         };
+        let output_name = self.active.as_ref().and_then(|w| w.output_name.clone());
         let client = self.client().with_timeout(WALLPAPERD_CONTROL_TIMEOUT);
-        let _ = client
-            .set_audio(Some(mute_now), Some(clamp_volume(volume)), output_name)
-            .await;
+        let _ = client.set_audio(Some(mute_now), volume, output_name).await;
     }
 }
 

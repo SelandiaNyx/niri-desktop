@@ -38,8 +38,8 @@ pub(super) fn wire_scene_engine_controls(
     shared: &WallpaperDomainShared,
     handles: SceneEngineControls,
     reset_scene_props_btn: gtk4::Button,
-    persist_scene_and_sync: Rc<dyn Fn(u64)>,
-    persist_audio_debounced: Rc<dyn Fn(u64)>,
+    persist_scene_and_sync: Rc<dyn Fn()>,
+    persist_audio_debounced: Rc<dyn Fn()>,
     loc: UiLocale,
 ) {
     let SceneEngineControls {
@@ -66,7 +66,7 @@ pub(super) fn wire_scene_engine_controls(
                 label.set_text(&format!("{spd:.2}×"));
             }
             st_ref.borrow_mut().engine.speed = spd;
-            sync_fn(120);
+            sync_fn();
         });
     }
     {
@@ -74,7 +74,7 @@ pub(super) fn wire_scene_engine_controls(
         let sync_fn = Rc::clone(&persist_scene_and_sync);
         mouse_switch.connect_state_set(move |_, active| {
             st_ref.borrow_mut().engine.mouse = active;
-            sync_fn(0);
+            sync_fn();
             glib::Propagation::Proceed
         });
     }
@@ -83,7 +83,7 @@ pub(super) fn wire_scene_engine_controls(
         let sync_fn = Rc::clone(&persist_scene_and_sync);
         parallax_switch.connect_state_set(move |_, active| {
             st_ref.borrow_mut().engine.parallax = active;
-            sync_fn(0);
+            sync_fn();
             glib::Propagation::Proceed
         });
     }
@@ -92,7 +92,7 @@ pub(super) fn wire_scene_engine_controls(
         let sync_fn = Rc::clone(&persist_scene_and_sync);
         particles_switch.connect_state_set(move |_, active| {
             st_ref.borrow_mut().engine.particles = active;
-            sync_fn(0);
+            sync_fn();
             glib::Propagation::Proceed
         });
     }
@@ -116,7 +116,7 @@ pub(super) fn wire_scene_engine_controls(
                 g.audio.muted
             };
             sh.notify_audio_changed(vol, muted);
-            sync_audio(150);
+            sync_audio();
         });
     }
     {
@@ -137,7 +137,7 @@ pub(super) fn wire_scene_engine_controls(
                 g.audio.volume
             };
             sh.notify_audio_changed(vol, active);
-            sync_audio(0);
+            sync_audio();
             glib::Propagation::Proceed
         });
     }
@@ -219,7 +219,7 @@ pub(super) fn wire_scene_engine_controls(
                         let title = localize_wallpaper_title(it, idx, loc);
                         reb_c(Some((it, &title)), true);
                     }
-                    sync_c(0);
+                    sync_c();
                     coord_done.toast(tr(
                         loc,
                         "已恢复当前动态场景的默认属性。",

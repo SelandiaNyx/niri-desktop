@@ -104,6 +104,37 @@ pub(super) fn device_result(raw: &str, locale: UiLocale) -> Option<&'static str>
 fn device_failure(raw: &str, locale: UiLocale) -> Option<&'static str> {
     use niridesk_design::tr;
     Some(match raw {
+        "recording_changed" => tr(
+            locale,
+            "录屏会话已变更，请检查当前状态",
+            "The recording session changed. Check the current status.",
+        ),
+        "recording_settings" => tr(
+            locale,
+            "录屏设置已更改或无法读取",
+            "Recording settings changed or could not be read.",
+        ),
+        "recording_busy" => tr(
+            locale,
+            "另一项录屏操作正在进行",
+            "Another recording action is in progress.",
+        ),
+        "recording_cancelled" => tr(locale, "录屏已取消", "Recording cancelled."),
+        "recording_start_failed" => tr(
+            locale,
+            "无法启动录屏，请检查来源和保存位置",
+            "Recording could not start. Check the source and destination.",
+        ),
+        "recording_not_saved" => tr(
+            locale,
+            "无法确认录屏已保存，请检查目标目录",
+            "Could not verify the saved recording. Check its destination.",
+        ),
+        "recording_unconfirmed" => tr(
+            locale,
+            "无法确认录屏状态",
+            "Recording status could not be confirmed.",
+        ),
         "performance_changed" => tr(
             locale,
             "性能或电源状态已改变，请重新检查",
@@ -190,6 +221,22 @@ fn device_failure(raw: &str, locale: UiLocale) -> Option<&'static str> {
 pub(super) fn localize_ack_message(raw: &str, locale: UiLocale) -> String {
     let sanitized = sanitize_terminal_text(raw.trim());
     let trimmed = sanitized.as_str();
+    if trimmed == "screen_record_toggled" {
+        return niridesk_design::tr(
+            locale,
+            "已切换屏幕录制状态",
+            "Screen recording state changed.",
+        )
+        .to_owned();
+    }
+    if trimmed == "recording_cancel_requested" {
+        return niridesk_design::tr(
+            locale,
+            "已请求取消录屏",
+            "Recording cancellation requested.",
+        )
+        .to_owned();
+    }
     if let Some(message) = device_result(trimmed, locale) {
         return message.to_owned();
     }
@@ -215,7 +262,6 @@ pub(super) fn localize_ack_message(raw: &str, locale: UiLocale) -> String {
                 "ocr captured" | "ocr_dispatched" => {
                     return "已启动选区屏幕识字".to_string();
                 }
-                "screen_record_toggled" => return "已切换硬件屏幕录制状态".to_string(),
                 "notification rules reloaded" => return "已重载通知过滤规则".to_string(),
                 "power timers reloaded" => return "已重载空闲电源计时器".to_string(),
                 "performance policy reloaded" => return "已重载性能与游戏策略".to_string(),

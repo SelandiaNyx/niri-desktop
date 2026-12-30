@@ -2,7 +2,7 @@
 //!
 //! ## What This Module Owns
 //! - [`TraySection`] container lifecycle (`build`, signature-deduplicated `rebuild`, GTK4 popover
-//!   `present_menu`, and `Drop` teardown of standalone overlay menus).
+//!   `present_menu`, and standalone overlays owned by `TransientMenu`).
 //! - Thin module facade over cohesive sibling submodules:
 //!   - `button`: rebuild signature hashing, `.nd-tray-btn` construction with `WeakRef` handlers.
 //!   - `dbusmenu`: recursive `com.canonical.dbusmenu` row builder & Bidi text sanitization.
@@ -18,6 +18,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gtk4::prelude::*;
 use niridesk_ipc::{DockEdge, UiLocale};
@@ -26,8 +27,9 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use super::ActiveRailPopoverSlot;
 use super::layout_reflow::RailCellDims;
-use crate::state::{ShellModel, UiEvent};
-use crate::surfaces::{clear_box_children, retire_and_destroy_transient_window};
+use super::transient_menu::TransientMenu;
+use crate::state::{ShellModel, TrayMenuRequest, UiEvent};
+use crate::surfaces::clear_box_children;
 
 mod button;
 mod dbusmenu;
@@ -51,15 +53,8 @@ pub(super) struct TraySection {
     tray_buttons: Rc<RefCell<HashMap<String, gtk4::Button>>>,
     tray_sig: Rc<Cell<u64>>,
     added_icon_search_paths: Rc<RefCell<HashSet<PathBuf>>>,
-    standalone_menu: Rc<RefCell<Option<gtk4::Window>>>,
+    standalone_menu: TransientMenu,
     ui_tx: UnboundedSender<UiEvent>,
-}
-
-impl Drop for TraySection {
-    fn drop(&mut self) {
-        // Never orphan an active `Layer::Overlay` `KeyboardMode::Exclusive` tray menu window.
-        self.dismiss_standalone_menu();
-    }
 }
 
 /// Build the initially hidden `.nd-tray-pod` container.
@@ -75,12 +70,24 @@ pub(super) fn build(ui_tx: &UnboundedSender<UiEvent>) -> TraySection {
         tray_buttons: Rc::new(RefCell::new(HashMap::new())),
         tray_sig: Rc::new(Cell::new(0)),
         added_icon_search_paths: Rc::new(RefCell::new(HashSet::new())),
-        standalone_menu: Rc::new(RefCell::new(None)),
+        standalone_menu: TransientMenu::default(),
         ui_tx: ui_tx.clone(),
     }
 }
 
 impl TraySection {
+    pub(super) fn mapped_anchor(&self, id: &str) -> bool {
+        self.tray_buttons.borrow().get(id).is_some_and(|btn| {
+            btn.is_mapped() && btn.is_sensitive()
+        })
+    }
+
+    pub(super) fn owns_popover(&self, id: &str, popover: &gtk4::Popover) -> bool {
+        self.tray_buttons.borrow().get(id).is_some_and(|btn| {
+            popover.parent().as_ref() == Some(btn.upcast_ref())
+        })
+    }
+
     /// Incrementally rebuild tray icon buttons when `model.tray_items` or `rail_w` changes
     /// (skipped while a tray/dock popover is open so active popover anchors remain valid).
     pub fn rebuild(
@@ -138,21 +145,19 @@ impl TraySection {
     /// Open a styled GTK4 `Popover` menu for a fetched `com.canonical.dbusmenu` tree.
     pub fn present_menu(
         &self,
-        registered_id: &str,
-        menu_path: &str,
+        request: &Arc<TrayMenuRequest>,
         root: &TrayMenuNode,
         locale: UiLocale,
         rail_window: &gtk4::ApplicationWindow,
         active_popover: &ActiveRailPopoverSlot,
     ) {
-        let Some(anchor_btn) = self.tray_buttons.borrow().get(registered_id).cloned() else {
+        let Some(anchor_btn) = self.tray_buttons.borrow().get(&request.target.address).cloned() else {
             return;
         };
         dbusmenu::present_popover_menu(
             &self.ui_tx,
             &anchor_btn,
-            registered_id,
-            menu_path,
+            request,
             root,
             locale,
             rail_window,
@@ -162,34 +167,29 @@ impl TraySection {
 
     /// Dismiss any transient standalone Stage tray menu window cleanly.
     pub fn dismiss_standalone_menu(&self) {
-        if let Some(win) = self.standalone_menu.borrow_mut().take() {
-            retire_and_destroy_transient_window(win);
-        }
+        self.standalone_menu.dismiss();
+    }
+
+    pub(super) fn lose_standalone_anchor(&self) {
+        self.standalone_menu.dismiss_after_dispatch();
     }
 
     /// Open a lightweight transient Layer-Shell popup window for `com.canonical.dbusmenu` when
     /// `niridesk-stage --role full` owns the optical rail (so GTK4 rail islands remain unrealized).
-    // Flat forwarding wrapper (7 args + &self) matching the standalone menu layer-shell helper.
-    #[allow(clippy::too_many_arguments)]
     pub fn present_standalone_menu(
         &self,
-        registered_id: &str,
-        menu_path: &str,
+        request: &Arc<TrayMenuRequest>,
         root: &TrayMenuNode,
         locale: UiLocale,
         edge: DockEdge,
-        _rail_w: i32,
-        anchor_xy: Option<(i32, i32)>,
     ) {
         standalone_menu::present_standalone_menu(
             &self.standalone_menu,
             &self.ui_tx,
-            registered_id,
-            menu_path,
+            request,
             root,
             locale,
             edge,
-            anchor_xy,
         );
     }
 }

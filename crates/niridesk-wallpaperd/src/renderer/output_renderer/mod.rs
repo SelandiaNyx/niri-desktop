@@ -19,6 +19,7 @@ use crate::ffi::egl::{self, EGLSurface};
 use crate::ffi::gles;
 
 mod passes;
+mod reservation;
 mod validation;
 
 #[cfg(test)]
@@ -38,6 +39,7 @@ pub struct OutputSurfaceRenderer {
     has_prev_frame: bool,
     has_curr_frame: bool,
     static_texture: Option<StaticTexture>,
+    held_texture: Option<StaticTexture>,
 }
 
 impl OutputSurfaceRenderer {
@@ -121,6 +123,7 @@ impl OutputSurfaceRenderer {
             has_prev_frame: false,
             has_curr_frame: false,
             static_texture: None,
+            held_texture: None,
         })
     }
 
@@ -137,8 +140,8 @@ impl OutputSurfaceRenderer {
     }
 
     /// A managed receipt must not count the fallback clear path or a no-op
-    /// swap as visible video. Check the actual program and texture inputs.
-    pub(crate) fn can_present_video(&self, egl: &EglState) -> bool {
+    /// swap as a presented frame. Check the actual program and texture inputs.
+    pub(crate) fn can_present_frame(&self, egl: &EglState) -> bool {
         self.egl_surface != egl::EGL_NO_SURFACE
             && self.has_curr_frame
             && self
@@ -204,13 +207,28 @@ impl OutputSurfaceRenderer {
                 prev.ensure_size(w, h)?;
             }
         }
+        self.resize_window_only(w, h);
+        Ok(())
+    }
+
+    /// An ownerless video has only its last committed framebuffer left.
+    /// Reallocating that texture on a configure would erase the picture.
+    /// Present samples it at normalized coordinates. The next reservation
+    /// allocates a correctly sized output target before touching the old one.
+    pub(crate) fn resize_window_only(&mut self, width: i32, height: i32) {
+        if self.wl_egl_window.is_null() || self.egl_surface == egl::EGL_NO_SURFACE {
+            return;
+        }
+        let (w, h) = clamp_viewport_size(width, height);
+        if self.width == w && self.height == h {
+            return;
+        }
         // SAFETY: `self.wl_egl_window` is valid and owned (non-null checked above).
         unsafe {
             egl::wl_egl_window_resize(self.wl_egl_window, w, h, 0, 0);
         }
         self.width = w;
         self.height = h;
-        Ok(())
     }
 
     /// Promote the currently displayed frame (`curr_target`) into `prev_target` via zero-copy
@@ -264,6 +282,7 @@ impl OutputSurfaceRenderer {
 
     /// Release all GL, EGLSurface, and `wl_egl_window` resources cleanly in exact teardown order.
     pub fn destroy(&mut self, egl: &mut EglState) {
+        self.finish_texture(egl, true);
         if self.egl_surface != egl::EGL_NO_SURFACE {
             // SAFETY: `self.egl_surface` is valid until `eglDestroySurface` below.
             if unsafe { egl.make_current(self.egl_surface) }.is_ok() {

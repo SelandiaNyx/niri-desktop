@@ -20,6 +20,7 @@ pub use self::state::{
     parse_opacity_milli, parse_scale_milli,
 };
 pub use self::window::{run_pin_file, run_pin_window};
+pub(crate) use self::window::{run_pin_file_with_options, run_pin_window_with_options};
 
 #[cfg(test)]
 use self::state::PIN_MIN_WINDOW_PX;

@@ -2,7 +2,6 @@
 //! Stop applies to every stream in the displayed session. Blanking affects
 //! all dynamic streams. Selecting exposed content requires Studio review.
 
-use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gtk4::prelude::*;
@@ -12,39 +11,37 @@ use niridesk_ipc::{DockEdge, StudioTab, UiLocale};
 use niridesk_sys::NiriCastTarget;
 use tokio::sync::mpsc::UnboundedSender;
 
+use super::transient_menu::TransientMenu;
 use crate::state::{ShellModel, UiEvent};
 use crate::surfaces::mpris_shared::sanitize_mpris_text;
 use crate::surfaces::{init_layer_window, resolve_primary_gdk_monitor, sync_window_monitor};
 
 /// Controller holding the optional live `niridesk-cast-menu` transient window.
-#[derive(Clone)]
 pub(super) struct CastMenuHost {
-    slot: Rc<RefCell<Option<gtk4::Window>>>,
+    slot: TransientMenu,
     ui_tx: UnboundedSender<UiEvent>,
 }
 
 impl CastMenuHost {
     pub fn new(ui_tx: &UnboundedSender<UiEvent>) -> Self {
         Self {
-            slot: Rc::new(RefCell::new(None)),
+            slot: TransientMenu::default(),
             ui_tx: ui_tx.clone(),
         }
     }
 
     pub fn is_open(&self) -> bool {
-        self.slot.borrow().is_some()
+        self.slot.is_open()
     }
 
     pub fn dismiss(&self) {
-        if let Some(win) = self.slot.borrow_mut().take() {
-            crate::surfaces::retire_and_destroy_transient_window(win);
-        }
+        self.slot.dismiss();
     }
 
     /// Open (or refresh in-place) the non-focus-stealing Cast quick menu anchored near the rail edge.
     pub fn present(&self, model: &ShellModel) {
-        self.dismiss();
         if model.niri.casts.is_empty() {
+            self.dismiss();
             return;
         }
         let review = model.niri.review_casts();
@@ -54,7 +51,6 @@ impl CastMenuHost {
         let win = gtk4::Window::new();
         win.set_decorated(false);
         win.set_resizable(false);
-        win.set_hide_on_close(false);
         // CRITICAL: Never grab keyboard focus so active business windows stay focused!
         init_layer_window(&win, "niridesk-cast-menu", Layer::Overlay, KeyboardMode::None);
 
@@ -78,25 +74,7 @@ impl CastMenuHost {
         close_btn.add_css_class("nd-icon-btn");
         close_btn.set_cursor_from_name(Some("pointer"));
         close_btn.set_tooltip_text(Some(tr(loc, "关闭", "Close")));
-        // The slot owns the popup; buttons must not own the slot in turn.
-        let slot_close = Rc::downgrade(&self.slot);
-        let win_weak = win.downgrade();
-        let retired = Rc::new(Cell::new(false));
-        let close_fn: Rc<dyn Fn()> = Rc::new(move || {
-            if retired.replace(true) {
-                return;
-            }
-            let Some(w) = win_weak.upgrade() else {
-                return;
-            };
-            if let Some(slot) = slot_close.upgrade() {
-                let matches = slot.borrow().as_ref().is_some_and(|cur| cur == &w);
-                if matches {
-                    let _ = slot.borrow_mut().take();
-                }
-            }
-            crate::surfaces::retire_and_destroy_transient_window(w);
-        });
+        let close_fn = self.slot.attach(&win);
         {
             let c = Rc::clone(&close_fn);
             close_btn.connect_clicked(move |_| c());
@@ -237,7 +215,6 @@ impl CastMenuHost {
             }
         }
 
-        *self.slot.borrow_mut() = Some(win.clone());
         win.set_visible(true);
         // Avoid GTK4's synchronous `xdg_activation_v1` roundtrip deadlock on layer-shell surfaces
         // (and preserve `KeyboardMode::None` non-focus-stealing behavior on compositors).

@@ -3,25 +3,16 @@
 //! recordings have their own process, output and cancellation policy.
 
 use std::fs::File;
-use std::io;
 use std::os::unix::fs::FileExt;
-use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
+use crate::child_group::{ChildGroup, anonymous_file, limit_child, seal};
 use niridesk_wayland::virtual_input::create_memfd_with_bytes;
-use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
-use rustix::io::Errno;
-use rustix::process::{
-    Pid, Resource, Rlimit, Signal, WaitId, WaitIdOptions, getrlimit, kill_process_group, setrlimit,
-    waitid,
-};
 
 use super::process_utils::{SANITIZED_PATH, resolve_bin_in_abs_path};
 use super::{
-    EncoderSelection, FfmpegRecordSpec, HardwareEncoderBackend, RecordCodecArg,
-    build_ffmpeg_record_args,
+    EncoderSelection, FfmpegRecordSpec, HardwareEncoderBackend, RecordCodecArg, to_descriptor,
 };
 use crate::error::CaptureError;
 
@@ -57,14 +48,7 @@ fn encode(mut cmd: Command, timeout: Duration) -> Result<u64, CaptureError> {
         desktop_audio_source: String::new(),
         microphone_source: String::new(),
     };
-    let mut args = build_ffmpeg_record_args(&spec);
-    // The regular muxer infers MP4 from the extension. Here a seekable
-    // inherited file lets +faststart reopen the same anonymous inode.
-    let path = args
-        .pop()
-        .filter(|value| value == "/proc/self/fd/1")
-        .ok_or_else(|| CaptureError::SelfTest("missing synthetic MP4 target".into()))?;
-    args.extend(["-f".to_string(), "mp4".to_string(), path]);
+    let args = to_descriptor(&spec);
 
     // A pipe can fill before the wait deadline starts. The frame data is
     // small, fixed and immutable, so no writer, reader or join is necessary.
@@ -79,8 +63,8 @@ fn encode(mut cmd: Command, timeout: Duration) -> Result<u64, CaptureError> {
         .stdin(Stdio::from(input))
         .stdout(Stdio::from(output.try_clone()?))
         .stderr(Stdio::from(errors.try_clone()?));
-    limit_child(&mut cmd);
-    let status = Probe::spawn(&mut cmd)?.finish(timeout)?;
+    limit_child(&mut cmd, MAX_OUTPUT);
+    let status = ChildGroup::spawn(&mut cmd)?.finish(timeout, "ffmpeg synthetic encode")?;
     if !status.success() {
         return Err(CaptureError::CommandFailed(format!(
             "ffmpeg synthetic encode ({status}){}",
@@ -90,11 +74,7 @@ fn encode(mut cmd: Command, timeout: Duration) -> Result<u64, CaptureError> {
 
     // Stop any inherited writable descriptors before trusting the length.
     // Refuse active writable mappings and attempts to sabotage sealing.
-    fcntl_add_seals(
-        &output,
-        SealFlags::SHRINK | SealFlags::GROW | SealFlags::WRITE | SealFlags::SEAL,
-    )
-    .map_err(io::Error::from)?;
+    seal(&output)?;
     let len = output.metadata()?.len();
     if !(1..=MAX_OUTPUT).contains(&len) {
         return Err(CaptureError::CommandFailed(
@@ -111,28 +91,6 @@ fn encode(mut cmd: Command, timeout: Duration) -> Result<u64, CaptureError> {
     Ok(len)
 }
 
-fn anonymous_file(name: &str) -> io::Result<File> {
-    Ok(memfd_create(name, MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING)?.into())
-}
-
-fn limit_child(command: &mut Command) {
-    // Apply the smaller of the inherited and probe limits to each writable
-    // file, including stderr. Never alter the caller's resource limits.
-    let max = getrlimit(Resource::Fsize)
-        .current
-        .unwrap_or(MAX_OUTPUT)
-        .min(MAX_OUTPUT);
-    let limit = Rlimit {
-        current: Some(max),
-        maximum: Some(max),
-    };
-    // SAFETY: the closure copies a precomputed value and only issues the
-    // Linux rlimit syscall. No allocation, locks or diagnostics after fork.
-    unsafe {
-        command.pre_exec(move || setrlimit(Resource::Fsize, limit).map_err(io::Error::from));
-    }
-}
-
 fn diagnostic(file: &File) -> String {
     // Bounded read from our regular memfd. A descendant retaining stderr
     // cannot hold this probe open. Drop terminal controls and bidi overrides.
@@ -146,71 +104,5 @@ fn diagnostic(file: &File) -> String {
         String::new()
     } else {
         format!(" {}", text.trim())
-    }
-}
-
-/// Retain the unreaped process group leader until all its helpers have been
-/// signalled. A reaped numeric PID could already belong to another process.
-struct Probe {
-    child: Child,
-    active: bool,
-}
-
-impl Probe {
-    fn spawn(command: &mut Command) -> io::Result<Self> {
-        Ok(Self {
-            child: command.process_group(0).spawn()?,
-            active: true,
-        })
-    }
-
-    fn finish(mut self, timeout: Duration) -> Result<ExitStatus, CaptureError> {
-        let start = Instant::now();
-        let id = Pid::from_child(&self.child);
-        let opts = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
-        loop {
-            match waitid(WaitId::Pid(id), opts) {
-                Ok(Some(_)) => return Ok(self.stop_and_reap()?),
-                Ok(None) | Err(Errno::INTR) => {}
-                Err(err) => {
-                    // Another reaper would invalidate the group identity.
-                    if err == Errno::CHILD {
-                        self.active = false;
-                    }
-                    return Err(CaptureError::Io(err.into()));
-                }
-            }
-            let remaining = timeout.saturating_sub(start.elapsed());
-            if remaining.is_zero() {
-                return Err(CaptureError::CommandFailed(format!(
-                    "ffmpeg synthetic encode timed out after {}ms",
-                    timeout.as_millis()
-                )));
-            }
-            thread::sleep(remaining.min(Duration::from_millis(10)));
-        }
-    }
-
-    fn stop_and_reap(&mut self) -> io::Result<ExitStatus> {
-        // Only our dedicated group, created before exec, is eligible. The
-        // leader stays waitable until this call, even on normal termination.
-        let result = kill_process_group(Pid::from_child(&self.child), Signal::KILL);
-        if result.is_err() {
-            let _ = self.child.kill();
-        }
-        let status = self.child.wait();
-        self.active = false;
-        match result {
-            Ok(()) | Err(Errno::SRCH) => status,
-            Err(error) => Err(error.into()),
-        }
-    }
-}
-
-impl Drop for Probe {
-    fn drop(&mut self) {
-        if self.active {
-            let _ = self.stop_and_reap();
-        }
     }
 }

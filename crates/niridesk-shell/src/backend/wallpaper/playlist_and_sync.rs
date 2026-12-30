@@ -36,35 +36,57 @@ impl WallpaperWorker {
         )
         .await;
         if self.controller.poll_video_playback_finished().await {
+            self.advance_finished(env).await;
+        }
+    }
+
+    /// Only the acknowledged selection may authorize its next automatic
+    /// step. A failed boot, an uncertain handoff or an unsaved selection
+    /// must not be mistaken for a new program merely because a timer fired.
+    async fn rotation_ready(&mut self, env: &WallpaperEnv<'_>, timer_tick_ms: Option<u64>) -> bool {
+        if self.ephemeral
+            || !self.boot_done
+            || self.topology.pending_boot
+            || (self.presented.is_none() && self.controller.has_external_renderer())
+            || self
+                .controller
+                .reviewed()
+                .is_none_or(|doc| self.presented.as_ref() != doc.values().selection.as_ref())
+        {
+            return false;
+        }
+        self.prepare_policy(env);
+        self.controller.confirm_rotation(timer_tick_ms).await
+    }
+
+    /// Both the subscriber and health polling can observe completion. Use
+    /// exactly the same authorization for either notification path.
+    pub(super) async fn advance_finished(&mut self, env: &WallpaperEnv<'_>) {
+        if self.rotation_ready(env, None).await {
             self.advance_playlist_once(env).await;
         }
     }
 
-    /// 30s playlist scheduler tick: picks up Studio playlist edits and rotates due wallpapers.
+    /// Rotate only the accepted playlist, subject to any new limits.
     pub(in crate::backend) async fn on_playlist_tick(&mut self, env: &WallpaperEnv<'_>) {
-        let prev_finite = self.controller.state().playlist.is_finite_playback();
         sync_wp_controller_prefs_from_disk_if_changed(
             &mut self.controller,
             &mut self.last_wp_mtime,
         )
         .await;
-        if self.controller.state().playlist.is_finite_playback() != prev_finite {
-            let _ = self.controller.apply_display_live(env.primary_dims).await;
+        let now_ms = current_unix_ms();
+        if !self.rotation_ready(env, Some(now_ms)).await {
+            return;
         }
 
-        let now_ms = current_unix_ms();
-        let (next_item_opt, assets_dir) = {
+        let next = {
             let lib = self.library.read().await;
-            (
-                self.controller
-                    .poll_playlist_due(now_ms, &lib.items, &WallpaperLibraryFilter::default())
-                    .cloned(),
-                lib.assets_dir.clone(),
-            )
+            self.controller
+                .poll_playlist_due(now_ms, &lib.items, &WallpaperLibraryFilter::default())
+                .cloned()
         };
-        if let Some(next_item) = next_item_opt {
-            self.apply_item_and_sync(&next_item, assets_dir.as_deref(), env, false)
-                .await;
+        if let Some(item) = next {
+            self.apply_playlist_item(&item, env, false).await;
         }
     }
 
@@ -76,7 +98,11 @@ impl WallpaperWorker {
         if self.ephemeral {
             return;
         }
-        if dims_changed && self.controller.has_external_renderer() {
+        self.topology_changed();
+        if dims_changed
+            && self.controller.has_external_renderer()
+            && !self.controller.has_output_layout()
+        {
             let _ = self.controller.apply_display_live(env.primary_dims).await;
         }
         let _ = self
@@ -93,6 +119,11 @@ impl WallpaperWorker {
         if self.ephemeral {
             return;
         }
+        sync_wp_controller_prefs_from_disk_if_changed(
+            &mut self.controller,
+            &mut self.last_wp_mtime,
+        )
+        .await;
         if perf_transitioned {
             let _ = self
                 .controller
@@ -104,11 +135,6 @@ impl WallpaperWorker {
                 )
                 .await;
         }
-        sync_wp_controller_prefs_from_disk_if_changed(
-            &mut self.controller,
-            &mut self.last_wp_mtime,
-        )
-        .await;
         let _ = self
             .controller
             .sync_smart_pause(env.occluded, env.perf_mode, env.gaming_pause_wallpaper)
@@ -139,6 +165,11 @@ impl WallpaperWorker {
         if self.ephemeral {
             return;
         }
+        sync_wp_controller_prefs_from_disk_if_changed(
+            &mut self.controller,
+            &mut self.last_wp_mtime,
+        )
+        .await;
         let _ = self
             .controller
             .sync_smart_pause(env.occluded, env.perf_mode, env.gaming_pause_wallpaper)
@@ -155,19 +186,44 @@ impl WallpaperWorker {
     }
 
     pub(super) async fn advance_playlist_once(&mut self, env: &WallpaperEnv<'_>) -> Selection {
-        let (next_item_opt, assets_dir) = {
+        let next = {
             let lib = self.library.read().await;
-            (
-                self.controller
-                    .select_next_wallpaper(&lib.items, &WallpaperLibraryFilter::default())
-                    .cloned(),
-                lib.assets_dir.clone(),
-            )
+            self.controller
+                .select_next_wallpaper(&lib.items, &WallpaperLibraryFilter::default())
+                .cloned()
         };
-        let Some(next_item) = next_item_opt else {
+        let Some(item) = next else {
             return Selection::Empty;
         };
-        self.apply_item_and_sync(&next_item, assets_dir.as_deref(), env, true)
+        self.apply_playlist_item(&item, env, true).await
+    }
+
+    /// The catalog may outlive an entire mount or a changed project.json.
+    /// Reuse the bounded explicit-choice resolver and recheck the rating.
+    /// A directory entry must still name the same media and preview.
+    async fn apply_playlist_item(
+        &mut self,
+        cached: &WallpaperItem,
+        env: &WallpaperEnv<'_>,
+        record_step: bool,
+    ) -> Selection {
+        let (resolved, assets) = self.resolve_item_and_assets(&cached.canonical_key).await;
+        let Some(item) = resolved else {
+            return Selection::Failed;
+        };
+        if item.canonical_key != cached.canonical_key
+            || item.kind != cached.kind
+            || item.media_path.as_os_str() != cached.media_path.as_os_str()
+            || item.preview_path != cached.preview_path
+            || item.source != cached.source
+            || item.workshop_id != cached.workshop_id
+            || item.content_rating != cached.content_rating
+            || !WallpaperLibraryFilter::default()
+                .matches(&item, &self.controller.state().rating_filter)
+        {
+            return Selection::Failed;
+        }
+        self.apply_item_and_sync(&item, assets.as_deref(), env, record_step)
             .await
     }
 
@@ -193,6 +249,16 @@ impl WallpaperWorker {
                 return Selection::Failed;
             }
         }
+        // File resolution may have yielded to an editor. Do not start a
+        // renderer on a stale candidate. The post-presentation write still
+        // checks this exact revision independently.
+        let Some(document) = self.controller.reviewed() else {
+            return Selection::Preferences;
+        };
+        if !super::review::current(document).await {
+            return Selection::Preferences;
+        }
+        self.prepare_policy(env);
         let eff_disp = self
             .controller
             .state()
@@ -216,6 +282,7 @@ impl WallpaperWorker {
         if let Ok(act) = action {
             // A failed path or rejected load must leave the previous
             // display preferences and playback schedule intact.
+            self.remember_presentation();
             if record_playlist_step {
                 self.controller.note_playlist_step(current_unix_ms());
             }
@@ -234,144 +301,16 @@ impl WallpaperWorker {
                     env.gaming_mute_wallpaper,
                 )
                 .await;
-            return Selection::Accepted;
+            // Presentation happened even if another editor changed the
+            // file during decode. Do not claim the change was persisted.
+            return match self.controller.persist_selection().await {
+                Ok(_) => Selection::Accepted,
+                Err(_) => Selection::Unsaved,
+            };
         }
         Selection::Failed
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use niridesk_ipc::PerfMode;
-    use niridesk_sys::{AudioController, AudioSnapshot};
-    use tokio::sync::mpsc;
-
-    use super::{Selection, WallpaperEnv, WallpaperWorker};
-    use crate::state::WallpaperChoice;
-
-    fn test_env<'a>(audio: &'a AudioController, audio_snap: &'a AudioSnapshot) -> WallpaperEnv<'a> {
-        WallpaperEnv {
-            primary_output: Some("DP-1".to_string()),
-            primary_dims: Some((2560, 1440)),
-            occluded: false,
-            perf_mode: PerfMode::Balanced,
-            gaming_pause_wallpaper: true,
-            gaming_mute_wallpaper: true,
-            audio,
-            audio_snap,
-        }
-    }
-
-    #[test]
-    fn primary_geometry_never_narrows_a_desktop_video_to_one_output() {
-        let audio = AudioController::new(false);
-        let snap = AudioSnapshot::default();
-        let env = test_env(&audio, &snap);
-        assert!(env.primary_output.is_some());
-        assert_eq!(env.global_target(niridesk_sys::WallpaperKind::Video), None);
-        assert_eq!(
-            env.global_target(niridesk_sys::WallpaperKind::Image),
-            env.primary_output.as_deref()
-        );
-    }
-
-    #[tokio::test]
-    async fn ephemeral_commands_and_sync_hooks_are_noops() {
-        let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
-        let mut worker = WallpaperWorker::start(true, &ui_tx);
-        let audio = AudioController::new(false);
-        let snap = AudioSnapshot::default();
-        let env = test_env(&audio, &snap);
-
-        worker
-            .select(WallpaperChoice::Next { catalog: None }, 1, None, &env)
-            .await;
-        worker
-            .select(
-                WallpaperChoice::Path("/does/not/matter.png".into()),
-                2,
-                None,
-                &env,
-            )
-            .await;
-        assert_eq!(worker.reload_display(&env).await, Selection::Unconfirmed);
-        worker.sync_on_outputs_changed(true, &env).await;
-        worker.sync_on_niri_live(true, &env).await;
-        worker.sync_on_audio_snap(&env).await;
-        worker.sync_on_perf_applied(&env).await;
-        worker.shutdown().await;
-
-        assert!(ui_rx.try_recv().is_err());
-    }
-
-    #[tokio::test]
-    async fn an_expired_request_completes_only_its_gtk_generation() {
-        let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
-        let mut worker = WallpaperWorker::start(true, &ui_tx);
-        // Keep the inert controller, no boot scan, no path lookup and no
-        // connections. Only reach the worker's expired-queue guard.
-        worker.ephemeral = false;
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        drop(rx);
-        let audio = AudioController::new(false);
-        let snap = AudioSnapshot::default();
-        worker
-            .select(
-                WallpaperChoice::Next { catalog: None },
-                61,
-                Some(tx),
-                &test_env(&audio, &snap),
-            )
-            .await;
-        assert!(matches!(
-            ui_rx.try_recv(),
-            Ok(crate::state::UiEvent::WallpaperRequestFinished {
-                request: 61,
-                result: Selection::Unconfirmed
-            })
-        ));
-        assert!(ui_rx.try_recv().is_err());
-        assert!(worker.controller.state().selection.is_none());
-        assert!(worker.last_wp_mtime.is_none());
-    }
-
-    #[tokio::test]
-    async fn unavailable_choice_does_not_touch_the_display() {
-        let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
-        let mut worker = WallpaperWorker::start(true, &ui_tx);
-        let audio = AudioController::new(false);
-        let snap = AudioSnapshot::default();
-        let env = test_env(&audio, &snap);
-        let dir = niridesk_sys::fs_safe::sockets::SocketWorkspace::new().unwrap();
-        let missing = dir.path().join("detached-volume.mp4");
-        // Simulate a stale cached item without using desktop preferences.
-        std::fs::write(&missing, b"sample").unwrap();
-        let item = super::super::helpers::resolve_wallpaper_item_from_disk(
-            missing.to_str().unwrap(),
-            worker.controller.state(),
-        )
-        .unwrap();
-        let key = item.canonical_key.clone();
-        worker.library.write().await.items.push(item);
-        std::fs::remove_file(missing).unwrap();
-        assert_eq!(
-            worker.submit_choice(WallpaperChoice::Path(key), &env).await,
-            Selection::Failed
-        );
-        assert!(ui_rx.try_recv().is_err());
-    }
-
-    #[tokio::test]
-    async fn advance_playlist_once_reports_an_empty_library() {
-        let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
-        let mut worker = WallpaperWorker::start(true, &ui_tx);
-        let audio = AudioController::new(false);
-        let snap = AudioSnapshot::default();
-
-        assert_eq!(
-            worker.advance_playlist_once(&test_env(&audio, &snap)).await,
-            Selection::Empty
-        );
-        assert!(ui_rx.try_recv().is_err());
-    }
-}
+mod tests;

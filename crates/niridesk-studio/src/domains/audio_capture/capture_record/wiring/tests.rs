@@ -10,9 +10,9 @@
 
 use niridesk_design::validate_single_language_copy;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{CaptureError, RecordCodec, RecordTarget};
+use niridesk_sys::{CaptureError, RecordCodec};
 
-use super::config_sync::{codec_to_index, index_to_codec, index_to_target, target_to_index};
+use super::config_sync::{codec_to_index, index_to_codec};
 use super::sanitize::{
     ERROR_TEXT_MAX_CHARS, PATH_TEXT_MAX_CHARS, format_compositor_screenshot_error,
     format_daemon_timeout_error, format_open_folder_error_toast, format_recorder_error,
@@ -23,7 +23,6 @@ use crate::domains::sanitize::is_bidi_or_invisible_format;
 
 type SanitizeCase = (&'static str, usize, &'static str);
 type PathSanitizeCase = (&'static str, &'static str);
-type TargetIndexCase = (u32, RecordTarget);
 type CodecIndexCase = (RecordCodec, u32);
 
 const ALL_17_BIDI_CHARS: [char; 17] = [
@@ -94,12 +93,6 @@ fn compile_time_constants_and_mapping_invariants() {
     const { assert!(NON_CONTROL_UNICODE_WHITESPACE.len() == 19) };
     const { assert!(bidi_table_is_strictly_sorted()) };
     const { assert!(UiLocale::ALL.len() == 2) };
-
-    const { assert!(target_to_index(&RecordTarget::Screen) == 0) };
-    const { assert!(target_to_index(&RecordTarget::FocusedWindow) == 1) };
-    const { assert!(target_to_index(&RecordTarget::Portal) == 2) };
-    // `index_to_target` returns owned `RecordTarget` (whose `Output(String)` variant has a drop
-    // impl), so those mappings are verified at runtime in `recorder_target_and_codec_index_mappings_round_trip_and_clamp`.
 
     const { assert!(codec_to_index(RecordCodec::Auto) == 0) };
     const { assert!(codec_to_index(RecordCodec::Av1) == 1) };
@@ -393,28 +386,8 @@ fn localized_copy_and_formatters_pass_single_language_checks() {
 }
 
 #[test]
-fn recorder_target_and_codec_index_mappings_round_trip_and_clamp() {
-    // NOTE: `RecordTarget::Output(_)` collapses lossily to dropdown index `0` (`Screen`)
-    // because the dropdown has no per-output rows.
-    for out in ["DP-1", "HDMI-A-1", ""] {
-        assert_eq!(target_to_index(&RecordTarget::Output(out.to_string())), 0);
-    }
-
-    let target_cases: [TargetIndexCase; 6] = [
-        (0, RecordTarget::Screen),
-        (1, RecordTarget::FocusedWindow),
-        (2, RecordTarget::Portal),
-        (3, RecordTarget::Screen),
-        (99, RecordTarget::Screen),
-        (u32::MAX, RecordTarget::Screen),
-    ];
-    for (idx, expected) in target_cases {
-        assert_eq!(index_to_target(idx), expected);
-        if idx <= 2 {
-            assert_eq!(target_to_index(&expected), idx);
-        }
-    }
-
+fn recorder_codec_index_mappings_round_trip_and_clamp() {
+    // Per-display and unavailable target round trips are covered in targets.
     let codec_cases: [CodecIndexCase; 4] = [
         (RecordCodec::Auto, 0),
         (RecordCodec::Av1, 1),

@@ -128,7 +128,7 @@ pub fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
     let display = conn.display();
     let _registry = display.get_registry(&qh, ());
 
-    let mut app = DaemonApp::new(config, egl, wakeup_write.as_raw_fd(), event_tx);
+    let mut app = DaemonApp::new(config, egl, Arc::clone(&wakeup_write), event_tx);
 
     // Initial roundtrip discovers compositor, layer-shell, viewporter, fractional-scale, and outputs.
     if let Err(err) = event_queue.roundtrip(&mut app) {
@@ -166,6 +166,7 @@ pub fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
     let mut loop_err: Option<DaemonError> = None;
     while !app.should_shutdown && !*shutdown_tx.borrow() {
         app.expire_reservation();
+        app.expire_crossfades();
         if app.should_shutdown {
             break;
         }
@@ -242,9 +243,17 @@ pub fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
                 events: libc::POLLIN,
                 revents: 0,
             },
+            libc::pollfd {
+                // poll ignores a negative descriptor for standalone
+                // daemons and already frozen, unclaimed sessions.
+                fd: app.owner_fd().map_or(-1, |fd| fd.as_raw_fd()),
+                events: libc::POLLIN,
+                revents: 0,
+            },
         ];
 
-        // SAFETY: Valid `pollfd` array of length 2.
+        // SAFETY: pfds is a writable array. The app owns the optional
+        // pidfd through this call. No command can replace it concurrently.
         let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
         if rc < 0 {
             let err = io::Error::last_os_error();
@@ -264,6 +273,17 @@ pub fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
             drop(read_guard);
             tracing::info!("Wayland display closed; shutting down niridesk-wallpaperd");
             break;
+        }
+
+        if pfds[2].revents != 0 {
+            // Discard the Wayland read guard before any EGL cleanup.
+            // The queued socket events are still readable on the next turn.
+            drop(read_guard);
+            if let Err(err) = app.owner_woke(pfds[2].revents) {
+                loop_err = Some(DaemonError::Io(err));
+                break;
+            }
+            continue;
         }
 
         if (pfds[0].revents & libc::POLLIN) != 0 {

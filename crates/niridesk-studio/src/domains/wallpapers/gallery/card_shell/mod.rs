@@ -32,7 +32,8 @@ use super::actions_import::wire_import_and_filters;
 use super::grid_inspector::wire_grid_and_inspector;
 use super::tile_widget::{FilterChip, TileWidgetMap};
 use crate::domains::{DomainCoordinator, build_section_card};
-use crate::runtime::{StudioInitialData, StudioRuntime};
+use crate::runtime::StudioRuntime;
+use crate::domains::wallpapers::WallpaperSeed;
 
 use self::{grid_pane::build_grid_pane, inspector_pane::{DEFAULT_VISIBLE_LIMIT, build_inspector_pane}, toolbar::build_gallery_toolbar};
 
@@ -91,7 +92,7 @@ pub(super) struct GalleryUi {
 /// Construct and wire the `"wallpapers-gallery"` card for Domain 2 Sub-tab 1 (`"gallery"`).
 pub(in crate::domains::wallpapers) fn build_gallery_card(
     runtime: &StudioRuntime,
-    initial: &StudioInitialData,
+    initial: &WallpaperSeed,
     coord: &DomainCoordinator,
     shared: &WallpaperDomainShared,
     loc: UiLocale,

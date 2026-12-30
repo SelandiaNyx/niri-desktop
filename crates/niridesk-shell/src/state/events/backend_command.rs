@@ -13,6 +13,8 @@ use niridesk_ipc::{MediaCommand, StudioTab};
 use niridesk_sys::{AiChatMessage, AiConnectionSettings, SniScrollOrientation};
 
 use super::types::{PowerActionKind, SecretBytes};
+use crate::state::{TrayDestination, TrayMenuRequest};
+use std::sync::Arc;
 
 /// A direct path or the next item in the live playlist. The catalog is a
 /// fallback for local backgrounds when no scanned playlist is available.
@@ -118,6 +120,11 @@ pub enum BackendCommand {
         cookie: String,
     },
 
+    WallpaperReviewed {
+        revision: [u8; 32],
+        intent: niridesk_ipc::protocol::WallpaperIntent,
+        reply: tokio::sync::oneshot::Sender<niridesk_ipc::DaemonResponse>,
+    },
     WallpaperSelect {
         choice: WallpaperChoice,
         request: u64,
@@ -137,6 +144,11 @@ pub enum BackendCommand {
         rgba_b64: String,
     },
     ToggleScreenRecord,
+    RecordingCall {
+        request: Box<niridesk_ipc::DaemonRequest>,
+        reply: tokio::sync::oneshot::Sender<niridesk_ipc::DaemonResponse>,
+    },
+    PrepareRecordingShutdown(tokio::sync::oneshot::Sender<bool>),
     RunScreenOcr {
         preferred_lang: Option<String>,
         delay_ms: u64,
@@ -146,34 +158,28 @@ pub enum BackendCommand {
     },
 
     TrayActivate {
-        registered_id: String,
+        target: TrayDestination,
         x: i32,
         y: i32,
     },
     TraySecondaryActivate {
-        registered_id: String,
+        target: TrayDestination,
         x: i32,
         y: i32,
     },
     TrayContextMenu {
-        registered_id: String,
-        x: i32,
-        y: i32,
+        request: Arc<TrayMenuRequest>,
     },
     TrayScroll {
-        registered_id: String,
+        target: TrayDestination,
         delta: i32,
         orientation: SniScrollOrientation,
     },
     TrayFetchMenu {
-        registered_id: String,
-        menu_path: String,
-        x: i32,
-        y: i32,
+        request: Arc<TrayMenuRequest>,
     },
     TrayMenuClick {
-        registered_id: String,
-        menu_path: String,
+        request: Arc<TrayMenuRequest>,
         item_id: i32,
     },
 

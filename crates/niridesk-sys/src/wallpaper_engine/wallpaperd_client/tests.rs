@@ -57,6 +57,7 @@ fn make_video_item(id: &str, media_path: PathBuf) -> WallpaperItem {
 
 fn make_active_state(pid: u32, video_path: PathBuf, paused: bool) -> ActiveWallpaperdState {
     ActiveWallpaperdState {
+        binding: None,
         pid,
         item_key: "k".to_string(),
         video_path,

@@ -187,8 +187,10 @@ impl WallpaperBackendController {
         self.stage.is_active() || self.wallpaperd.is_active()
     }
 
+    /// Last committed media type. Inspect current_output_layout() after
+    /// hotplug to distinguish a removed video from a surviving image.
     pub fn is_playing_video_renderer(&self) -> bool {
-        self.wallpaperd.is_active()
+        self.wallpaperd.has_video()
     }
 
     pub fn note_playlist_step(&mut self, now_ms: u64) {
@@ -220,7 +222,10 @@ impl WallpaperBackendController {
 
     /// Check whether the active finite video reached exact EOF (`WallpaperdEvent::VideoEof`).
     pub async fn poll_video_playback_finished(&mut self) -> bool {
-        if !self.state.playlist.is_finite_playback() || self.is_effectively_paused() {
+        if self.suppress_rotation()
+            || !self.state.playlist.is_finite_playback()
+            || self.is_effectively_paused()
+        {
             return false;
         }
         if self.wallpaperd.is_active() {

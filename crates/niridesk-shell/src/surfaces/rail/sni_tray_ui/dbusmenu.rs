@@ -20,7 +20,8 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use super::super::{ActiveRailPopoverSlot, present_rail_popover, retire_existing_popover};
 use super::icon_resolve::is_safe_icon_lookup_name;
-use crate::state::UiEvent;
+use crate::state::{TrayMenuRequest, UiEvent};
+use std::sync::Arc;
 
 pub(super) use niridesk_sys::text_sanitize::is_bidi_or_invisible_format as is_bidi_format_char;
 
@@ -66,8 +67,7 @@ pub(super) fn sanitize_tray_text(raw: &str) -> String {
 }
 
 pub(super) struct DbusMenuRenderCtx<'a> {
-    pub registered_id: &'a str,
-    pub menu_path: &'a str,
+    pub request: &'a Arc<TrayMenuRequest>,
     pub on_close: Rc<dyn Fn()>,
     pub tx: &'a UnboundedSender<UiEvent>,
 }
@@ -150,16 +150,17 @@ pub(super) fn append_dbusmenu_children(
         row_btn.set_child(Some(&hbox));
         row_btn.set_tooltip_text(Some(&clean_label));
 
-        let rid = ctx.registered_id.to_string();
-        let mp = ctx.menu_path.to_string();
+        let request = ctx.request.clone();
         let item_id = node.id;
         let close_c = Rc::clone(&ctx.on_close);
         let tx_c = ctx.tx.clone();
-        row_btn.connect_clicked(move |_| {
+        row_btn.connect_clicked(move |row| {
+            if request.cancelled() || !row.is_mapped() || !row.is_sensitive() {
+                return;
+            }
             close_c();
             let _ = tx_c.send(UiEvent::TrayMenuClick {
-                registered_id: rid.clone(),
-                menu_path: mp.clone(),
+                request: request.clone(),
                 item_id,
             });
         });
@@ -170,13 +171,10 @@ pub(super) fn append_dbusmenu_children(
 }
 
 /// Open a styled GTK4 `Popover` menu for a fetched `com.canonical.dbusmenu` tree.
-// Flat popover anchor, styling, and dbusmenu tree params (8 args) avoid a single-use struct.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn present_popover_menu(
     ui_tx: &UnboundedSender<UiEvent>,
     anchor_btn: &gtk4::Button,
-    registered_id: &str,
-    menu_path: &str,
+    request: &Arc<TrayMenuRequest>,
     root: &TrayMenuNode,
     locale: UiLocale,
     rail_window: &gtk4::ApplicationWindow,
@@ -198,8 +196,7 @@ pub(super) fn present_popover_menu(
     // Use `WeakRef` so row click closures never pin the popover in a strong cycle.
     let pop_weak = popover.downgrade();
     let ctx = DbusMenuRenderCtx {
-        registered_id,
-        menu_path,
+        request,
         on_close: Rc::new(move || {
             if let Some(p) = pop_weak.upgrade() {
                 p.popdown();

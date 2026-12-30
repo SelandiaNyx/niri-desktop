@@ -29,7 +29,12 @@ pub(super) struct CaptureRecordWidgets {
     pub rec_toggle_btn: gtk4::Button,
     pub rec_install_btn: gtk4::Button,
     pub rec_opts: gtk4::FlowBox,
+    pub rec_save: gtk4::Button,
+    pub rec_undo: gtk4::Button,
+    pub rec_reload: gtk4::Button,
+    pub rec_note: Option<gtk4::Label>,
     pub rec_target_dd: gtk4::DropDown,
+    pub rec_source_hint: gtk4::Label,
     pub fps_seg: SegmentedControl<RecordFps>,
     pub rec_codec_dd: gtk4::DropDown,
     pub rec_desk_sw: gtk4::Switch,
@@ -60,11 +65,7 @@ pub(super) fn build_capture_record_widgets(
     };
 
     let (card, cap_actions, cap_body) = build_section_card(
-        tr(
-            loc,
-            "区域截图与 VA-API 硬件录屏",
-            "Screenshots & VA-API Hardware Recorder",
-        ),
+        tr(loc, "截图与录屏", "Screenshots and Recording"),
         Some(cap_subtitle),
     );
 
@@ -104,7 +105,11 @@ pub(super) fn build_capture_record_widgets(
 
     let btn_shot_win = make_pill_button(tr(loc, "窗口", "Window"), false);
     btn_shot_win.set_valign(gtk4::Align::Center);
-    btn_shot_win.set_tooltip_text(Some(tr(loc, "截取当前聚焦窗口", "Capture the focused window")));
+    btn_shot_win.set_tooltip_text(Some(tr(
+        loc,
+        "截取当前聚焦窗口",
+        "Capture the focused window",
+    )));
 
     let btn_shot_screen = make_pill_button(tr(loc, "全屏", "Screen"), false);
     btn_shot_screen.set_valign(gtk4::Align::Center);
@@ -152,7 +157,7 @@ pub(super) fn build_capture_record_widgets(
     cap_body.append(&shot_list);
 
     // Subsection B: Hardware Screen Recorder (`niridesk-capture record` + `ffmpeg`)
-    cap_body.append(&build_group_label(tr(loc, "硬件录屏", "Hardware Recording")));
+    cap_body.append(&build_group_label(tr(loc, "录屏", "Screen recording")));
 
     let rec_cfg = std::rc::Rc::new(std::cell::RefCell::new(ScreenRecorderConfig {
         target: niridesk_sys::RecordTarget::Screen,
@@ -160,22 +165,22 @@ pub(super) fn build_capture_record_widgets(
         codec: niridesk_sys::RecordCodec::Auto,
         include_desktop_audio: true,
         include_microphone: false,
-        output_dir: niridesk_sys::default_recordings_dir(),
+        output_dir: std::path::PathBuf::new(),
     }));
 
     let rec_head_list = build_list();
     let rec_head = build_list_row(
         Some("media-record-symbolic"),
-        tr(loc, "硬件加速屏幕录制", "Hardware Screen Recorder"),
+        tr(loc, "屏幕录制", "Screen recording"),
         Some(tr(
             loc,
-            "niridesk-capture · VA-API / NVENC 硬件编码",
-            "niridesk-capture · VA-API / NVENC hardware encoding",
+            "自动选择可用的硬件或软件编码器",
+            "Automatically select a hardware or software encoder",
         )),
         false,
     );
 
-    let rec_toggle_btn = gtk4::Button::with_label(tr(loc, "开始硬件录屏", "Start Recording"));
+    let rec_toggle_btn = gtk4::Button::with_label(tr(loc, "开始录屏", "Start recording"));
     rec_toggle_btn.add_css_class("nd-action-primary");
     rec_toggle_btn.set_valign(gtk4::Align::Center);
     rec_toggle_btn.set_sensitive(false);
@@ -207,13 +212,9 @@ pub(super) fn build_capture_record_widgets(
     let fmt_list = build_list();
     let audio_list = build_list();
 
-    let target_labels = [
-        tr(loc, "全屏画面", "Full Screen"),
-        tr(loc, "当前窗口", "Focused Window"),
-        tr(loc, "XDG Portal", "XDG Portal"),
-    ];
-    let rec_target_dd = gtk4::DropDown::from_strings(&target_labels);
-    rec_target_dd.set_selected(0);
+    // A single index must never stand in for an unavailable saved display.
+    // The monitored target list is attached when the options are loaded.
+    let rec_target_dd = gtk4::DropDown::from_strings(&[]);
     rec_target_dd.set_valign(gtk4::Align::Center);
     rec_target_dd.update_property(&[gtk4::accessible::Property::Label(tr(
         loc,
@@ -222,8 +223,8 @@ pub(super) fn build_capture_record_widgets(
     ))]);
     rec_target_dd.set_tooltip_text(Some(tr(
         loc,
-        "选择录制整个屏幕、当前焦点窗口或 Portal 会话",
-        "Choose full screen, focused window, or portal capture target",
+        "选择单个屏幕或通过系统选择器确认录制来源",
+        "Pick a display or confirm a source in the system chooser",
     )));
     set_pointer(&rec_target_dd);
     let target_row = build_list_row(None, tr(loc, "录制目标", "Target"), None, false);
@@ -314,6 +315,41 @@ pub(super) fn build_capture_record_widgets(
 
     cap_body.append(&rec_head_list);
     cap_body.append(&rec_opts);
+    let rec_source_hint = gtk4::Label::new(None);
+    rec_source_hint.add_css_class("nd-caption");
+    rec_source_hint.set_xalign(0.0);
+    rec_source_hint.set_wrap(true);
+    rec_source_hint.set_visible(false);
+    cap_body.append(&rec_source_hint);
+
+    // This row stays separate from the recording and chooser actions. A
+    // preference save must never implicitly start capturing or request access.
+    let settings = build_list();
+    let prefs = build_list_row(
+        None,
+        tr(loc, "录屏设置", "Recording settings"),
+        Some(tr(loc, "正在读取设置…", "Loading settings…")),
+        false,
+    );
+    let rec_reload = build_icon_pill(
+        "view-refresh-symbolic",
+        "document-open-symbolic",
+        tr(loc, "重新读取录屏设置", "Reload recording settings"),
+    );
+    let rec_undo = make_pill_button(tr(loc, "撤销", "Undo"), false);
+    rec_undo.set_tooltip_text(Some(tr(
+        loc,
+        "撤销上次保存的录屏设置",
+        "Undo the last saved recording settings",
+    )));
+    let rec_save = make_pill_button(tr(loc, "保存设置", "Save settings"), false);
+    for button in [&rec_reload, &rec_undo, &rec_save] {
+        button.set_sensitive(false);
+        button.set_valign(gtk4::Align::Center);
+        prefs.trailing.append(button);
+    }
+    settings.append(&prefs.root);
+    cap_body.append(&settings);
 
     let cap_status_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     cap_status_row.set_hexpand(true);
@@ -355,7 +391,12 @@ pub(super) fn build_capture_record_widgets(
         rec_toggle_btn,
         rec_install_btn,
         rec_opts,
+        rec_save,
+        rec_undo,
+        rec_reload,
+        rec_note: prefs.subtitle,
         rec_target_dd,
+        rec_source_hint,
         fps_seg,
         rec_codec_dd,
         rec_desk_sw,

@@ -362,7 +362,7 @@ fn rail_state_enforces_slice_bounds_sanitization_and_workspace_fallback() {
         })
         .collect();
 
-    let state = build_stage_rail_state(&model);
+    let state = build_stage_rail_state(model.prepare_test_tray());
     assert_eq!(state.workspaces.len(), MAX_STAGE_RAIL_WORKSPACES);
     assert_eq!(state.apps.len(), MAX_STAGE_RAIL_APPS);
     assert_eq!(state.tray_items.len(), MAX_STAGE_RAIL_TRAY_ITEMS);

@@ -1,4 +1,4 @@
-//! Per-output evidence for a single, fresh libmpv load. File acceptance or
+//! Per-output evidence for a fresh image or libmpv load. File acceptance or
 //! dimensions alone cannot confirm a visible video. Require an actual frame,
 //! EGL swap and the matching compositor callback. That callback is a surface
 //! handoff signal, not a guarantee of physical scanout.
@@ -24,13 +24,24 @@ impl Receipt {
         self.decoded
     }
 
+    /// This is called only after a complete decode, checked texture upload
+    /// and successful static fit pass into the current presentation FBO.
+    pub(super) fn note_image(&mut self) {
+        self.loaded = true;
+        self.decoded = true;
+    }
+
+    pub(super) fn submitted(&self) -> bool {
+        self.waiting || self.displayed
+    }
+
     pub(super) fn displayed(&self) -> bool {
         self.displayed
     }
 
     pub(super) fn frame_done(&mut self) {
         // The Wayland dispatcher already matched the exact callback proxy.
-        // During the initial zero-mix frame, only the previous video is visible.
+        // During the initial zero-mix frame, only the previous source is visible.
         self.displayed |= std::mem::take(&mut self.waiting);
     }
 
@@ -84,7 +95,7 @@ impl Receipt {
             .render_mpv_into_curr(egl, player, false)
             .map_err(|_| ())?
         {
-            if !player.has_rendered_frame_for_current() || !renderer.can_present_video(egl) {
+            if !player.has_rendered_frame_for_current() || !renderer.can_present_frame(egl) {
                 return Err(());
             }
             self.note_decode();
@@ -100,22 +111,26 @@ impl Receipt {
         qh: &QueueHandle<DaemonApp>,
         now: Instant,
     ) -> Result<(), ()> {
-        if self.displayed || !out.frame_ready {
+        if self.displayed || out.frames.pending() {
             return Ok(());
         }
         out.apply_surface_scale_state();
         let renderer = out.renderer.as_mut().ok_or(())?;
-        if !self.decoded || !renderer.can_present_video(egl) {
+        if !self.decoded || !renderer.can_present_frame(egl) {
             return Err(());
+        }
+        if !out.frames.request_receipt(|| out.wl_surface.frame(qh, key)) {
+            return Ok(());
         }
         out.crossfade.notify_first_frame_ready(now);
         let mix = out.crossfade.sample(now);
-        out.frame_callback = Some(out.wl_surface.frame(qh, key));
-        out.frame_ready = false;
         renderer
             .present(egl, mix, out.display.bg_rgb_f32(), out.mpv.as_ref())
             .map_err(|_| ())?;
         self.swapped(mix);
+        if out.mpv.is_none() && !renderer.pass_succeeded(egl) {
+            return Err(());
+        }
         Ok(())
     }
 

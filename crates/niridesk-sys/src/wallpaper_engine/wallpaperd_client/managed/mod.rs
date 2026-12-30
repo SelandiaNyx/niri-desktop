@@ -1,12 +1,13 @@
-//! Authentication and retirement of opt-in native video renderers. Manual
+//! Authentication and retirement of managed wallpaper renderers. Manual
 //! daemons keep their old interface and never receive a load or a shutdown.
 //! A stale session does not gain authority by observing a replacement PID.
 
 mod present;
+mod selection;
+pub(super) use selection::Selection;
 #[cfg(test)]
 mod tests;
 
-use std::path::Path;
 use std::time::Duration;
 
 use niridesk_ipc::wallpaper::{
@@ -27,6 +28,7 @@ impl WallpaperdSession {
         self.managed = None;
         self.reset_events();
         self.active = None;
+        self.batch = None;
     }
 
     fn forget_exited(&mut self) {
@@ -99,51 +101,12 @@ impl WallpaperdSession {
             }
         }
         if let Err(error) = self.acquire().await {
-            if self.managed.is_none() && self.active.is_none() {
+            if self.managed.is_none() && !self.is_active() {
                 self.forget();
             }
             return Err(error);
         }
         Ok(())
-    }
-
-    /// Live controls target only our committed media. In particular an old
-    /// Shell event cannot pause a replacement using the same socket.
-    pub(in crate::wallpaper_engine::wallpaperd_client) async fn can_control(&self) -> bool {
-        let (Some(active), Some(known), Some(_)) = (&self.active, self.managed, &self.instance)
-        else {
-            return false;
-        };
-        if known.installed.is_none()
-            || known.pending()
-            || validate_runtime_socket_path(&self.socket).is_err()
-        {
-            return false;
-        }
-        let client = self.probe();
-        if client.manage(ManagedRequest::Inspect).await.ok() != Some(known) {
-            return false;
-        }
-        let Ok(status) = client.status().await else {
-            return false;
-        };
-        let mut playing = false;
-        for output in &status.outputs {
-            let Some(path) = output.active_path.as_deref() else {
-                continue;
-            };
-            if active.pid != status.pid
-                || active.video_path != Path::new(path)
-                || active
-                    .output_name
-                    .as_ref()
-                    .is_some_and(|name| name != &output.name)
-            {
-                return false;
-            }
-            playing = true;
-        }
-        playing
     }
 
     async fn retire(&self) -> bool {

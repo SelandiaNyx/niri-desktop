@@ -15,8 +15,9 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::state::UiEvent;
 
+use super::ScreenRecorderState;
 use super::session_and_capture::{
-    ScreenRecorderState, SessionLockerHandle, spawn_color_pick, spawn_screen_ocr,
+    SessionLockerHandle, spawn_color_pick, spawn_screen_ocr,
 };
 use super::studio_supervisor::{
     STRIPPED_GUI_ENV_VARS, StudioLaunchSpec, StudioSupervisor, build_studio_launch_spec,
@@ -348,11 +349,16 @@ async fn ephemeral_capture_helpers_and_screen_recorder_state_lifecycle() {
     spawn_color_pick(true, 0, &ui_tx);
     assert!(ui_rx.try_recv().is_err());
 
-    let mut rec = ScreenRecorderState::new(true, ui_tx);
+    let rec = ScreenRecorderState::new(true, ui_tx);
+    let toggle = || async {
+        let (tx, rx) = oneshot::channel();
+        rec.dispatch(niridesk_ipc::DaemonRequest::ScreenRecordToggle, Some(tx));
+        assert!(matches!(rx.await.unwrap(), niridesk_ipc::DaemonResponse::Ack { .. }));
+    };
     rec.emit_status_tick();
     assert!(ui_rx.try_recv().is_err(), "idle tick must emit nothing");
 
-    rec.toggle().await;
+    toggle().await;
     assert!(matches!(
         ui_rx.try_recv(),
         Ok(UiEvent::ScreenRecordingChanged { active: true, elapsed_ms: 0, finished: None, error: None })
@@ -366,7 +372,7 @@ async fn ephemeral_capture_helpers_and_screen_recorder_state_lifecycle() {
     };
     assert!(first_elapsed >= 10);
 
-    rec.toggle().await;
+    toggle().await;
     match ui_rx.try_recv() {
         Ok(UiEvent::ScreenRecordingChanged { active: false, elapsed_ms: 0, finished: Some(res), error: None }) => {
             assert!(res.duration_ms >= first_elapsed && res.file_size_bytes == 0);

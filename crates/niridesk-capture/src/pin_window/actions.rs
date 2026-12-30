@@ -13,7 +13,7 @@ use crate::output::{
     copy_png_to_clipboard, default_screenshots_dir, run_ocr_on_png_bytes, unique_screenshot_path,
     write_bytes_atomic,
 };
-use crate::qr_scan::{format_qr_error_toast, format_qr_result_toast, scan_png_bytes_for_qr};
+use crate::qr_scan::{format_qr_error_toast, format_qr_receipt, scan_png_bytes_for_qr};
 
 use super::state::{MAX_PIN_BADGE_CHARS, PinSessionCounters, ScanInFlightGuard, sanitize_pin_text};
 
@@ -97,12 +97,14 @@ pub(super) struct PinActions {
 pub(super) fn build_pin_actions(
     locale: UiLocale,
     png_cache: &Rc<Vec<u8>>,
-    show_badge: &Rc<dyn Fn(&str)>,
-    show_badge_sticky: &Rc<dyn Fn(&str)>,
+    badges: &BadgeHandlers,
+    copy_text: bool,
     outcome: &Rc<RefCell<PinSessionCounters>>,
     scan_guard: ScanInFlightGuard,
     set_scan_buttons_sensitive: Rc<dyn Fn(bool)>,
 ) -> PinActions {
+    let show_badge = &badges.show;
+    let show_badge_sticky = &badges.show_sticky;
     let do_copy: Rc<dyn Fn()> = {
         let bytes = Rc::clone(png_cache);
         let badge = Rc::clone(show_badge);
@@ -160,8 +162,9 @@ pub(super) fn build_pin_actions(
             let counters_done = Rc::clone(&counters);
             let set_btns_done = Rc::clone(&set_btns);
             glib::MainContext::default().spawn_local(async move {
-                let res = gio::spawn_blocking(move || run_ocr_on_png_bytes(&png_owned, None, true))
-                    .await;
+                let res =
+                    gio::spawn_blocking(move || run_ocr_on_png_bytes(&png_owned, None, copy_text))
+                        .await;
                 drop(permit);
                 set_btns_done(true);
                 match res {
@@ -175,6 +178,13 @@ pub(super) fn build_pin_actions(
                         }
                         let msg = if count == 0 {
                             tr(locale, "未识别到文字", "No text recognized").to_string()
+                        } else if !copy_text {
+                            tr(
+                                locale,
+                                "已识别文字，未自动复制",
+                                "Text recognized. Automatic copying is off.",
+                            )
+                            .into()
                         } else if ocr.copied_to_clipboard {
                             match locale {
                                 UiLocale::ZhCn => format!("已复制 {count} 字"),
@@ -220,7 +230,8 @@ pub(super) fn build_pin_actions(
             let counters_done = Rc::clone(&counters);
             let set_btns_done = Rc::clone(&set_btns);
             glib::MainContext::default().spawn_local(async move {
-                let res = gio::spawn_blocking(move || scan_png_bytes_for_qr(&png_owned, true)).await;
+                let res =
+                    gio::spawn_blocking(move || scan_png_bytes_for_qr(&png_owned, copy_text)).await;
                 drop(permit);
                 set_btns_done(true);
                 match res {
@@ -232,7 +243,7 @@ pub(super) fn build_pin_actions(
                             c.qr_summary = Some(primary.summary(locale));
                             c.copied_qr_text |= qr.copied_to_clipboard;
                         }
-                        badge_done(&format_qr_result_toast(locale, &qr));
+                        badge_done(&format_qr_receipt(locale, &qr, copy_text));
                     }
                     Ok(Err(err)) => {
                         badge_done(&format_qr_error_toast(locale, &err));

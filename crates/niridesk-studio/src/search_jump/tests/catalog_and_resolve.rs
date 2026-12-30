@@ -131,6 +131,8 @@ fn jump_catalog_covers_wave9_and_10_controls_cleanly() {
         ("降噪 回声消除", "audio-echo-cancel"),
         ("echo cancel webrtc", "audio-echo-cancel"),
         ("ocr 取色", "capture-ocr-swatches"),
+        ("二维码 扫码", "capture-ocr-swatches"),
+        ("qr barcode", "capture-ocr-swatches"),
         // Wave 1 Track D: Domain 10 Kernel Modules, Pacnew & Backup Archive
         ("内核模块 黑名单", "kernel-modules"),
         ("modprobe blacklist", "kernel-modules"),

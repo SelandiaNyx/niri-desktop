@@ -272,7 +272,7 @@ pub async fn run_png_bytes_ocr(
 /// Interactive screen OCR via native `niridesk-capture region --ocr --json`.
 pub async fn run_screen_ocr(
     preferred_lang: Option<&str>,
-    _copy_to_clipboard: bool,
+    copy_to_clipboard: bool,
 ) -> Result<OcrOutcome, CaptureError> {
     if preferred_lang
         .map(str::trim)
@@ -281,6 +281,11 @@ pub async fn run_screen_ocr(
         return Err(CaptureError::CommandFailed(
             "rejected unsafe OCR language specification".into(),
         ));
+    }
+    // An old capture helper always copies. The explicit opt-out must cross
+    // the process boundary and is never retried as a legacy OCR command.
+    if !copy_to_clipboard {
+        return super::recognition::no_copy_ocr(preferred_lang).await;
     }
     let mut cmd = sanitized_niridesk_capture_tokio_command()?;
     let args = build_niridesk_capture_ocr_args(preferred_lang);

@@ -190,7 +190,10 @@ pub enum DaemonRequest {
     ReloadLanguage,
     /// Optional protocol-1 extension. The opaque key belongs to a live
     /// display, never a path or bus number. Refresh cannot change selection.
-    BrightnessTarget { key: [u8; 32], select: bool },
+    BrightnessTarget {
+        key: [u8; 32],
+        select: bool,
+    },
     /// Protocol-1 extension. Re-read night-light.json without persisting
     /// anything. A peer unaware of this variant never receives a fallback edit.
     ReloadNightLight,
@@ -198,17 +201,44 @@ pub enum DaemonRequest {
     Performance(super::PerformanceAction),
     /// Re-read only the exact saved appearance revision. No file writes,
     /// language, clock, audio, wallpaper selection or power-policy reloads.
-    ReloadAppearance { revision: [u8; 32] },
+    ReloadAppearance {
+        revision: [u8; 32],
+    },
     /// Review the saved day/night appearance plan. A plain reload preserves
     /// manual appearance until the next window. Only resume projects it now.
-    ReloadDayNightSchedule { revision: [u8; 32], resume: bool },
+    ReloadDayNightSchedule {
+        revision: [u8; 32],
+        resume: bool,
+    },
     /// Request a preview or confirm its single-use ticket.
     Scene(super::SceneAction),
     /// Inspect, or reload, only the reviewed placement document. A read
     /// never mutates the active Stage or another rail setting.
-    RailPlacement { revision: [u8; 32], apply: bool },
+    RailPlacement {
+        revision: [u8; 32],
+        apply: bool,
+    },
     /// Studio can only apply the layout it just reviewed, including undo.
-    ReloadRailLayoutReviewed { revision: [u8; 32] },
+    ReloadRailLayoutReviewed {
+        revision: [u8; 32],
+    },
+    /// Inspect the current session without starting or stopping a recording.
+    GetScreenRecording,
+    /// Only the session Studio actually reviewed may be changed. Keep these
+    /// variants at the end so legacy toggles retain their wire ordinals.
+    SetScreenRecording {
+        active: bool,
+        revision: [u8; 16],
+        /// A start needs the exact reviewed settings. A stop must never
+        /// depend on the continued availability of the preferences file.
+        settings: Option<[u8; 32]>,
+    },
+    /// Append-only wire extension. The Shell reads the document itself,
+    /// checks its revision and queries the compositor for active outputs.
+    WallpaperReviewed {
+        revision: [u8; 32],
+        intent: WallpaperIntent,
+    },
 }
 
 impl DaemonRequest {
@@ -280,7 +310,9 @@ pub enum DaemonResponse {
     },
     /// Static interactive layer namespace when GTK has received keyboard focus.
     /// Never includes a window title or text entered into a control.
-    KeyboardFocus { namespace: Option<String> },
+    KeyboardFocus {
+        namespace: Option<String>,
+    },
     PerformanceReview(super::PerformanceReview),
     SceneReview(super::SceneReview),
     /// Current process only. No user state or environment is returned.
@@ -290,7 +322,54 @@ pub enum DaemonResponse {
     },
     RailPlacement(RailPlacementStatus),
     /// Shell accepted this exact layout. Does not claim physical presentation.
-    RailLayoutLoaded { revision: [u8; 32] },
+    RailLayoutLoaded {
+        revision: [u8; 32],
+    },
+    /// The revision changes on every transition and daemon restart. Only a
+    /// verified stop carries a path and nonzero size. A status read, an
+    /// idempotent request or an ephemeral simulation cannot certify a save.
+    ScreenRecording {
+        active: bool,
+        revision: [u8; 16],
+        output_path: String,
+        duration_ms: u64,
+        file_size_bytes: u64,
+    },
+    /// Selections advance the saved revision. A replay must echo the same
+    /// version twice. No media path or display identifier is returned.
+    WallpaperApplied {
+        requested: [u8; 32],
+        current: [u8; 32],
+        presentation: WallpaperPresentation,
+    },
+}
+
+/// An explicit retry may reload the same media. Preferences request a live
+/// update when the existing global source still matches. Only a new choice
+/// or a playlist step may change the persisted selection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WallpaperIntent {
+    Apply,
+    Preferences,
+    Choose {
+        path: String,
+    },
+    Next,
+    /// Sorted, unique, active connectors seen in Studio at confirmation.
+    /// Only this request can submit independent output rules.
+    Layout {
+        outputs: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WallpaperPresentation {
+    Global,
+    Independent { active: u32, offline: u32 },
+    Display,
+    Preferences,
 }
 
 /// Distinguish saved settings from the currently submitted Stage surfaces.

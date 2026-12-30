@@ -1,7 +1,7 @@
 //! Unit tests for `niridesk-capture::output` paths, codecs, bomb guards, and OCR sanitization.
 
 use std::fs;
-use std::io::Cursor;
+use niridesk_fs::private_runtime_or_temp_dir;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -10,7 +10,7 @@ use niridesk_fs::transaction::PrivateStage;
 use niridesk_wayland::{CapturedFrame, OutputTransform, ShmPixelFormat};
 
 use super::clipboard_ocr::{
-    is_safe_abs_env_path, is_valid_mime_type, read_pipe_capped_and_drain,
+    is_safe_abs_env_path, is_valid_mime_type,
     resolve_bin_in_path_env, run_command_with_timeout, run_stdin_only_with_timeout,
     sanitize_ocr_text, sanitize_status_text,
 };
@@ -82,6 +82,7 @@ fn ocr_language_resolver_prefers_chi_sim_plus_eng_and_falls_back_to_eng() {
 fn ocr_language_resolver_rejects_flag_injection_length_overflow_and_path_chars() {
     assert_eq!(resolve_ocr_language_spec(Some("-evil+../etc+eng"), &[]), "eng");
     assert_eq!(resolve_ocr_language_spec(Some("--psm"), &[]), "eng");
+    assert_eq!(resolve_ocr_language_spec(Some(&"chi_sim+".repeat(10)), &[]), "eng");
     assert_eq!(resolve_ocr_language_spec(Some("   "), &[]), "eng");
 
     let len_32 = "a".repeat(32);
@@ -289,23 +290,25 @@ fn read_bytes_bounded_rejects_symlinks_dirs_and_exact_size_boundaries() {
 }
 
 #[test]
-fn read_pipe_capped_and_drain_caps_memory_while_consuming_entire_stream() {
-    let mut empty = Cursor::new(&[][..]);
-    assert!(read_pipe_capped_and_drain(&mut empty, 64).unwrap().is_empty());
+fn scanner_output_caps_empty_exact_and_oversized_streams() {
+    // Unlike a pipe reader, a sealed file can return a prefix without a
+    // draining thread. The producer still exits naturally in each case.
+    for (size, limit) in [(0, 64), (20_000, 0), (1024, 1024), (20_000, 1024)] {
+        let input = vec![b'Z'; size];
+        let (status, stdout, stderr) = run_command_with_timeout(
+            "/bin/cat", &[], Some(&input), Duration::from_secs(2), limit,
+        ).unwrap();
+        assert!(status.success() && stderr.is_empty());
+        assert_eq!(stdout, input[..size.min(limit)]);
+    }
+}
 
-    let input = vec![b'Z'; 20_000];
-    let mut zero_cap = Cursor::new(input.as_slice());
-    assert!(read_pipe_capped_and_drain(&mut zero_cap, 0).unwrap().is_empty());
-    assert_eq!(zero_cap.position() as usize, input.len());
-
-    let mut exact = Cursor::new(&input[..1024]);
-    assert_eq!(read_pipe_capped_and_drain(&mut exact, 1024).unwrap().len(), 1024);
-
-    let mut cursor = Cursor::new(input.as_slice());
-    let kept = read_pipe_capped_and_drain(&mut cursor, 1024).unwrap();
-    assert_eq!(kept.len(), 1024);
-    assert!(kept.iter().all(|&b| b == b'Z'));
-    assert_eq!(cursor.position() as usize, input.len());
+#[test]
+fn scanner_input_rejects_non_png_documents_and_oversized_headers() {
+    assert!(validate_scan_png(b"document list\n").is_err());
+    let mut invalid = png_ihdr_bytes(u32::MAX, u32::MAX);
+    invalid.resize(33,0);
+    assert!(validate_scan_png(&invalid).is_err());
 }
 
 #[test]

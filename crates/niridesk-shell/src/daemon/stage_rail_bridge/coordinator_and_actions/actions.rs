@@ -222,36 +222,32 @@ pub(crate) fn handle_stage_rail_action(
             handle_ui_event(rc_coord, UiEvent::CyclePerfMode);
         }
         StageRailAction::ActivateTrayItem { item_id, x, y } => {
-            let (item_is_menu, menu_path) = {
-                let mut guard = rc_coord.borrow_mut();
-                guard.last_stage_tray_anchor = Some((x, y));
-                guard
-                    .model
-                    .tray_items
-                    .iter()
-                    .find(|it| it.registered_id == item_id)
-                    .map_or((false, None), |it| (it.item_is_menu, it.menu_path.clone()))
-            };
-            handle_ui_event(
-                rc_coord,
-                resolve_tray_action_event(item_id, x, y, item_is_menu, menu_path, false),
-            );
+            handle_tray_action(rc_coord, &item_id, x, y, false);
         }
         StageRailAction::ContextMenuTrayItem { item_id, x, y } => {
-            let menu_path = {
-                let mut guard = rc_coord.borrow_mut();
-                guard.last_stage_tray_anchor = Some((x, y));
-                guard
-                    .model
-                    .tray_items
-                    .iter()
-                    .find(|it| it.registered_id == item_id)
-                    .and_then(|it| it.menu_path.clone())
-            };
-            handle_ui_event(
-                rc_coord,
-                resolve_tray_action_event(item_id, x, y, false, menu_path, true),
-            );
+            handle_tray_action(rc_coord, &item_id, x, y, true);
         }
     }
+}
+
+fn handle_tray_action(
+    rc_coord: &Rc<RefCell<ShellCoordinator>>,
+    key: &str,
+    x: i32,
+    y: i32,
+    context: bool,
+) {
+    let event = {
+        let guard = rc_coord.borrow();
+        if !guard.stage_rail_active || !guard.rail.is_stage_suspended() {
+            return;
+        }
+        let Some(item) = guard.model.stage_tray_item(key) else {
+            return;
+        };
+        resolve_tray_action_event(
+            item.registered_id.clone(), x, y, item.item_is_menu, item.menu_path.clone(), context,
+        )
+    };
+    handle_ui_event(rc_coord, event);
 }

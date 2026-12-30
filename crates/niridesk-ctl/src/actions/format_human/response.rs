@@ -49,6 +49,16 @@ pub fn format_response_human(resp: &DaemonResponse, locale: UiLocale, rtt: Durat
             )
             .to_string()
         }
+        DaemonResponse::ScreenRecording { active, output_path, file_size_bytes, .. } => {
+            use niridesk_design::tr;
+            if *active {
+                tr(locale, "正在录屏", "Recording")
+            } else if *file_size_bytes > 0 && !output_path.is_empty() {
+                tr(locale, "录屏已保存", "Recording saved")
+            } else {
+                tr(locale, "当前未录屏", "No recording in progress")
+            }.into()
+        }
         DaemonResponse::RailLayoutLoaded { .. } => niridesk_design::tr(
             locale,"桌面已载入侧栏布局。","The desktop has loaded the rail layout.",
         ).to_owned(),
@@ -71,6 +81,16 @@ pub fn format_response_human(resp: &DaemonResponse, locale: UiLocale, rtt: Durat
             "Review the scene details in Studio.",
         )
         .to_string(),
+        DaemonResponse::WallpaperApplied { presentation, .. } => {
+            use niridesk_ipc::protocol::WallpaperPresentation::*;
+            use niridesk_design::tr;
+            match presentation {
+                Global => tr(locale, "已应用全局壁纸。", "Desktop wallpaper applied."),
+                Independent { .. } => tr(locale, "已应用分屏壁纸。", "Display wallpapers applied."),
+                Display => tr(locale, "已应用壁纸显示设置。", "Wallpaper display settings applied."),
+                Preferences => tr(locale, "已恢复默认背景。", "Default background restored."),
+            }.to_owned()
+        }
         DaemonResponse::Ack { message } => localize_ack_message(message, locale),
         DaemonResponse::SurfaceState { surface, visible } => {
             let name = localize_surface_name(surface, locale);

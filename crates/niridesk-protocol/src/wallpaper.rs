@@ -5,7 +5,10 @@
 use serde::{Deserialize, Serialize};
 
 mod managed;
-pub use managed::{MANAGED_VERSION, ManagedChange, ManagedPhase, ManagedRequest, ManagedState};
+pub use managed::{
+    MANAGED_VERSION, ManagedAssignment, ManagedChange, ManagedOutput, ManagedPhase, ManagedRequest,
+    ManagedState,
+};
 
 /// Default transition duration and the maximum accepted by the renderer.
 pub const DEFAULT_CROSSFADE_MS: u64 = 300;
@@ -279,12 +282,25 @@ pub struct DaemonStatus {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum IpcResponse {
-    Managed { state: ManagedState },
-    Ok { message: String },
-    Pong { pid: u32, version: String },
+    Managed {
+        state: ManagedState,
+    },
+    Ok {
+        message: String,
+    },
+    Pong {
+        pid: u32,
+        version: String,
+    },
     Status(DaemonStatus),
     Subscribed,
-    Error { message: String },
+    Error {
+        message: String,
+    },
+    ManagedOutputs {
+        state: ManagedState,
+        outputs: Vec<ManagedOutput>,
+    },
 }
 
 /// Asynchronous NDJSON push events streamed to `Subscribe` clients.

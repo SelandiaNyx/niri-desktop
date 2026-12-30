@@ -151,7 +151,6 @@ pub struct ShellCoordinator {
     pub stage_tooltip_disabled: bool,
     pub stage_rail_dirty: bool,
     pub last_stage_rail_state: Option<niridesk_ipc::stage::StageRailState>,
-    pub last_stage_tray_anchor: Option<(i32, i32)>,
     pub residence_policy: StageUiResidencePolicy,
     pub eco_idle_trim_timer: Option<glib::SourceId>,
     /// Periodic 15s clock refresh and due SQLite `calendar_reminders` notification timer.

@@ -99,6 +99,7 @@ Shell 守护进程的独立集成测试用 `gtk4-broadwayd` 建立本地 Unix �
 
 - 用独立 0700 的运行目录复验 `cargo test --locked --offline -p niridesk-fs -p niridesk-capture --lib`。预置同名旧文件、目录及软链接，核对原件身份、内容和权限，正常退出后不留下本次测试目录。
 - 在无显示、无账号记录的隔离环境运行 `niridesk-capture --self-test --json`。普通用户和用户命名空间内的 root 均应在有安全运行目录或缓存时通过。两种路径都不可用时应明确拒绝写入，公共临时区保持空白。用 `cargo test --locked --offline -p niridesk-capture --lib recorder::encoder::synthetic::` 检查短片截断、伪造输出、无输入读取者及延迟退出的辅助进程。已安装 FFmpeg 时另核对真实两帧编码结果，缺失时明确跳过编码。
+- 运行 `cargo test --locked --offline -p niridesk-fs -p niridesk-capture -p niridesk-sys` 检查录制目录替换、独占发布、残缺视频轨、阻塞管道和过期回执。另在私有总线与嵌套的空白 Niri 会话录制合成内容。核对开始后目标尚不可见，正常中断后生成权限为 `0600` 的可读视频，后到的同名文件保持原状。模拟编码失败、控制端关闭和启动取消，检查回执、输出与子进程清理。
 - 对工作区测试使用同样的目录隔离。核验 `cargo test --offline --locked -p niridesk-ctl -- doctor::collect::system_probes::tests::` 实际执行三项。先在一次性目录模拟旧的同号进程遗留文件，退出后核对文件内容、索引节点号和修改时间。
 - `cargo test --locked --offline -p niridesk-sys --lib niri::tests::query_contract::` 默认只连测试自建套接字。要复验真实协议，仅在隔离总线与独立运行目录中的嵌套 Niri 子进程里，核实目标属于该会话，再运行 `NIRIDESK_TEST_NIRI_SOCKET="$NIRI_SOCKET" cargo test --locked --offline -p niridesk-sys --lib -- --ignored --exact niri::tests::query_contract::queries_nested_niri_readonly`。应有一项通过，目标缺失或失效时必须失败。
 
@@ -155,6 +156,31 @@ Shell 守护进程的独立集成测试用 `gtk4-broadwayd` 建立本地 Unix �
 - 初次打开启动器时验证首个字符确实进入搜索框。检查图标解码后不改变选择，切换语言后无旧语言的隐藏提示。冷会话性能另按第 2 节记录。
 - 在全新私有目录运行 `cargo test --offline -p niridesk-sys --lib db::`。用独立进程争抢写锁，在旧读者持有事务时验证在线备份包括最新已提交记录。检查错误长度、错误文件摘要、无效文本和索引计划。运行 `cargo test --offline -p niridesk-sys --lib notification_rules` 覆盖旧 JSON、删除最后一条、撤销和过期编辑。
 - 在隔离图形会话运行 `cargo test --offline -p niridesk-studio notif_rules -- --nocapture` 和 `cargo test --offline -p niridesk-shell --lib solar_transition_applies_css_and_retains_geometry_contract -- --nocapture --test-threads=1`。分别核对 `RULES_GTK_COMPLETED` 与 `SHELL_SOLAR_GTK_COMPLETED`，缺少标记时不能计入界面实测。
+
+### 截图识别与剪贴板
+
+- 运行 `cargo test --offline --locked -p niridesk-capture`。在私有会话用临时的 `zbarimg`、`tesseract` 和 `wl-copy` 替身验证未读完输入、超时、超额输出、错误退出和子进程继续持有描述符。用真实工具扫描合成二维码，在发送程序退出后两次读取剪贴板，分别核对识别文字、图片和较长文本的完整内容。
+- 在隔离桌面为剪贴板预置测试文本。分别核对识字、扫码和组合模式，自动复制关闭时保留测试文本，两个按钮仅复制各自内容。组合自动复制一次，文字在前，条码在下一行。切换模式、取消、旧助手、无回执和复制失败均不得补发采集。另用 `edit` 扫描合成二维码并检查 JSON，带 `--copy` 时粘贴得到图片。只用虚构数据，禁止将识别内容写入日志。
+
+### 录屏控制与会话隔离
+
+- `./tools/check-portal-recording.sh` 需普通用户、Bubblewrap、D-Bus、PipeWire、WirePlumber、含 PipeWire 插件的 GStreamer、FFmpeg 与 jq。只在一次性命名空间内启动私有门户替身和真实媒体服务，拒绝接触登录会话、摄像头、显卡与外网。未提供测试二进制时使用锁定依赖离线构建。
+- 正例包括窗口、无序列号的显示器和传输期间换主。用 FFprobe 解码计数，逐帧核对缩小后的颜色、尺寸与权限。拒绝类型错配、多个来源、取消、缺少窗口类型、无效序列号和消失的目标。额外向不可用设备发送空白帧，检查软件回退。未覆盖实体显卡、实际桌面门户授权弹窗及只能导出设备缓冲的后端。
+
+- 运行 `cargo test --offline --locked -p niridesk-shell -p niridesk-studio -p niridesk-sys --lib -- record`，覆盖断开的屏幕、旧版录制端、窗口选择能力、设置不符、过期停止请求和超时后无重试。
+- 运行 `cargo test --offline --locked -p niridesk-sys -p niridesk-studio --lib -- preference_document::recording capture_record`。在私有会话中另测单独保存不开始录制、首次保存撤销后移除新文件、手写扩展和保存位置原样保留、相同正文替换后拒绝旧表单。录制期间损坏设置，核对停止仍能得到视频保存回执。
+- 在无宿主桌面的嵌套 Niri 会话中，通过真实 Shell 的私有套接字执行录屏，验证启动和停止回执。录制期间手改设置，停止后核对改动仍在。插入晚到的同名文件时，拒绝确认保存。模拟选择器等待时检查其他通信仍响应，再用同一启动请求取消选择。另用命令行快捷键路径验证主动停止和退出收尾。
+
+### 托盘与菜单
+
+- 运行 `cargo test --offline --locked -p niridesk-sys -p niridesk-shell --lib -- sni_tray tray_requests stage_tray`。私有总线中分别让导出连接和注册连接同属一个进程、分属不同进程。核对名称转移、撤销、注册上限、错路径信号和迟到菜单。总线不可用时的跳过不能作为通过依据。
+- 在隔离桌面同时展示长公共前缀图标，激活和请求菜单时核对实际接收对象。覆盖一个对象多个别名、最大合法路径、图标重排、边栏重建、键盘关闭、切换屏幕和菜单返回前更换所有者。旧请求不得补发动作。
+
+### 分屏壁纸
+
+- 运行 `cargo test --offline --locked -p niridesk-sys -p niridesk-shell -p niridesk-studio --lib -- wallpaper` 和 `cargo test --offline --locked -p niridesk-wallpaperd -p niridesk-ipc`。用 `./tools/check-studio-wallpaper.sh` 实测中英文控件、过期草稿、重新载入、按字段撤销和窗口销毁。
+- 双输出分别使用不同颜色的视频与静图，对比播放器状态和合成器截图。提交错误拓扑、过期版本和损坏图片时保留已确认画面。拔出和接回屏幕后复核原绑定、状态文件及撤销。独立启动的播放器不能被接管。
+- 在隔离的受管播放会话中延迟一块屏幕回执，结束控制进程并检查是否撤回候选、释放音轨，随后改变长宽比。测试圆环应保持近似等宽高，未变更输出无新增绘制。此项使用合成硬件和音频，不能替代实体多显卡与休眠唤醒验证。
 
 ## 2. 5 阶段确定性 Chaos Monkey 压测套件 (`niridesk-ctl monkey`)
 

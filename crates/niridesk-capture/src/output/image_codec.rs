@@ -49,6 +49,16 @@ fn validate_png_ihdr_dimensions(bytes: &[u8]) -> Result<(), CaptureError> {
     Ok(())
 }
 
+/// Scanner commands also accept document lists or arbitrary image formats.
+/// Admit only a PNG header and the same pixel budget as the capture decoder.
+/// The selected decoder remains responsible for validating the full stream.
+pub(crate) fn validate_scan_png(bytes: &[u8]) -> Result<(), CaptureError> {
+    if bytes.len() < 33 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
+        return Err(CaptureError::Image("scanner requires PNG image data".into()));
+    }
+    validate_png_ihdr_dimensions(bytes)
+}
+
 /// Convert a [`CapturedFrame`] into a Cairo `Format::ARgb32` [`ImageSurface`].
 pub fn captured_frame_to_surface(frame: &CapturedFrame) -> Result<ImageSurface, CaptureError> {
     let w = i32::try_from(frame.width)

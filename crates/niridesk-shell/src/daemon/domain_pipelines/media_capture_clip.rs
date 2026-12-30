@@ -76,16 +76,23 @@ pub(in crate::daemon) fn handle_media_or_capture_event(
             let loc = guard.model.locale();
 
             if let Some(err_msg) = error {
+                let label = match err_msg.as_str() {
+                    "recording_settings" => tr(loc, "录屏设置已更改或不可用，请重新检查。", "Recording settings changed or are unavailable. Check them again."),
+                    "recording_start_failed" => tr(loc, "录屏未能启动，请检查录制来源和保存位置。", "Recording could not start. Check the source and save location."),
+                    "recording_cancelled" => tr(loc, "已取消录屏。", "Recording cancelled."),
+                    _ => tr(loc, "录屏已结束，无法确认文件已保存。", "Recording ended. The save could not be verified."),
+                };
                 guard.present_osd(&OsdPayload::Custom {
                     icon: "dialog-error-symbolic".to_string(),
-                    label: err_msg,
+                    label: label.into(),
                     progress: None,
                 });
             } else if let Some(res) = finished {
-                let path_disp = res.output_path.display();
-                let label = match loc {
-                    UiLocale::ZhCn => format!("录屏已保存：{path_disp}"),
-                    UiLocale::EnUs => format!("Recording saved: {path_disp}"),
+                let label = if res.file_size_bytes == 0 || guard.model.ephemeral {
+                    tr(loc, "已结束模拟录屏。", "Recording simulation ended.").into()
+                } else {
+                    let path = res.output_path.display();
+                    format!("{} {path}", tr(loc, "录屏已保存到", "Recording saved to"))
                 };
                 guard.present_osd(&OsdPayload::Custom {
                     icon: "media-record-symbolic".to_string(),

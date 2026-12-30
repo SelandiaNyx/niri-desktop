@@ -9,10 +9,14 @@
 //! - **Safety & fault-isolation boundaries**: Every D-Bus call and `Response` signal wait runs
 //!   under an explicit timeout so a dismissed or missing portal never hangs the recorder process.
 
+mod owner;
+mod request;
+
+use owner::{Owner, error};
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use zbus::{Connection, ObjectPath, OwnedFd, OwnedObjectPath, OwnedVariant, Proxy, Variant};
+use zbus::{OwnedFd, OwnedObjectPath, OwnedVariant, Proxy, Variant};
 
 use crate::error::CaptureError;
 
@@ -28,6 +32,8 @@ const PORTAL_START_TIMEOUT: Duration = Duration::from_secs(60);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortalStreamInfo {
     pub node_id: u32,
+    pub source_type: Option<u32>,
+    pub serial: Option<u64>,
     pub width: Option<u32>,
     pub height: Option<u32>,
 }
@@ -37,6 +43,25 @@ pub struct PortalScreenCastSession {
     pub session_handle: OwnedObjectPath,
     pub streams: Vec<PortalStreamInfo>,
     pub pipewire_fd: OwnedFd,
+    // Keep the D-Bus owner and request watches alive for the full stream.
+    owner: Owner,
+    end: tokio::task::JoinHandle<()>,
+}
+
+impl PortalScreenCastSession {
+    pub(super) fn ended(&self) -> bool {
+        self.end.is_finished() || self.owner.connection.is_closed()
+    }
+
+    pub async fn close(&self) {
+        self.owner.close(self.session_handle.as_str()).await;
+    }
+}
+
+impl Drop for PortalScreenCastSession {
+    fn drop(&mut self) {
+        self.end.abort();
+    }
 }
 
 /// Build the canonical XDG Desktop Portal `Request` object path matching sender unique name & token.
@@ -47,7 +72,13 @@ pub fn build_portal_request_path(sender_unique_name: &str, token: &str) -> Strin
         .replace(['.', '-'], "_");
     let clean_token: String = token
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     format!("/org/freedesktop/portal/desktop/request/{clean_sender}/{clean_token}")
 }
@@ -59,7 +90,8 @@ pub fn parse_screencast_start_streams(
     let Some(streams_val) = results.get("streams") else {
         return Vec::new();
     };
-    let Ok(raw_streams) = Vec::<(u32, HashMap<String, OwnedVariant>)>::try_from(streams_val.clone())
+    let Ok(raw_streams) =
+        Vec::<(u32, HashMap<String, OwnedVariant>)>::try_from(streams_val.clone())
     else {
         return Vec::new();
     };
@@ -72,6 +104,14 @@ pub fn parse_screencast_start_streams(
                 .map(|(w, h)| (w.max(0) as u32, h.max(0) as u32));
             PortalStreamInfo {
                 node_id,
+                // Present but ill-typed properties must not turn into
+                // permission to fall back to an unqualified stream ID.
+                serial: props
+                    .get("pipewire-serial")
+                    .map(|v| u64::try_from(v.clone()).unwrap_or(0)),
+                source_type: props
+                    .get("source_type")
+                    .map(|v| u32::try_from(v.clone()).unwrap_or(0)),
                 width: dims.map(|(w, _)| w).filter(|&w| w > 0),
                 height: dims.map(|(_, h)| h).filter(|&h| h > 0),
             }
@@ -86,233 +126,251 @@ fn next_token(prefix: &str) -> String {
     format!("{prefix}_{}_{nanos}", std::process::id())
 }
 
-async fn call_portal_request(
-    conn: &Connection,
-    sc_proxy: &Proxy<'_>,
-    method: &str,
-    expected_path: &str,
-    body: &(impl serde::Serialize + zbus::zvariant::DynamicType),
-    timeout: Duration,
-) -> Result<(u32, HashMap<String, OwnedVariant>), CaptureError> {
-    use zbus::MatchRule;
-    use zbus::message::Type as MsgType;
-
-    let req_obj = ObjectPath::try_from(expected_path)
-        .map_err(|e| CaptureError::CommandFailed(format!("invalid portal request path: {e}")))?;
-    let rule = MatchRule::builder()
-        .msg_type(MsgType::Signal)
-        .interface(PORTAL_REQUEST_IFACE)
-        .member("Response")
-        .path(req_obj.clone())
-        .build()
-        .map_err(|e| CaptureError::CommandFailed(format!("portal match rule error: {e}")))?;
-    let mut stream =
-        zbus::MessageStream::for_match_rule(rule, conn, std::num::NonZeroUsize::new(4))
-            .await
-            .map_err(|e| {
-                CaptureError::CommandFailed(format!("portal signal subscribe failed: {e}"))
-            })?;
-
-    let _returned_path: OwnedObjectPath = tokio::time::timeout(
-        PORTAL_CALL_TIMEOUT,
-        sc_proxy.call(method, body),
-    )
-    .await
-    .map_err(|_| CaptureError::CommandFailed(format!("portal {method} timed out")))?
-    .map_err(|e| CaptureError::CommandFailed(format!("portal {method} failed: {e}")))?;
-
-    let fut = async {
-        use std::future::poll_fn;
-        use std::task::Poll;
-        if let Some(msg_res) = poll_fn(|cx| {
-            let pinned = std::pin::Pin::new(&mut stream);
-            match zbus::export::futures_core::Stream::poll_next(pinned, cx) {
-                Poll::Ready(item) => Poll::Ready(item),
-                Poll::Pending => Poll::Pending,
-            }
-        })
-        .await
-        {
-            let msg = msg_res
-                .map_err(|e| CaptureError::CommandFailed(format!("portal signal error: {e}")))?;
-            let (code, results): (u32, HashMap<String, OwnedVariant>) = msg
-                .body()
-                .deserialize()
-                .map_err(|e| CaptureError::CommandFailed(format!("portal payload error: {e}")))?;
-            return Ok((code, results));
-        }
-        Err(CaptureError::CommandFailed(
-            "portal response stream closed unexpectedly".into(),
-        ))
-    };
-
-    tokio::time::timeout(timeout, fut)
-        .await
-        .map_err(|_| CaptureError::CommandFailed(format!("portal {method} response timed out")))?
+#[derive(Clone, Copy, Default)]
+pub(super) struct Capabilities {
+    pub sources: u32,
+    pub window: bool,
 }
 
-/// Probe whether `org.freedesktop.portal.Desktop` exposes `ScreenCast` on the session D-Bus.
-pub async fn probe_screencast_portal_available() -> bool {
-    let Ok(conn) = tokio::time::timeout(Duration::from_secs(2), Connection::session()).await else {
-        return false;
-    };
-    let Ok(conn) = conn else {
-        return false;
-    };
-    let Ok(proxy) = Proxy::new(
-        &conn,
-        PORTAL_BUS_NAME,
-        PORTAL_OBJECT_PATH,
-        PORTAL_SCREENCAST_IFACE,
-    )
-    .await
+/// The probe does not create a session, request a choice or open any
+/// PipeWire stream. The picker performs its own fresh owner check.
+pub(super) async fn probe() -> Capabilities {
+    let Ok(Ok(owner)) = tokio::time::timeout(Duration::from_millis(1650), Owner::open()).await
     else {
-        return false;
+        return Capabilities::default();
     };
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        proxy.get_property::<u32>("AvailableSourceTypes"),
-    )
-    .await
-    .is_ok_and(|r| r.is_ok())
+    Capabilities {
+        sources: owner.sources,
+        window: owner.sources & 2 != 0 && owner.version >= 3,
+    }
 }
 
-/// Run the full XDG Desktop Portal ScreenCast handshake and return the PipeWire remote FD & streams.
+pub async fn probe_screencast_portal_available() -> bool {
+    probe().await.sources != 0
+}
+
 pub async fn request_screencast_session(
     include_cursor: bool,
 ) -> Result<PortalScreenCastSession, CaptureError> {
-    let conn = tokio::time::timeout(PORTAL_CALL_TIMEOUT, Connection::session())
+    request_scoped(include_cursor, false).await
+}
+
+pub(super) async fn request_scoped(
+    include_cursor: bool,
+    window_only: bool,
+) -> Result<PortalScreenCastSession, CaptureError> {
+    tokio::time::timeout(Duration::from_secs(75), open(include_cursor, window_only))
         .await
-        .map_err(|_| CaptureError::CommandFailed("session D-Bus connect timed out".into()))?
-        .map_err(|e| CaptureError::CommandFailed(format!("session D-Bus connect failed: {e}")))?;
+        .map_err(|_| CaptureError::Cancelled)?
+}
+
+async fn open(
+    include_cursor: bool,
+    window_only: bool,
+) -> Result<PortalScreenCastSession, CaptureError> {
+    let owner = Owner::open().await?;
+    let requested = if window_only {
+        owner.sources & 2
+    } else {
+        owner.sources
+    };
+    if requested == 0 || (window_only && owner.version < 3) {
+        return Err(error("requested source type unsupported"));
+    }
+    let conn = &owner.connection;
     let unique = conn
         .unique_name()
-        .map(|n| n.as_str().to_string())
-        .ok_or_else(|| CaptureError::CommandFailed("missing D-Bus unique name".into()))?;
-
-    let sc_proxy = Proxy::new(
-        &conn,
-        PORTAL_BUS_NAME,
+        .ok_or_else(|| error("missing sender"))?
+        .as_str();
+    let proxy = Proxy::new(
+        conn,
+        owner.name.as_str(),
         PORTAL_OBJECT_PATH,
         PORTAL_SCREENCAST_IFACE,
     )
     .await
-    .map_err(|e| CaptureError::CommandFailed(format!("portal proxy init failed: {e}")))?;
-
-    // 1. CreateSession
-    let create_tok = next_token("nd_rec_cs");
-    let sess_tok = next_token("nd_rec_sess");
-    let create_req_path = build_portal_request_path(&unique, &create_tok);
-    let mut create_opts: HashMap<&str, Variant<'_>> = HashMap::new();
-    create_opts.insert("handle_token", Variant::from(create_tok.as_str()));
-    create_opts.insert("session_handle_token", Variant::from(sess_tok.as_str()));
-
-    let (code, results) = call_portal_request(
-        &conn,
-        &sc_proxy,
+    .map_err(error)?;
+    let create = next_token("nd_rec_cs");
+    let session = next_token("nd_rec_session");
+    let opts = HashMap::from([
+        ("handle_token", Variant::from(create.as_str())),
+        ("session_handle_token", Variant::from(session.as_str())),
+    ]);
+    let created = request::call(
+        &proxy,
         "CreateSession",
-        &create_req_path,
-        &(create_opts,),
+        &build_portal_request_path(unique, &create),
+        &(opts,),
         PORTAL_CALL_TIMEOUT,
     )
     .await?;
-    if code == 1 {
-        return Err(CaptureError::Cancelled);
-    }
-    if code != 0 {
-        return Err(CaptureError::CommandFailed(format!(
-            "portal CreateSession returned code {code}"
-        )));
-    }
-    let session_str = results
+    let path = created
         .get("session_handle")
         .and_then(|v| String::try_from(v.clone()).ok())
-        .ok_or_else(|| {
-            CaptureError::CommandFailed("portal CreateSession omitted session_handle".into())
-        })?;
-    let session_handle = OwnedObjectPath::try_from(session_str)
-        .map_err(|e| CaptureError::CommandFailed(format!("invalid session_handle: {e}")))?;
-
-    // 2. SelectSources (monitor|window = 3; cursor_mode: 2 = embedded, 1 = hidden)
-    let select_tok = next_token("nd_rec_ss");
-    let select_req_path = build_portal_request_path(&unique, &select_tok);
-    let mut select_opts: HashMap<&str, Variant<'_>> = HashMap::new();
-    select_opts.insert("handle_token", Variant::from(select_tok.as_str()));
-    select_opts.insert("types", Variant::from(3_u32));
-    select_opts.insert("multiple", Variant::from(false));
-    select_opts.insert(
-        "cursor_mode",
-        Variant::from(if include_cursor { 2_u32 } else { 1_u32 }),
-    );
-
-    let (code, _) = call_portal_request(
-        &conn,
-        &sc_proxy,
-        "SelectSources",
-        &select_req_path,
-        &(session_handle.as_ref(), select_opts),
-        PORTAL_CALL_TIMEOUT,
-    )
-    .await?;
-    if code == 1 {
-        return Err(CaptureError::Cancelled);
+        .ok_or_else(|| error("missing session"))?;
+    let expected =
+        build_portal_request_path(unique, &session).replacen("/request/", "/session/", 1);
+    if path != expected {
+        return Err(error("session mismatch"));
     }
-    if code != 0 {
-        return Err(CaptureError::CommandFailed(format!(
-            "portal SelectSources returned code {code}"
-        )));
-    }
-
-    // 3. Start (interactive user picker)
-    let start_tok = next_token("nd_rec_start");
-    let start_req_path = build_portal_request_path(&unique, &start_tok);
-    let mut start_opts: HashMap<&str, Variant<'_>> = HashMap::new();
-    start_opts.insert("handle_token", Variant::from(start_tok.as_str()));
-
-    let (code, start_results) = call_portal_request(
-        &conn,
-        &sc_proxy,
-        "Start",
-        &start_req_path,
-        &(session_handle.as_ref(), "", start_opts),
-        PORTAL_START_TIMEOUT,
-    )
-    .await?;
-    if code == 1 {
-        return Err(CaptureError::Cancelled);
-    }
-    if code != 0 {
-        return Err(CaptureError::CommandFailed(format!(
-            "portal Start returned code {code}"
-        )));
-    }
-    let streams = parse_screencast_start_streams(&start_results);
-    if streams.is_empty() {
-        return Err(CaptureError::CommandFailed(
-            "portal Start returned no PipeWire streams".into(),
-        ));
-    }
-
-    // 4. OpenPipeWireRemote
-    let empty_opts: HashMap<&str, Variant<'_>> = HashMap::new();
-    let pipewire_fd: OwnedFd = tokio::time::timeout(
-        PORTAL_CALL_TIMEOUT,
-        sc_proxy.call("OpenPipeWireRemote", &(session_handle.as_ref(), empty_opts)),
-    )
-    .await
-    .map_err(|_| CaptureError::CommandFailed("portal OpenPipeWireRemote timed out".into()))?
-    .map_err(|e| CaptureError::CommandFailed(format!("portal OpenPipeWireRemote failed: {e}")))?;
-
+    let session_handle = OwnedObjectPath::try_from(path).map_err(error)?;
+    let revoked = owner.revocation(session_handle.as_str()).await?;
+    let mut watch = Box::pin(revoked.wait());
+    let granted = tokio::select! {
+        biased;
+        ()=&mut watch=> Err(CaptureError::Cancelled),
+        granted=authorize(&proxy,&owner,&session_handle,requested,include_cursor,window_only)=>granted,
+    };
+    let (pipewire_fd, streams) = match granted {
+        Ok(values) if owner.current().await => values,
+        other => {
+            owner.close(session_handle.as_str()).await;
+            return Err(other.err().unwrap_or(CaptureError::Cancelled));
+        }
+    };
+    drop(proxy);
+    let end = tokio::spawn(watch);
     Ok(PortalScreenCastSession {
         session_handle,
         streams,
         pipewire_fd,
+        owner,
+        end,
     })
 }
+
+async fn authorize(
+    proxy: &Proxy<'_>,
+    owner: &Owner,
+    session: &OwnedObjectPath,
+    requested: u32,
+    cursor: bool,
+    window_only: bool,
+) -> Result<(OwnedFd, Vec<PortalStreamInfo>), CaptureError> {
+    let unique = owner
+        .connection
+        .unique_name()
+        .ok_or_else(|| error("missing sender"))?
+        .as_str();
+    let select = next_token("nd_rec_sources");
+    let mut opts = HashMap::from([
+        ("handle_token", Variant::from(select.as_str())),
+        ("types", Variant::from(requested)),
+        ("multiple", Variant::from(false)),
+    ]);
+    // No pointer metadata or restoration tokens. Prefer embedded cursor
+    // pixels when requested. Otherwise insist on a hidden cursor.
+    let mode = if cursor && owner.cursor_modes & 2 != 0 {
+        2_u32
+    } else {
+        1_u32
+    };
+    if owner.cursor_modes & mode == 0 {
+        return Err(error("unsupported cursor mode"));
+    }
+    if owner.version >= 2 {
+        opts.insert("cursor_mode", Variant::from(mode));
+    }
+    let _ = request::call(
+        proxy,
+        "SelectSources",
+        &build_portal_request_path(unique, &select),
+        &(session.as_ref(), opts),
+        PORTAL_CALL_TIMEOUT,
+    )
+    .await?;
+    let start = next_token("nd_rec_start");
+    let opts = HashMap::from([("handle_token", Variant::from(start.as_str()))]);
+    let response = request::call(
+        proxy,
+        "Start",
+        &build_portal_request_path(unique, &start),
+        &(session.as_ref(), "", opts),
+        PORTAL_START_TIMEOUT,
+    )
+    .await?;
+    let streams = parse_screencast_start_streams(&response);
+    if !permitted(&streams, requested, window_only) {
+        return Err(CaptureError::CommandFailed(
+            "portal did not grant exactly one matching source".into(),
+        ));
+    }
+    let empty: HashMap<&str, Variant<'_>> = HashMap::new();
+    let fd = tokio::time::timeout(
+        PORTAL_CALL_TIMEOUT,
+        proxy.call("OpenPipeWireRemote", &(session.as_ref(), empty)),
+    )
+    .await
+    .map_err(error)?
+    .map_err(error)?;
+    Ok((fd, streams))
+}
+
+fn permitted(streams: &[PortalStreamInfo], requested: u32, window_only: bool) -> bool {
+    let [stream] = streams else {
+        return false;
+    };
+    !matches!(stream.node_id, 0 | u32::MAX)
+        && !matches!(stream.serial, Some(0 | u64::MAX))
+        && match stream.source_type {
+            Some(2) => requested & 2 != 0,
+            Some(1) => !window_only && requested & 1 != 0,
+            None => !window_only,
+            _ => false,
+        }
+}
+
+#[cfg(test)]
+mod live_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_requested_single_source_is_permitted() {
+        let window = PortalStreamInfo {
+            node_id: 31,
+            source_type: Some(2),
+            serial: Some(52),
+            width: None,
+            height: None,
+        };
+        assert!(permitted(std::slice::from_ref(&window), 2, true));
+        assert!(!permitted(std::slice::from_ref(&window), 1, false));
+        assert!(!permitted(&[], 3, false));
+        assert!(!permitted(&[window.clone(), window.clone()], 3, false));
+        for id in [0, u32::MAX] {
+            assert!(!permitted(
+                &[PortalStreamInfo {
+                    node_id: id,
+                    ..window.clone()
+                }],
+                2,
+                true
+            ));
+        }
+        for serial in [0, u64::MAX] {
+            assert!(!permitted(
+                &[PortalStreamInfo {
+                    serial: Some(serial),
+                    ..window.clone()
+                }],
+                2,
+                true
+            ));
+        }
+        for source_type in [None, Some(0), Some(1), Some(3), Some(4)] {
+            assert!(!permitted(
+                &[PortalStreamInfo {
+                    source_type,
+                    ..window.clone()
+                }],
+                2,
+                true
+            ));
+        }
+    }
 
     #[test]
     fn builds_canonical_portal_request_path_from_unique_name() {
@@ -325,7 +383,10 @@ mod tests {
     #[test]
     fn parses_screencast_start_streams_variant_with_dimensions() {
         let mut props: HashMap<String, OwnedVariant> = HashMap::new();
-        props.insert("size".to_string(), Variant::from((1920_i32, 1080_i32)).try_to_owned().unwrap());
+        props.insert(
+            "size".to_string(),
+            Variant::from((1920_i32, 1080_i32)).try_to_owned().unwrap(),
+        );
         let raw_streams: Vec<(u32, HashMap<String, OwnedVariant>)> = vec![(77_u32, props)];
         let mut results: HashMap<String, OwnedVariant> = HashMap::new();
         results.insert(
@@ -338,6 +399,8 @@ mod tests {
             parsed,
             vec![PortalStreamInfo {
                 node_id: 77,
+                source_type: None,
+                serial: None,
                 width: Some(1920),
                 height: Some(1080),
             }]

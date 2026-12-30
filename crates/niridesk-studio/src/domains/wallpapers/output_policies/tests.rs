@@ -1,14 +1,13 @@
 //! Unit tests for `output_policies` copy purity, Bidi/control/whitespace sanitization,
-//! output sorting/summary formatting, dropdown prioritization/capping, and playable-path fallback.
+//! output sorting/summary formatting, dropdown prioritization/capping, and unavailable selection handling.
 //!
 //! - **What this file owns**: Deterministic offline pure-Rust unit tests requiring no compositor,
 //!   display server, `env::set_var`, or hardcoded host paths.
 //! - **Explicitly does NOT own**: GTK widget realization, live `wallpaperd` IPC, or duplicating
 //!   baseline cases already covered in `helpers_tests.rs`.
-//! - **Fault-isolation & safety boundaries**: Every path fixture owns an exclusive private stage.
+//! - **Fault-isolation & safety boundaries**: No local filesystem lookups or player calls.
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs;
 use std::path::PathBuf;
 
 use niridesk_design::tr;
@@ -16,19 +15,18 @@ use niridesk_ipc::UiLocale;
 use niridesk_sys::{
     AspectCategory, NiriLogicalOutput, NiriOutput, NiriOutputMode, WallpaperFitMode, WallpaperItem,
     WallpaperKind, WallpaperOutputOverride, WallpaperResolution, WallpaperSelectionEntry,
-    WallpaperSource, WallpaperdFitMode,
+    WallpaperSource,
 };
 
 use super::helpers::{
     MAX_OUTPUT_DROPDOWN_ITEMS, build_dropdown_wallpaper_choices, format_output_hardware_summary,
     format_outputs_count_badge, format_topology_notice, multi_monitor_shuffle_tooltip,
-    multi_monitor_sync_tooltip, push_unique_output_choice, resolve_playable_path_for_selection,
-    sanitize_output_display_text, sort_outputs_primary_first, to_wd_fit,
+    multi_monitor_sync_tooltip, push_unique_output_choice,
+    sanitize_output_display_text, sort_outputs_primary_first,
 };
 use crate::domains::BadgeKind;
 
 type LocalePair = (UiLocale, niridesk_design::UiLocale);
-type FitPair = (WallpaperFitMode, WallpaperdFitMode);
 type CopyPair = (&'static str, &'static str);
 type BadgeCase = (usize, BadgeKind, bool);
 
@@ -51,25 +49,6 @@ const NON_CONTROL_UNICODE_WHITESPACE: [char; 18] = [
     '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}',
     '\u{205F}', '\u{3000}',
 ];
-
-use niridesk_sys::fs_safe::transaction::PrivateStage;
-
-struct TempTestDir(PrivateStage);
-
-impl TempTestDir {
-    fn new(label: &str) -> Self {
-        Self(PrivateStage::in_runtime(label).unwrap())
-    }
-
-    fn write_file(&self, rel: &str, bytes: &[u8]) -> PathBuf {
-        let path = self.0.path().join(rel);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).expect("create parent dir");
-        }
-        fs::write(&path, bytes).expect("write temp fixture file");
-        path
-    }
-}
 
 fn mk_output(
     name: &str,
@@ -139,15 +118,10 @@ fn compile_time_invariants_and_fit_mode_bijection() {
     const { assert!(NON_CONTROL_UNICODE_WHITESPACE.len() == 18) };
     const { assert!(UiLocale::ALL.len() == ALL_LOCALES.len()) };
 
-    let mapping: [FitPair; 5] = [
-        (WallpaperFitMode::Auto, WallpaperdFitMode::Auto),
-        (WallpaperFitMode::Cover, WallpaperdFitMode::Cover),
-        (WallpaperFitMode::Contain, WallpaperdFitMode::Contain),
-        (WallpaperFitMode::Stretch, WallpaperdFitMode::Stretch),
-        (WallpaperFitMode::Center, WallpaperdFitMode::Center),
-    ];
-    for (src, expected) in mapping {
-        assert_eq!(to_wd_fit(src), expected, "mismatch for {src:?}");
+    let mut names = HashSet::new();
+    for fit in WallpaperFitMode::ALL {
+        assert!(names.insert(fit.as_str()));
+        assert_eq!(WallpaperFitMode::parse(fit.as_str()), fit);
     }
 }
 
@@ -461,89 +435,11 @@ fn build_dropdown_wallpaper_choices_prioritizes_pinned_dedupes_and_caps_catalog(
 }
 
 #[test]
-fn resolve_playable_path_for_selection_handles_existing_files_and_fallbacks() {
-    let tmp = TempTestDir::new("resolve");
-    let img = tmp.write_file("wall.png", b"png");
-    let vid = tmp.write_file("loop.mp4", b"mp4");
-    let prev = tmp.write_file("preview.jpg", b"jpg");
-    let fb = tmp.write_file("fallback.png", b"fb");
-    let scene_missing_media = tmp.0.path().join("scene_missing.bin");
-    let web_missing_media = tmp.0.path().join("web_missing.html");
-    let unmatched_missing = tmp.0.path().join("unmatched_missing.png");
-    let dir_path = tmp.0.path().join("folder");
-    fs::create_dir_all(&dir_path).expect("create subdir");
-
-    let missing_prev = tmp.0.path().join("missing_preview.jpg");
-    let items = vec![
-        mk_item("key://image", "Img", WallpaperKind::Image, img.clone(), None, None),
-        mk_item("key://video", "Vid", WallpaperKind::Video, vid.clone(), Some(prev.clone()), None),
-        mk_item(
-            "key://scene",
-            "Scene",
-            WallpaperKind::Scene,
-            scene_missing_media,
-            Some(prev.clone()),
-            None,
-        ),
-        // Non-existent `preview_path` must not short-circuit `sel.fallback` or `None`.
-        mk_item(
-            "key://web-missing-prev",
-            "Web",
-            WallpaperKind::Web,
-            web_missing_media,
-            Some(missing_prev.clone()),
-            None,
-        ),
-        mk_item("key://web-no-prev", "Web2", WallpaperKind::Web, missing_prev, None, None),
-    ];
-
-    assert_eq!(items[3].effective_preview_image(), None);
-    assert_eq!(
-        resolve_playable_path_for_selection(&mk_sel("key://image", "preview", None), &items),
-        Some(img.to_string_lossy().into_owned())
-    );
-    assert_eq!(
-        resolve_playable_path_for_selection(&mk_sel(&vid.to_string_lossy(), "live", None), &items),
-        Some(vid.to_string_lossy().into_owned())
-    );
-    assert_eq!(
-        resolve_playable_path_for_selection(&mk_sel("key://scene", "live", None), &items),
-        Some(prev.to_string_lossy().into_owned())
-    );
-    assert_eq!(
-        resolve_playable_path_for_selection(
-            &mk_sel("key://web-missing-prev", "live", Some(&fb.to_string_lossy())),
-            &items
-        ),
-        Some(fb.to_string_lossy().into_owned())
-    );
-    assert_eq!(
-        resolve_playable_path_for_selection(&mk_sel("key://web-missing-prev", "live", None), &items),
-        None
-    );
-    assert_eq!(
-        resolve_playable_path_for_selection(
-            &mk_sel("key://web-no-prev", "live", Some(&fb.to_string_lossy())),
-            &items
-        ),
-        Some(fb.to_string_lossy().into_owned())
-    );
-    assert_eq!(
-        resolve_playable_path_for_selection(&mk_sel(&img.to_string_lossy(), "preview", None), &items),
-        Some(img.to_string_lossy().into_owned())
-    );
-    assert_eq!(
-        resolve_playable_path_for_selection(
-            &mk_sel(&dir_path.to_string_lossy(), "preview", Some(&dir_path.to_string_lossy())),
-            &items
-        ),
-        None
-    );
-    assert_eq!(
-        resolve_playable_path_for_selection(
-            &mk_sel(&unmatched_missing.to_string_lossy(), "preview", Some(&fb.to_string_lossy())),
-            &items
-        ),
-        Some(fb.to_string_lossy().into_owned())
-    );
+fn unknown_catalog_keys_do_not_pick_an_unreviewed_fallback() {
+    let missing = mk_sel("unavailable", "preview", Some("unreviewed"));
+    for (locale, _) in ALL_LOCALES {
+        let options = build_dropdown_wallpaper_choices(&[], &BTreeMap::new(), Some(&missing), Some("unavailable"), locale);
+        assert_eq!(options.len(), 1);
+        assert!(options[0].0.is_none() && options[0].2.is_none());
+    }
 }

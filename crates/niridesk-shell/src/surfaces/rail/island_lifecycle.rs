@@ -17,8 +17,7 @@
 //!   islands (`widget_count() == 0`) and routes tray menus to the standalone Layer-Shell fallback.
 
 use gtk4::prelude::*;
-use niridesk_ipc::{DockEdge, RailStyle, UiLocale};
-use niridesk_sys::TrayMenuNode;
+use niridesk_ipc::{DockEdge, RailStyle};
 
 use super::SpatialRailSurface;
 use super::popover_host::retire_existing_popover;
@@ -81,9 +80,10 @@ impl SpatialRailSurface {
         if suspended {
             self.retire_active_popover();
         } else {
+            self.cancel_tray_request();
             self.tray.dismiss_standalone_menu();
+            self.dismiss_cast_menu();
         }
-        self.cast_menu.dismiss();
         self.host.set_stage_suspended(suspended);
     }
 
@@ -108,11 +108,14 @@ impl SpatialRailSurface {
         self.host.rail_visible.set(visible);
     }
 
-    /// Dismiss any open SNI tray or running-apps popover and restore `KeyboardMode::None`
-    /// on its owning island window (called before `BarToggle` hides islands).
+    /// Dismiss all rail menus before hiding the rail or opening a sibling overlay.
+    /// The cast menu never takes focus, so opening a sibling cannot dismiss it
+    /// through focus loss. Retiring its window leaves the capture session alone.
     pub fn retire_active_popover(&self) {
+        self.cancel_tray_request();
         retire_existing_popover(&self.active_popover);
         self.tray.dismiss_standalone_menu();
+        self.dismiss_cast_menu();
     }
 
     /// Recompute dynamic sibling margins (`apps_window` / `telemetry_window`) after mapping.
@@ -181,44 +184,12 @@ impl SpatialRailSurface {
             && self.host.nav_island.has_css_class(edge.css_class())
     }
 
-    /// Open a styled GTK4 `Popover` menu for a fetched `com.canonical.dbusmenu` tree
-    /// (falling back cleanly to a transient standalone Layer-Shell popup when `niridesk-stage`
-    /// owns the optical rail and GTK4 rail islands are suspended).
-    pub fn present_tray_menu(
-        &self,
-        registered_id: &str,
-        menu_path: &str,
-        root: &TrayMenuNode,
-        locale: UiLocale,
-        stage_anchor_xy: Option<(i32, i32)>,
-    ) {
-        if self.host.stage_suspended.get() {
-            self.tray.present_standalone_menu(
-                registered_id,
-                menu_path,
-                root,
-                locale,
-                self.layout.current_edge.get(),
-                self.layout.current_rail_w.get(),
-                stage_anchor_xy,
-            );
-            return;
-        }
-        self.tray.present_menu(
-            registered_id,
-            menu_path,
-            root,
-            locale,
-            self.host.tray_popover_window(),
-            &self.active_popover,
-        );
-    }
-
     /// Toggle or open the non-focus-stealing Cast quick control overlay (`KeyboardMode::None`).
     pub fn toggle_cast_menu(&self, model: &ShellModel) {
         if self.cast_menu.is_open() {
             self.cast_menu.dismiss();
         } else {
+            self.retire_active_popover();
             self.cast_menu.present(model);
         }
     }
@@ -244,6 +215,51 @@ impl SpatialRailSurface {
 mod tests {
     use super::island_visibility_for_state;
     use niridesk_ipc::RailStyle;
+
+    #[test]
+    fn retiring_rail_menus_prevents_cast_refresh_from_reopening_the_overlay() {
+        use super::{ShellModel, SpatialRailSurface};
+        use gio::prelude::*;
+        use niridesk_sys::{NiriCast, NiriCastKind, NiriCastTarget, StateStore, UserDesktopState};
+
+        crate::run_on_gtk_test_thread(|| {
+            if !crate::init_gtk_test_display() {
+                return;
+            }
+            let app = gtk4::Application::builder()
+                .application_id("org.niridesk.Shell.CastDismissTest")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(None::<&gio::Cancellable>).unwrap();
+            let mut model = ShellModel::new(
+                true,
+                StateStore::open_in_memory().unwrap(),
+                UserDesktopState::default(),
+            );
+            model.snapshot.rail_visible = false;
+            model.niri.casts.insert(
+                7,
+                NiriCast {
+                    session_id: 1,
+                    stream_id: 7,
+                    kind: NiriCastKind::PipeWire,
+                    target: NiriCastTarget::Nothing {},
+                    is_dynamic_target: true,
+                    is_active: true,
+                    pid: None,
+                    pw_node_id: None,
+                },
+            );
+            let (tx, mut actions) = tokio::sync::mpsc::unbounded_channel();
+            let rail = SpatialRailSurface::new(&app, &model, tx);
+            rail.toggle_cast_menu(&model);
+            assert!(rail.cast_menu.is_open());
+            rail.retire_active_popover();
+            rail.sync_cast_menu_if_open(&model);
+            assert!(!rail.cast_menu.is_open());
+            assert!(actions.try_recv().is_err());
+        });
+    }
 
     #[test]
     fn island_visibility_suspended_hides_all_islands() {

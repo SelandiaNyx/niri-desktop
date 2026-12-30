@@ -158,6 +158,7 @@ pub(super) fn handle_surface_and_niri_event(
                 }
                 guard.scenes.rail_changed();
                 guard.model.snapshot.rail_visible = next;
+                guard.model.renew_stage_tray();
                 guard.rail.set_rail_visible_flag(next);
                 let mut pending_unmaps: Vec<(&'static str, u64, gtk4::ApplicationWindow)> =
                     Vec::new();

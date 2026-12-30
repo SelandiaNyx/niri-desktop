@@ -20,7 +20,7 @@ use crate::output::{
     captured_frame_to_surface, copy_png_to_clipboard, load_image_file_to_surface,
     resolve_save_path, run_ocr_on_png_bytes, surface_to_png_bytes, write_bytes_atomic,
 };
-use crate::pin_window::{PinViewState, run_pin_window};
+use crate::pin_window::{PinViewState, run_pin_window_with_options};
 use crate::qr_scan::scan_png_bytes_for_qr;
 use crate::theme::CaptureTheme;
 
@@ -88,6 +88,7 @@ pub fn run_region_overlay(
         pending_text_anchor: None,
         enter_annotate_after_select: args.annotate,
         ocr_on_select: args.ocr,
+        copy_text_after_scan: args.copy_text,
         qr_on_select: args.qr,
         pin_on_finish: args.pin,
         copy_on_finish: args.copy,
@@ -107,6 +108,15 @@ pub fn run_edit_window(
     file_path: &Path,
     output_path: Option<&Path>,
     copy_on_save: bool,
+) -> Result<CaptureResult, CaptureError> {
+    run_edit_window_with_options(file_path, output_path, copy_on_save, true)
+}
+
+pub(crate) fn run_edit_window_with_options(
+    file_path: &Path,
+    output_path: Option<&Path>,
+    copy_on_save: bool,
+    copy_text: bool,
 ) -> Result<CaptureResult, CaptureError> {
     let base_surface = load_image_file_to_surface(file_path)?;
     crate::pin_window::ensure_capture_prgname();
@@ -159,6 +169,7 @@ pub fn run_edit_window(
         pending_text_anchor: None,
         enter_annotate_after_select: true,
         ocr_on_select: false,
+        copy_text_after_scan: copy_text,
         qr_on_select: false,
         pin_on_finish: false,
         copy_on_finish: copy_on_save,
@@ -232,6 +243,7 @@ fn run_overlay_ui(
     canvas.grab_focus();
     main_loop.run();
 
+    let copy_text = state.borrow().copy_text_after_scan;
     let (mut outcome, mut pending_pin, deferred_surf, deferred_opts) = {
         let mut st = state.borrow_mut();
         (
@@ -277,25 +289,21 @@ fn run_overlay_ui(
             let mut copied_image = false;
             let mut ocr_text = None;
             let mut ocr_language = None;
-            let mut copied_ocr_text = false;
             let mut qr_text = None;
             let mut qr_kind = None;
             let mut qr_summary = None;
-            let mut copied_qr_text = false;
 
             if ocr_on_select {
-                let ocr = run_ocr_on_png_bytes(&png_bytes, ocr_lang.as_deref(), true)?;
-                copied_ocr_text = ocr.copied_to_clipboard;
+                let ocr = run_ocr_on_png_bytes(&png_bytes, ocr_lang.as_deref(), false)?;
                 ocr_language = Some(ocr.language_used);
                 ocr_text = Some(ocr.text);
             }
             if qr_on_select {
-                let qr = scan_png_bytes_for_qr(&png_bytes, true)?;
+                let qr = scan_png_bytes_for_qr(&png_bytes, false)?;
                 if let Some(primary) = qr.primary() {
                     qr_text = Some(primary.preferred_copy_text().to_string());
                     qr_kind = Some(primary.kind_slug().to_string());
                     qr_summary = Some(primary.summary(locale));
-                    copied_qr_text = qr.copied_to_clipboard;
                 }
             }
             if let Some(target_path) = resolve_save_path(&save_target) {
@@ -305,6 +313,11 @@ fn run_overlay_ui(
                 copy_png_to_clipboard(&png_bytes)?;
                 copied_image = true;
             }
+            let (copied_ocr_text, copied_qr_text) = crate::recognition::copy_results(
+                ocr_text.as_deref(),
+                qr_text.as_deref(),
+                copy_text && !copy_on_finish,
+            );
             let pinned = if pin_on_finish {
                 pending_pin = Some((surf, source_name));
                 true
@@ -347,7 +360,12 @@ fn run_overlay_ui(
     // its exclusive keyboard grab so Niri / Wayland input routing stays completely clean.
     match (outcome, pending_pin) {
         (Ok(mut result), Some((surf, src_name))) => {
-            let pin_res = run_pin_window(surf, src_name.as_deref(), PinViewState::default())?;
+            let pin_res = run_pin_window_with_options(
+                surf,
+                src_name.as_deref(),
+                PinViewState::default(),
+                copy_text,
+            )?;
             result.pinned = true;
             if result.saved_path.is_none() {
                 result.saved_path = pin_res.saved_path;
@@ -369,4 +387,3 @@ fn run_overlay_ui(
         (other, _) => other,
     }
 }
-

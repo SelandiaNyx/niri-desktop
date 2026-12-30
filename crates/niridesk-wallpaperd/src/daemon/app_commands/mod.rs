@@ -2,6 +2,7 @@
 //!
 //! - **Submodules**:
 //!   - `mod.rs`: `DaemonApp` lifecycle, output binding/teardown, and IPC command routing.
+//!   - `standalone.rs`: Global hotplug template and standalone image validation.
 //!   - `media_load.rs`: Media path / `hwdec` / crossfade validation and static/video loading
 //!     (preserves all 4 EGL/`libmpv` `// SAFETY:` proofs).
 //!   - `controls.rs`: Display option clamping (`align_x`/`align_y`/`zoom`) and playback/layer IPC.
@@ -9,12 +10,14 @@
 
 mod controls;
 pub(super) mod media_load;
+mod standalone;
 
 #[cfg(test)]
 mod tests;
 
 use std::collections::HashMap;
-use std::os::fd::RawFd;
+use std::fs::File;
+use std::sync::Arc;
 
 use niridesk_wayland::official::wp_fractional_scale_v1::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use niridesk_wayland::official::wp_viewporter::wp_viewporter::WpViewporter;
@@ -23,22 +26,21 @@ use niridesk_wayland::wlr::zwlr_layer_shell_v1::{
     zwlr_layer_surface_v1::{Anchor, KeyboardInteractivity},
 };
 use tokio::sync::broadcast;
-use wayland_client::QueueHandle;
 use wayland_client::protocol::{wl_compositor, wl_output};
+use wayland_client::{Proxy, QueueHandle};
 
 use super::{DaemonConfig, WaylandOutputState};
 use crate::crossfade::CrossfadeState;
 use crate::fit::{FitDisplayOptions, LAYER_SHELL_NAMESPACE, WallpaperFitMode};
 use crate::ipc::{
-    DaemonStatus, IpcRequest, IpcResponse, LoadRequest, OutputStatus, WallpaperEvent,
-    normalize_output_target,
+    DaemonStatus, IpcRequest, IpcResponse, OutputStatus, WallpaperEvent, normalize_output_target,
 };
 use crate::renderer::EglState;
 
 pub(super) struct DaemonApp {
     pub(super) config: DaemonConfig,
     pub(super) egl: EglState,
-    pub(super) wakeup_write_fd: RawFd,
+    pub(super) wakeup_write: Arc<File>,
     pub(super) event_tx: broadcast::Sender<WallpaperEvent>,
 
     pub(super) compositor: Option<wl_compositor::WlCompositor>,
@@ -47,38 +49,62 @@ pub(super) struct DaemonApp {
     pub(super) viewporter: Option<WpViewporter>,
 
     pub(super) pending_outputs: Vec<(u32, wl_output::WlOutput)>,
+    pub(super) globals_discovered: bool,
     pub(super) outputs: HashMap<u32, WaylandOutputState>,
 
-    /// Last global (`output: None`) load request so hotplugged monitors inherit the wallpaper.
-    pub(super) default_media: Option<LoadRequest>,
+    /// Standalone global media only. A managed owner must confirm new
+    /// monitors before any decoder may reopen the path for them.
+    pub(super) default_media: Option<standalone::Template>,
     pub(super) managed: Option<super::managed::Session>,
     pub(super) pending: Option<super::managed::Pending>,
     pub(super) should_shutdown: bool,
 }
 
+impl WaylandOutputState {
+    /// A first installation can reach EGL swap before another output fails.
+    /// Erase the speculative buffer, then follow the layer-shell remap
+    /// handshake so a later retry waits for a fresh configure.
+    pub(in crate::daemon) fn withdraw_candidate(&mut self) {
+        self.configured = false;
+        self.wl_surface.attach(None, 0, 0);
+        self.wl_surface.commit();
+        self.layer_surface
+            .set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
+        self.layer_surface.set_size(0, 0);
+        self.layer_surface.set_exclusive_zone(-1);
+        self.layer_surface
+            .set_keyboard_interactivity(KeyboardInteractivity::None);
+        self.wl_surface.commit();
+    }
+}
+
 impl DaemonApp {
     pub(super) fn new(
-        config: DaemonConfig,
+        mut config: DaemonConfig,
         egl: EglState,
-        wakeup_write_fd: RawFd,
+        wakeup_write: Arc<File>,
         event_tx: broadcast::Sender<WallpaperEvent>,
     ) -> Self {
-        let default_media = config.initial_wallpaper.clone();
+        let default_media = config
+            .initial_wallpaper
+            .clone()
+            .map(standalone::Template::new);
         Self {
             managed: config
                 .managed_parent
-                .clone()
+                .take()
                 .map(super::managed::Session::new),
             pending: None,
             config,
             egl,
-            wakeup_write_fd,
+            wakeup_write,
             event_tx,
             compositor: None,
             layer_shell: None,
             fractional_manager: None,
             viewporter: None,
             pending_outputs: Vec::new(),
+            globals_discovered: false,
             outputs: HashMap::new(),
             default_media,
             should_shutdown: false,
@@ -134,12 +160,13 @@ impl DaemonApp {
             global_name,
             WaylandOutputState {
                 output_name: format!("output-{global_name}"),
+                named: false,
                 wl_output,
                 wl_surface,
                 layer_surface,
                 viewport,
                 fractional_scale,
-                frame_callback: None,
+                frames: Default::default(),
                 logical_width: 0,
                 logical_height: 0,
                 integer_scale: 1,
@@ -164,7 +191,6 @@ impl DaemonApp {
                 crossfade: CrossfadeState::new(),
                 renderer: None,
                 mpv: None,
-                frame_ready: true,
                 needs_redraw: false,
                 pending_initial_load: has_default,
                 color_sampled_for_current: false,
@@ -176,6 +202,9 @@ impl DaemonApp {
         if self.compositor.is_none() || self.layer_shell.is_none() {
             return;
         }
+        // After the first complete registry roundtrip, an absent optional
+        // viewporter must not leave future hotplug events queued forever.
+        self.globals_discovered = true;
         let queued = std::mem::take(&mut self.pending_outputs);
         for (name, out) in queued {
             self.bind_layer_surface_for_output(name, out, qh);
@@ -184,6 +213,17 @@ impl DaemonApp {
 
     pub(super) fn remove_output(&mut self, global_name: u32) {
         self.cancel_for_output(global_name);
+        self.disarm_audio(global_name);
+        if let Some(index) = self
+            .pending_outputs
+            .iter()
+            .position(|(key, _)| *key == global_name)
+        {
+            let (_, output) = self.pending_outputs.swap_remove(index);
+            if output.version() >= 3 {
+                output.release();
+            }
+        }
         if let Some(mut out) = self.outputs.remove(&global_name) {
             let name = out.output_name.clone();
             out.teardown(&mut self.egl);
@@ -191,6 +231,7 @@ impl DaemonApp {
                 .event_tx
                 .send(WallpaperEvent::OutputRemoved { output: name });
         }
+        self.retire_empty_orphan();
     }
 
     pub(super) fn matching_output_keys(&self, target: Option<&str>) -> Vec<u32> {
@@ -211,7 +252,10 @@ impl DaemonApp {
         req: IpcRequest,
         caller: Option<&niridesk_ipc::renderer::RendererPeer>,
     ) -> IpcResponse {
-        if !self.allow_command(&req, caller) {
+        // The pidfd and a new claim may wake this queue in the same turn.
+        // Retire old media before testing the caller against the new role.
+        self.check_owner_exit();
+        if self.should_shutdown || !self.allow_command(&req, caller) {
             return super::managed::refused();
         }
         match req {
@@ -219,7 +263,7 @@ impl DaemonApp {
                 pid: std::process::id(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
             },
-            IpcRequest::Status => IpcResponse::Status(self.build_status()),
+            IpcRequest::Status => IpcResponse::Status(self.build_status(caller)),
             IpcRequest::Shutdown => {
                 self.should_shutdown = true;
                 let _ = self.event_tx.send(WallpaperEvent::ShuttingDown);
@@ -248,11 +292,21 @@ impl DaemonApp {
         }
     }
 
-    fn build_status(&self) -> DaemonStatus {
+    fn build_status(&self, caller: Option<&niridesk_ipc::renderer::RendererPeer>) -> DaemonStatus {
         let mut outputs: Vec<OutputStatus> = self
             .outputs
-            .values()
-            .map(WaylandOutputState::to_status)
+            .iter()
+            .map(|(&key, output)| {
+                let mut status = self
+                    .installed_status(key, caller)
+                    .unwrap_or_else(|| output.to_status());
+                if self.managed.is_some() && !output.named {
+                    // Keep the generated fallback label for local bookkeeping.
+                    // A managed client must see no selectable identity here.
+                    status.name.clear();
+                }
+                status
+            })
             .collect();
         outputs.sort_by(|a, b| a.name.cmp(&b.name));
         DaemonStatus {

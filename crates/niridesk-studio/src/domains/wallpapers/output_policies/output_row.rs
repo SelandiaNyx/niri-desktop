@@ -118,7 +118,8 @@ pub(super) fn build_single_output_row(out: &NiriOutput, ctx: &OutputRowContext<'
         .map(|(_, lbl, _)| lbl.as_str())
         .collect();
     let str_list = gtk4::StringList::new(&labels);
-    let dropdown = gtk4::DropDown::new(Some(str_list), gtk4::Expression::NONE);
+    let dropdown = gtk4::DropDown::new(Some(str_list.clone()), gtk4::Expression::NONE);
+    dropdown.set_widget_name("wp-display-selection");
     dropdown.add_css_class("nd-user-content");
     dropdown.set_hexpand(true);
     let active_idx = pinned_path
@@ -127,7 +128,14 @@ pub(super) fn build_single_output_row(out: &NiriOutput, ctx: &OutputRowContext<'
                 .iter()
                 .position(|(k, _, _)| k.as_deref() == Some(pk))
         })
-        .unwrap_or(0);
+        .unwrap_or_else(|| {
+            if pinned_path.is_none() { return 0; }
+            // The original source may be on a detached volume. A missing
+            // pin must not appear to be the global default or be deleted
+            // while GTK constructs the dropdown.
+            str_list.append(tr(loc,"已固定的壁纸暂不可用","Pinned wallpaper unavailable"));
+            labels.len()
+        });
     dropdown.set_selected(active_idx as u32);
     set_pointer(&dropdown);
 
@@ -142,8 +150,9 @@ pub(super) fn build_single_output_row(out: &NiriOutput, ctx: &OutputRowContext<'
     set_pointer(&use_sel_btn);
 
     let reset_out_btn = gtk4::Button::with_label(tr(loc, "恢复全局", "Follow Global"));
+    reset_out_btn.set_widget_name("wp-display-reset");
     reset_out_btn.add_css_class("nd-pill-btn");
-    reset_out_btn.set_sensitive(pinned_path.is_some() || fit_override.is_some());
+    reset_out_btn.set_sensitive(ov.is_some_and(|rule| !rule.is_empty()));
     set_pointer(&reset_out_btn);
 
     assign_row.append(&assign_lbl);
@@ -248,12 +257,12 @@ pub(super) fn build_single_output_row(out: &NiriOutput, ctx: &OutputRowContext<'
             } else {
                 persist_dd(out_name_dd.clone(), entry_opt.clone(), key_opt.is_none());
                 coord_dd.toast(if key_opt.is_some() {
-                    tr(loc, "已为该显示器指定独立壁纸。", "Pinned wallpaper to display.")
+                    tr(loc, "已选择独立壁纸，等待应用。", "Wallpaper selected. Apply when ready.")
                 } else {
                     tr(
                         loc,
-                        "已恢复该显示器跟随全局壁纸。",
-                        "Display now follows global wallpaper.",
+                        "已选择跟随全局，等待应用。",
+                        "Global wallpaper selected. Apply when ready.",
                     )
                 });
             }
@@ -283,21 +292,11 @@ pub(super) fn build_single_output_row(out: &NiriOutput, ctx: &OutputRowContext<'
                 .iter()
                 .find(|i| i.canonical_key == key || i.media_path.to_string_lossy() == key)
                 .cloned();
-            let entry = WallpaperSelectionEntry {
-                path: key,
-                mode: if item_opt
-                    .as_ref()
-                    .is_some_and(|i| i.kind == WallpaperKind::Image)
-                {
-                    "preview".to_string()
-                } else {
-                    "live".to_string()
-                },
-                fallback: item_opt
-                    .as_ref()
-                    .and_then(|i| i.effective_preview_image())
-                    .map(|p| p.display().to_string()),
+            let Some(item) = item_opt.filter(|item| matches!(item.kind, WallpaperKind::Image | WallpaperKind::Video)) else {
+                coord_s.toast(tr(loc,"请选择图片或视频。","Select an image or video."));
+                return;
             };
+            let entry = niridesk_sys::wallpaper_engine::selection_entry_for_item(&item);
             sh_s.wp_state
                 .borrow_mut()
                 .set_output_wallpaper(&out_name_s, Some(entry.clone()));
@@ -311,8 +310,8 @@ pub(super) fn build_single_output_row(out: &NiriOutput, ctx: &OutputRowContext<'
                 persist_s(out_name_s.clone(), Some(entry), false);
                 coord_s.toast(tr(
                     loc,
-                    "已将画廊选中的壁纸分配给该显示器。",
-                    "Assigned selected wallpaper to display.",
+                    "已选择画廊壁纸，等待应用。",
+                    "Gallery wallpaper selected. Apply when ready.",
                 ));
             }
             if let Some(slot) = slot_s.upgrade()
@@ -340,8 +339,8 @@ pub(super) fn build_single_output_row(out: &NiriOutput, ctx: &OutputRowContext<'
             }
             coord_r.toast(tr(
                 loc,
-                "已重置该显示器为全局壁纸与全局适配。",
-                "Display reset to follow global wallpaper and fit.",
+                "已选择全局壁纸与适配，等待应用。",
+                "Global wallpaper and fit selected. Apply when ready.",
             ));
             if let Some(slot) = slot_r.upgrade()
                 && let Some(ref f) = *slot.borrow()

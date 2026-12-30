@@ -73,6 +73,73 @@ fn validate_daemon_exec_path(path: &Path) -> Result<(), WallpaperError> {
     Ok(())
 }
 
+/// One sanitization path for mirrored and independently assigned sources.
+pub(super) struct Playback<'a> {
+    pub(super) engine_prefs: &'a WallpaperEnginePrefs,
+    pub(super) audio: &'a WallpaperAudioConfig,
+    pub(super) effective_muted: bool,
+    pub(super) finite_playback: bool,
+    pub(super) target_paused: bool,
+}
+
+impl Playback<'_> {
+    pub(super) fn load(
+        &self,
+        item: &WallpaperItem,
+        output_name: Option<&str>,
+        effective_display: &WallpaperDisplayPrefs,
+        preview: Option<&Path>,
+    ) -> Result<WallpaperdLoadRequest, WallpaperError> {
+        let Self {
+            engine_prefs,
+            audio,
+            effective_muted,
+            finite_playback,
+            target_paused,
+        } = *self;
+        let media_path_str = validate_ipc_path(&item.media_path, "media")?;
+        let fallback_image = match preview {
+            Some(p) => Some(validate_ipc_path(p, "fallback_image")?),
+            None => None,
+        };
+
+        let target_layer = to_wallpaperd_layer(engine_prefs);
+        let hwdec = sanitize_hwdec_pref(engine_prefs);
+        let crossfade_ms = if effective_display
+            .transition
+            .trim()
+            .eq_ignore_ascii_case("none")
+        {
+            0
+        } else {
+            clamp_crossfade_ms(WALLPAPERD_DEFAULT_CROSSFADE_MS)
+        };
+
+        let target_output = normalize_output_target(output_name);
+        let speed = clamp_playback_speed(engine_prefs.speed);
+
+        Ok(WallpaperdLoadRequest {
+            path: media_path_str,
+            output: target_output,
+            fit_mode: Some(to_wallpaperd_fit_mode(effective_display.fit_mode())),
+            align_x: Some(clamp_unit_align(effective_display.clamped_align_x())),
+            align_y: Some(clamp_unit_align(effective_display.clamped_align_y())),
+            zoom: Some(clamp_zoom(effective_display.clamped_zoom())),
+            bg_color: Some(effective_display.sanitized_bg_hex()),
+            blur_backdrop: Some(effective_display.blur_backdrop),
+            finite_playback: Some(finite_playback),
+            paused: Some(target_paused),
+            volume: Some(clamp_volume(audio.volume)),
+            muted: Some(effective_muted),
+            speed: Some(speed),
+            hwdec: Some(hwdec),
+            crossfade_ms: Some(crossfade_ms),
+            layer: Some(target_layer),
+            fallback_image,
+        })
+    }
+}
+
 impl WallpaperdSession {
     pub(crate) async fn ensure_running(
         &mut self,
@@ -184,55 +251,27 @@ impl WallpaperdSession {
         target_paused: bool,
         preview: Option<PathBuf>,
     ) -> Result<ActiveWallpaperdState, WallpaperError> {
-        let media_path_str = validate_ipc_path(&item.media_path, "media")?;
-        let fallback_image = match preview.as_deref() {
-            Some(p) => Some(validate_ipc_path(p, "fallback_image")?),
-            None => None,
-        };
         validate_runtime_socket_path(&self.socket)?;
-
+        let load_req = Playback {
+            engine_prefs,
+            audio,
+            effective_muted,
+            finite_playback,
+            target_paused,
+        }
+        .load(item, output_name, effective_display, preview.as_deref())?;
+        let target_output = load_req.output.clone();
         let target_layer = to_wallpaperd_layer(engine_prefs);
         let hwdec = sanitize_hwdec_pref(engine_prefs);
-        let crossfade_ms = if effective_display
-            .transition
-            .trim()
-            .eq_ignore_ascii_case("none")
-        {
-            0
-        } else {
-            clamp_crossfade_ms(WALLPAPERD_DEFAULT_CROSSFADE_MS)
-        };
-
-        let target_output = normalize_output_target(output_name);
-        let speed = clamp_playback_speed(engine_prefs.speed);
+        let crossfade_ms = load_req.crossfade_ms.unwrap_or_default();
         let effective_mode =
             resolve_effective_fit_mode(effective_display.fit_mode(), item.dimensions, output_dims);
-
-        let load_req = WallpaperdLoadRequest {
-            path: media_path_str,
-            output: target_output.clone(),
-            fit_mode: Some(to_wallpaperd_fit_mode(effective_display.fit_mode())),
-            align_x: Some(clamp_unit_align(effective_display.clamped_align_x())),
-            align_y: Some(clamp_unit_align(effective_display.clamped_align_y())),
-            zoom: Some(clamp_zoom(effective_display.clamped_zoom())),
-            bg_color: Some(effective_display.sanitized_bg_hex()),
-            blur_backdrop: Some(effective_display.blur_backdrop),
-            finite_playback: Some(finite_playback),
-            paused: Some(target_paused),
-            volume: Some(clamp_volume(audio.volume)),
-            muted: Some(effective_muted),
-            speed: Some(speed),
-            hwdec: Some(hwdec.clone()),
-            crossfade_ms: Some(crossfade_ms),
-            layer: Some(target_layer),
-            fallback_image,
-        };
-
-        let pid = self
-            .present_video(target_layer, &hwdec, crossfade_ms, load_req)
+        let (state, binding) = self
+            .present_video(target_layer, &hwdec, crossfade_ms, load_req, None)
             .await?;
         Ok(ActiveWallpaperdState {
-            pid,
+            pid: state.daemon_pid,
+            binding: Some(binding),
             item_key: item.canonical_key.clone(),
             video_path: item.media_path.clone(),
             output_name: target_output,

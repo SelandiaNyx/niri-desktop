@@ -30,11 +30,12 @@ use niridesk_ipc::UiLocale;
 use super::helpers::{format_scene_layer_badge, scene_preview_fallback_notice};
 use crate::domains::wallpapers::WallpaperDomainShared;
 use crate::domains::{DomainCoordinator, build_section_card, set_pointer};
-use crate::runtime::{StudioInitialData, StudioRuntime};
+use crate::runtime::StudioRuntime;
+use crate::domains::wallpapers::WallpaperSeed;
 
 pub(in crate::domains::wallpapers) fn build_scene_engine_card(
     runtime: &StudioRuntime,
-    initial: &StudioInitialData,
+    initial: &WallpaperSeed,
     coord: &DomainCoordinator,
     shared: &WallpaperDomainShared,
     loc: UiLocale,
@@ -80,9 +81,9 @@ pub(in crate::domains::wallpapers) fn build_scene_engine_card(
     scene_body.append(&preview_notice);
 
     let persist_scene_and_sync =
-        persistence::build_scene_persister(runtime, shared, &scene_card, &scene_layer_badge, loc);
+        persistence::build_scene_persister(shared, &scene_layer_badge, loc);
     let persist_audio_debounced =
-        persistence::build_audio_persister(runtime, shared, &scene_card);
+        persistence::build_audio_persister(shared);
 
     let handles = controls::build_scene_engine_controls(
         &scene_body,

@@ -6,13 +6,14 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read};
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::os::unix::process::CommandExt;
 use niridesk_fs::transaction::PrivateStage;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use super::*;
+use crate::child_group::ChildGroup;
+use super::process_utils::drain_stream_tail_bounded;
 use crate::error::CaptureError;
 
 const MOCK_ENCODERS: &str = "\
@@ -432,6 +433,12 @@ fn builds_ffmpeg_args_for_vaapi_nvenc_software_and_audio_modes() {
     assert!(args.windows(2).any(|w| w == ["-vaapi_device", "/dev/dri/renderD128"]));
     assert!(args.windows(2).any(|w| w == ["-pix_fmt", "bgr0"]));
     assert!(args.iter().any(|a| a.contains("amix=inputs=2")));
+    assert!(args.iter().any(|a| a == "-shortest"));
+    assert!(args.iter().any(|a| a == "-n"));
+    assert!(!args.iter().any(|a| a == "-y" || a == "-thread_queue_size"));
+    let anonymous = to_descriptor(&vaapi);
+    assert!(anonymous.ends_with(&["-f", "mp4", "-y", "/proc/self/fd/1"].map(String::from)));
+    assert!(!anonymous.iter().any(|a| a == vaapi.output_path.to_str().unwrap()));
     assert!(args.windows(2).any(|w| w == ["-movflags", "+faststart"]));
     assert!(args.windows(2).any(|w| w == ["-qp", "20"]));
 
@@ -514,36 +521,18 @@ fn drain_stream_tail_bounded_handles_large_zero_exact_eintr_and_errors() {
 
 #[test]
 fn wait_child_bounded_handles_success_failure_and_timeout() {
-    let mut ok_child = Command::new("true")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .expect("spawn true");
-    let status = wait_child_bounded(&mut ok_child, Duration::from_secs(2), "test-true").unwrap();
-    assert!(status.success());
-
-    let mut fail_child = Command::new("false")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .expect("spawn false");
-    let status = wait_child_bounded(&mut fail_child, Duration::from_secs(2), "test-false").unwrap();
-    assert!(!status.success());
-
-    let mut child = Command::new("sleep")
-        .arg("30")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .expect("spawn sleep 30");
+    let spawn = |program: &str, args: &[&str]| {
+        let mut cmd = Command::new(program);
+        cmd.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        ChildGroup::spawn(&mut cmd).unwrap()
+    };
+    let ok = spawn("/usr/bin/true", &[]).finish(Duration::from_secs(2), "test-true").unwrap();
+    assert!(ok.success());
+    let failure = spawn("/usr/bin/false", &[]).finish(Duration::from_secs(2), "test-false").unwrap();
+    assert!(!failure.success());
+    let child = spawn("/usr/bin/sleep", &["30"]);
     let started = Instant::now();
-    let res = wait_child_bounded(&mut child, Duration::from_millis(150), "test-sleep");
+    let res = child.finish(Duration::from_millis(150), "test-sleep");
     assert!(started.elapsed() < Duration::from_secs(2));
     match res {
         Err(CaptureError::CommandFailed(msg)) => assert!(msg.contains("timed out"), "{msg}"),

@@ -502,8 +502,8 @@ fn watcher_shared_state_and_startup_timeout_behave_deterministically_offline() {
         let (shared, items_rx, mut event_rx) = WatcherSharedState::new();
         assert!(shared.registered_ids().await.is_empty());
         assert!(items_rx.borrow().is_empty());
-        assert!(!shared.is_registered_sender("").await);
-        assert!(!shared.is_registered_sender(":1.99").await);
+        assert!(!shared.is_registered_signal("", "/Item").await);
+        assert!(!shared.is_registered_signal(":1.99", "/Item").await);
 
         let sent = SniWatcherEvent::HostRegistered("org.example.OfflineHost".to_string());
         assert_eq!(shared.event_tx.send(sent.clone()).ok(), Some(1));

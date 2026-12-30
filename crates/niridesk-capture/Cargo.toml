@@ -27,8 +27,10 @@ glib = { workspace = true }
 gtk4 = { workspace = true }
 gtk4-layer-shell = { workspace = true }
 libc = { workspace = true }
+# Only portal recording loads the system PipeWire client ABI.
+libloading = "0.8"
 pango = { workspace = true }
-rustix = { workspace = true, features = ["process"] }
+rustix = { workspace = true, features = ["event", "process"] }
 niridesk-design = { workspace = true }
 niridesk-wayland = { workspace = true }
 serde = { workspace = true }

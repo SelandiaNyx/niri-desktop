@@ -80,8 +80,13 @@ pub async fn execute_invocation(invocation: CliInvocation) -> Result<(), CtlErro
                 _ => locale,
             };
             let started = Instant::now();
-            let resp = IpcClient::send_oneshot(&sock, req)
-                .await
+            // Keep the historical toggle on the wire, but wait for the
+            // encoder's real completion. Never retry a timed-out toggle.
+            let resp = if matches!(req, DaemonRequest::ScreenRecordToggle) {
+                IpcClient::send_oneshot_with_timeout(&sock, req, Duration::from_secs(102)).await
+            } else {
+                IpcClient::send_oneshot(&sock, req).await
+            }
                 .map_err(|source| CtlError::Ipc {
                     socket: sock.clone(),
                     source,

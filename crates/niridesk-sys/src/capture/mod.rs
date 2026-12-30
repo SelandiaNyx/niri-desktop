@@ -6,6 +6,7 @@
 //!   - `screenshot.rs` — `niridesk-capture` binary resolution, region/edit/OCR arg builders, JSON
 //!     output parsing, Niri zero-copy screenshot IPC, and detached editor launch.
 //!   - `recorder.rs` — `ScreenRecorderConfig`, `ScreenRecorderController` + graceful `SIGINT` Drop.
+//!   - `recognition.rs` — Single region OCR/code invocation, opt-out checks and bounded receipts.
 //!   - `ocr_and_color.rs` — Offline Tesseract OCR and 24-entry SQLite/JSON color swatch ring.
 //!   - `tests.rs` — Unit tests for args, JSON contracts, OCR fallback, swatch ring & config safety.
 //! - **Explicitly does NOT own**: Compositor/layer-shell UI overlays (`niridesk-capture`) or
@@ -24,6 +25,7 @@ use crate::db::StoreError;
 use crate::niri::NiriError;
 
 mod ocr_and_color;
+mod recognition;
 mod recorder;
 mod screenshot;
 
@@ -36,6 +38,9 @@ pub use self::ocr_and_color::{
     parse_tesseract_list_langs, pick_screen_color_and_store, record_picked_color_swatch,
     resolve_ocr_language_spec, run_png_bytes_ocr, run_screen_ocr,
 };
+pub use self::recognition::{
+    RecognitionMode, RecognitionSupport, ScanError, ScanResult, run_screen_scan,
+};
 pub use self::recorder::{
     RecordCodec, RecordFps, RecordTarget, ScreenRecorderConfig, ScreenRecorderController,
     ScreenRecorderStatus, ScreenRecordingResult, build_native_recorder_args,
@@ -47,6 +52,7 @@ pub use self::screenshot::{
     is_niridesk_capture_available, open_image_in_satty, open_in_satty, parse_niridesk_capture_json,
     resolve_niridesk_capture_binary, trigger_niri_screenshot,
 };
+pub use crate::preference_document::RecordingDocument;
 
 pub(super) const CAPTURE_INTERACTIVE_TIMEOUT: Duration = Duration::from_secs(120);
 pub(super) const CAPTURE_TOOL_TIMEOUT: Duration = Duration::from_secs(15);

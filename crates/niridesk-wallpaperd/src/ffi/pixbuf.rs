@@ -10,6 +10,11 @@ pub struct GdkPixbuf {
 }
 
 #[repr(C)]
+pub struct GdkPixbufLoader {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
 pub struct GError {
     pub domain: u32,
     pub code: c_int,
@@ -18,6 +23,26 @@ pub struct GError {
 
 // SAFETY: Declarations match `gdk-pixbuf-2.0` and `gobject-2.0` C ABI on x86_64 Linux.
 unsafe extern "C" {
+    pub fn gdk_pixbuf_loader_new() -> *mut GdkPixbufLoader;
+    pub fn gdk_pixbuf_loader_set_size(loader: *mut GdkPixbufLoader, width: c_int, height: c_int);
+    pub fn gdk_pixbuf_loader_write(
+        loader: *mut GdkPixbufLoader,
+        bytes: *const c_uchar,
+        count: usize,
+        error: *mut *mut GError,
+    ) -> c_int;
+    pub fn gdk_pixbuf_loader_close(loader: *mut GdkPixbufLoader, error: *mut *mut GError) -> c_int;
+    pub fn gdk_pixbuf_loader_get_pixbuf(loader: *mut GdkPixbufLoader) -> *mut GdkPixbuf;
+    // Typed use of GCallback and GClosureNotify for size-prepared only.
+    #[link_name = "g_signal_connect_data"]
+    pub fn connect_size_prepared(
+        instance: *mut GdkPixbufLoader,
+        signal: *const c_char,
+        handler: unsafe extern "C" fn(*mut GdkPixbufLoader, c_int, c_int, *mut c_void),
+        data: *mut c_void,
+        destroy: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
+        flags: c_int,
+    ) -> std::ffi::c_ulong;
     pub fn gdk_pixbuf_new_from_file(
         filename: *const c_char,
         error: *mut *mut GError,

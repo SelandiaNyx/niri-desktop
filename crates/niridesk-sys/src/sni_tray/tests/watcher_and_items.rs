@@ -14,6 +14,8 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use zbus::{Array, Dict, OwnedVariant, Proxy, Signature, Structure, Variant};
 
+mod owner;
+
 #[test]
 fn parses_all_three_sni_service_registration_conventions() {
     // 1. libappindicator / Electron object-path style
@@ -45,6 +47,28 @@ fn parses_all_three_sni_service_registration_conventions() {
     let a3 = parse_sni_service_registration(":1.99/CustomItem", None).unwrap();
     assert_eq!(a3.bus_name, ":1.99");
     assert_eq!(a3.object_path, "/CustomItem");
+}
+
+#[test]
+fn a_full_length_path_round_trips_only_as_a_pinned_address() {
+    let owner = ":1.99";
+    let path = format!("/{}", "x".repeat(MAX_SERVICE_ADDRESS_BYTES - 1));
+    let item = parse_sni_service_registration(&path, Some(owner)).unwrap();
+    assert_eq!(
+        split_registered_sni_id(&item.registered_id).unwrap(),
+        (owner.to_owned(), path.clone())
+    );
+    assert!(parse_sni_service_registration(&item.registered_id, None).is_err());
+    assert!(parse_sni_service_registration(&format!("{path}x"), Some(owner)).is_err());
+    for invalid in [
+        format!("{owner}{path}x"),
+        format!("org.example.Tray{path}"),
+        format!(":bad name{path}"),
+        format!("{owner}//{}", &path[2..]),
+        format!("{owner}{path}\n"),
+    ] {
+        assert!(split_registered_sni_id(&invalid).is_err());
+    }
 }
 
 struct MockSniItem {
@@ -263,6 +287,13 @@ async fn watcher_item_client_dbusmenu_and_disconnect_pruning_work_on_private_bus
     .expect("NameOwnerChanged auto-prune timeout");
     assert!(unreg_ev.ends_with("/StatusNotifierItem"));
     assert!(watcher.registered_items().await.is_empty());
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        owner::pinned_alias_follows_only_its_original_connection(&watcher, &bus_addr),
+    )
+    .await
+    .expect("private alias checks timed out");
 
     let _ = daemon.kill().await;
 }

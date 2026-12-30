@@ -1,4 +1,4 @@
-//! Versioned video wallpaper handoff. The protocol is a value contract,
+//! Versioned wallpaper handoff. The protocol is a value contract,
 //! independent of transport, process ownership, decoders and Wayland.
 //! A queued load only reserves a generation. Only the matching renderer
 //! may mark it displayed, and only the initiating session may commit it.
@@ -6,6 +6,9 @@
 use serde::{Deserialize, Serialize};
 
 use super::LoadRequest;
+
+mod layout;
+pub use layout::{ManagedAssignment, ManagedOutput};
 
 /// Kept separate from both package versions and the binary shell protocol.
 pub const MANAGED_VERSION: u16 = 1;
@@ -138,14 +141,20 @@ pub enum ManagedRequest {
     Retire {
         expected: ManagedState,
     },
+    InspectOutputs,
+    PrepareBatch {
+        expected: ManagedState,
+        entries: Vec<ManagedAssignment>,
+    },
 }
 
 impl ManagedRequest {
     pub fn expected(&self) -> Option<ManagedState> {
         match self {
-            Self::Inspect => None,
+            Self::Inspect | Self::InspectOutputs => None,
             Self::Claim { expected }
             | Self::Prepare { expected, .. }
+            | Self::PrepareBatch { expected, .. }
             | Self::Commit { expected }
             | Self::Abort { expected }
             | Self::Retire { expected } => Some(*expected),
@@ -156,9 +165,15 @@ impl ManagedRequest {
     /// server-supplied message text. Inspect is a read and has no prediction.
     pub fn reply(&self) -> Option<ManagedState> {
         let change = match self {
-            Self::Inspect => return None,
+            Self::Inspect | Self::InspectOutputs => return None,
             Self::Claim { .. } => ManagedChange::Claim,
             Self::Prepare { .. } => ManagedChange::Begin,
+            Self::PrepareBatch { entries, .. } => {
+                if !ManagedAssignment::valid_batch(entries) {
+                    return None;
+                }
+                ManagedChange::Begin
+            }
             Self::Commit { .. } => ManagedChange::Commit,
             Self::Abort { .. } => ManagedChange::Timeout,
             Self::Retire { .. } => ManagedChange::Retire,

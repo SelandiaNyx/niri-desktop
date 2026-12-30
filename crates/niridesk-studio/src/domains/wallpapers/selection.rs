@@ -6,14 +6,8 @@ use super::WallpaperDomainShared;
 use crate::{domains::DomainCoordinator, runtime::StudioRuntime};
 use gtk4::prelude::*;
 use niridesk_design::tr;
-use niridesk_ipc::{DaemonRequest, IpcClient, UiLocale, WallpaperResult};
-use niridesk_sys::{WallpaperBackendController, WallpaperSelectionEntry, WallpaperStateFile};
-use std::{
-    cell::Cell,
-    path::{Path, PathBuf},
-    rc::Rc,
-    sync::Arc,
-};
+use niridesk_ipc::{DaemonRequest, protocol::WallpaperIntent, UiLocale, WallpaperResult};
+use std::{cell::Cell,rc::Rc};
 
 /// Remains on GTK. A window rebuild drops the pending callback, releasing
 /// the latch even if no valid widget remains to receive the result.
@@ -41,83 +35,6 @@ pub(super) fn begin(
     }
 }
 
-pub(super) async fn request(sock: &Path, call: DaemonRequest) -> WallpaperResult {
-    // Use the client's five-second total limit. Shell's deferred reply can
-    // take up to four seconds even on a fully functioning desktop.
-    match IpcClient::send_oneshot(sock, call.clone()).await {
-        Ok(reply) => WallpaperResult::classify(&call, &reply),
-        Err(_) => WallpaperResult::Unconfirmed,
-    }
-}
-
-pub(super) struct Receipt {
-    pub result: WallpaperResult,
-    choice: Option<WallpaperSelectionEntry>,
-    requested: Option<String>,
-}
-
-pub(super) async fn submit(
-    sock: PathBuf,
-    ctrl: Arc<tokio::sync::Mutex<WallpaperBackendController>>,
-    call: DaemonRequest,
-) -> Receipt {
-    let requested = match &call {
-        DaemonRequest::WallpaperSet { path } => Some(path.clone()),
-        _ => None,
-    };
-    let result = request(&sock, call).await;
-    let choice = if result == WallpaperResult::Accepted {
-        // Read back the actual saved mode and fallback. A Workshop scene may
-        // have resolved to a still preview. Never guess its playback mode.
-        let current = tokio::task::spawn_blocking(|| {
-            WallpaperStateFile::load_from(&WallpaperStateFile::default_path())
-                .ok()
-                .and_then(|s| s.selection)
-        })
-        .await
-        .ok()
-        .flatten();
-        if let Some(entry) = current.as_ref() {
-            ctrl.lock().await.state_mut().selection = Some(entry.clone());
-        }
-        current
-    } else {
-        None
-    };
-    Receipt {
-        result,
-        choice,
-        requested,
-    }
-}
-
-impl Receipt {
-    pub(super) fn publish(self, shared: &WallpaperDomainShared) {
-        if self.result != WallpaperResult::Accepted {
-            return;
-        }
-        let key = self
-            .choice
-            .as_ref()
-            .map(|entry| entry.path.clone())
-            .or(self.requested);
-        let canonical = key.map(|path| {
-            let items = shared.library_items.borrow();
-            items
-                .iter()
-                .find(|item| item.canonical_key == path || item.media_path == Path::new(&path))
-                .map(|item| item.canonical_key.clone())
-                .unwrap_or(path)
-        });
-        *shared.active_applied_key.borrow_mut() = canonical;
-        if self.choice.is_some() {
-            shared.wp_state.borrow_mut().selection = self.choice;
-        }
-        shared.trigger_gallery_refresh();
-        shared.trigger_outputs_refresh();
-    }
-}
-
 pub(super) fn label(result: WallpaperResult, loc: UiLocale) -> &'static str {
     match result {
         WallpaperResult::Accepted => {
@@ -140,6 +57,14 @@ pub(super) fn label(result: WallpaperResult, loc: UiLocale) -> &'static str {
             loc,
             "无法载入所选壁纸。",
             "Could not load the selected wallpaper.",
+        ),
+        WallpaperResult::Independent => tr(
+            loc, "分屏壁纸已暂停轮换。恢复统一壁纸后可继续。",
+            "Rotation is paused. Use one wallpaper across displays to resume.",
+        ),
+        WallpaperResult::Unsaved => tr(
+            loc, "壁纸已切换，但未能保存。请重新载入设置。",
+            "Wallpaper changed but could not be saved. Reload settings.",
         ),
         WallpaperResult::Preferences => tr(
             loc,
@@ -169,31 +94,29 @@ pub(super) fn choose(
     let Some(pending) = begin(shared, coord, loc) else {
         return;
     };
-    button.set_sensitive(false);
+    let intent = match call {
+        DaemonRequest::WallpaperSet { path } => WallpaperIntent::Choose { path },
+        DaemonRequest::WallpaperCycle => WallpaperIntent::Next,
+        _ => return,
+    };
     let button = button.downgrade();
     let status = status.map(|label| label.downgrade());
     let selected = shared.selected_key.borrow().clone();
-    let done = shared.clone();
+    let latest = Rc::downgrade(&shared.selected_key);
     let toast = coord.clone();
-    coord.spawn_scoped(
-        rt,
-        submit(rt.socket_path.clone(), Arc::clone(&rt.wallpaper_ctrl), call),
-        move |receipt| {
-            drop(pending);
-            if let Some(button) = button.upgrade() {
-                button.set_sensitive(true);
-            }
-            let msg = label(receipt.result, loc);
-            receipt.publish(&done);
-            // A user can inspect another tile while the original selection is in flight.
-            if *done.selected_key.borrow() == selected
-                && let Some(label) = status.and_then(|s| s.upgrade())
-            {
-                label.set_text(msg);
-            }
-            toast.toast(msg);
-        },
-    );
+    let generation = coord.generation();
+    shared.choose(intent, Box::new(move |result| {
+        drop(pending);
+        if toast.generation() != generation || button.upgrade().is_none() {
+            return;
+        }
+        let msg = label(result,loc);
+        if latest.upgrade().is_some_and(|key| *key.borrow() == selected)
+            && let Some(label) = status.and_then(|weak|weak.upgrade()) {
+            label.set_text(msg);
+        }
+        toast.toast(msg);
+    }));
 }
 
 #[cfg(test)]
@@ -209,6 +132,8 @@ mod tests {
             Empty,
             Failed,
             Preferences,
+            Independent,
+            Unsaved,
             Unconfirmed,
         ] {
             let zh = label(result, UiLocale::ZhCn);

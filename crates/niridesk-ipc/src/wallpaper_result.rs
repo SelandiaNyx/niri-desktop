@@ -12,6 +12,8 @@ pub enum WallpaperResult {
     Empty,
     Failed,
     Preferences,
+    Unsaved,
+    Independent,
     Unconfirmed,
 }
 
@@ -32,6 +34,8 @@ impl WallpaperResult {
             Self::Empty => "wallpaper_empty",
             Self::Failed => "wallpaper_rejected",
             Self::Preferences => "wallpaper_preferences",
+            Self::Unsaved => "wallpaper_unsaved",
+            Self::Independent => "wallpaper_independent",
             Self::Unconfirmed => "wallpaper_unconfirmed",
         };
         DaemonResponse::Error {
@@ -46,7 +50,7 @@ impl WallpaperResult {
         use DaemonRequest::{WallpaperCycle, WallpaperReloadDisplay, WallpaperSet};
         if !matches!(
             call,
-            WallpaperSet { .. } | WallpaperCycle | WallpaperReloadDisplay
+            WallpaperSet { .. } | WallpaperCycle | WallpaperReloadDisplay | DaemonRequest::WallpaperReviewed { .. }
         ) {
             return Self::Unconfirmed;
         }
@@ -61,6 +65,8 @@ impl WallpaperResult {
                 "wallpaper_empty" => Self::Empty,
                 "wallpaper_rejected" => Self::Failed,
                 "wallpaper_preferences" => Self::Preferences,
+                "wallpaper_unsaved" => Self::Unsaved,
+                "wallpaper_independent" => Self::Independent,
                 _ if *code == ErrorCode::InvalidArgument => Self::Failed,
                 _ => Self::Unconfirmed,
             },
@@ -82,7 +88,7 @@ mod tests {
         let cycle = DaemonRequest::WallpaperCycle;
         let reload = DaemonRequest::WallpaperReloadDisplay;
         for call in [&set, &cycle, &reload] {
-            for failure in [Blocked, Empty, Failed, Preferences, Unconfirmed] {
+            for failure in [Blocked, Empty, Failed, Preferences, Unsaved, Independent, Unconfirmed] {
                 assert_eq!(
                     WallpaperResult::classify(call, &failure.response()),
                     failure

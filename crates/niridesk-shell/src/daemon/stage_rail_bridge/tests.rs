@@ -112,7 +112,7 @@ fn build_stage_rail_state_is_metadata_only_and_handles_text_only_and_overflow_tr
             .push(sample_sni_item(&format!("extra-{i}"), "extra", None));
     }
 
-    let state = build_stage_rail_state(&model);
+    let state = build_stage_rail_state(model.prepare_test_tray());
     assert!(state.rail_visible);
     assert_eq!(state.tray_total_count, (3 + MAX_STAGE_RAIL_TRAY_ITEMS) as u16);
     assert_eq!(state.tray_items.len(), MAX_STAGE_RAIL_TRAY_ITEMS);
@@ -577,7 +577,7 @@ fn build_stage_rail_state_clamps_bounds_truncates_capsules_and_sanitizes_unicode
         })
         .collect();
 
-    let state = build_stage_rail_state(&model);
+    let state = build_stage_rail_state(model.prepare_test_tray());
     assert_eq!(state.volume_pct, 150);
     assert_eq!(state.unread_notifications, 999);
     assert_eq!(state.brightness_pct, Some(100));
@@ -593,7 +593,7 @@ fn build_stage_rail_state_clamps_bounds_truncates_capsules_and_sanitizes_unicode
     assert_eq!(state.tray_items[1].icon_hash, 0);
     // Longer sanitized label (`"ab cd"`, 5 chars) must NOT be misclassified as text-only.
     model.tray_items = vec![sample_sni_item("five", "", Some("ab cd"))];
-    assert_eq!(build_stage_rail_state(&model).tray_items[0].label, "five Title");
+    assert_eq!(build_stage_rail_state(model.prepare_test_tray()).tray_items[0].label, "five Title");
 
     model.brightness_available = false;
     let state_no_br = build_stage_rail_state(&model);

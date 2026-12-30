@@ -1,13 +1,12 @@
-//! Pure copy formatters, display sanitization, backend input validation, and finite float
-//! clamping helpers for `"wallpapers-output-assign"`.
+//! Pure copy formatters, display sanitization, input validation
+//! helpers for `"wallpapers-output-assign"`.
 //!
 //! - **What this file owns**:
 //!   - [`sanitize_assignment_display_text`]: re-exports canonical `sanitize_single_line`, which
 //!     collapses all Unicode whitespace (incl. `\r`/`\n`/`\t`/VT/FF/NEL) before stripping controls
 //!     and the 17 Unicode Bidi/invisible format characters, and trims spaces before `'…'`.
 //!   - [`is_safe_output_name`] and [`is_safe_wallpaper_path`]: rejects empty, whitespace
-//!     (for output names), control, or Bidi-containing strings before forwarding to `wallpaperd`.
-//!   - [`clamp_finite_f64`]: defense-in-depth clamping rejecting `NaN` and infinities.
+//!     (for output names), control, or Bidi-containing strings before staging any draft changes.
 //!   - Single-language toast error formatters for save, sync, and shuffle failures.
 //! - **Explicitly does NOT own**: GTK widget assembly, async persistence, or Niri queries.
 //! - **Safety**: Pure, side-effect-free, zero `unsafe`, zero panicking paths, bounded outputs.
@@ -22,19 +21,19 @@ pub(super) const ASSIGNMENT_ERROR_MAX_CHARS: usize = 240;
 /// Maximum displayed character count (including trailing `'…'`) for log diagnostic tokens.
 pub(super) const ASSIGNMENT_LOG_TOKEN_MAX_CHARS: usize = 96;
 
-/// Validates a Wayland connector name before sending it to `niridesk-wallpaperd`.
+/// Validates a Wayland connector name before presenting a candidate layout.
 ///
 /// Rejects empty strings, any whitespace (leading, trailing, or internal, incl. Unicode spaces,
 /// VT/FF/NEL), control characters (incl. `\0`, `\r`, `\n`), and Unicode Bidi format controls while
 /// permitting normal names such as `DP-1`, `HDMI-A-1`, `eDP-1`, `winit-1`, or `headless-0`.
 pub(super) fn is_safe_output_name(name: &str) -> bool {
-    !name.is_empty()
+    niridesk_ipc::wallpaper::ManagedOutput::concrete_name(name)
         && !name
             .chars()
             .any(|c| c.is_whitespace() || c.is_control() || is_bidi_or_invisible_format(c))
 }
 
-/// Validates a wallpaper filesystem path before sending it to `niridesk-wallpaperd`.
+/// Validates a wallpaper filesystem path before staging a selection.
 ///
 /// Spaces and Unicode filenames remain allowed; only empty strings, control characters (incl.
 /// `\0`, `\r`, `\n`), and Unicode Bidi format controls are rejected.
@@ -43,21 +42,6 @@ pub(super) fn is_safe_wallpaper_path(path: &str) -> bool {
         && !path
             .chars()
             .any(|c| c.is_control() || is_bidi_or_invisible_format(c))
-}
-
-/// Defense-in-depth clamp rejecting `NaN`/infinities and normalizing inverted bounds before
-/// serializing IPC floats.
-pub(super) fn clamp_finite_f64(value: f64, min: f64, max: f64, fallback: f64) -> f64 {
-    let (lo, hi) = if min.is_finite() && max.is_finite() {
-        if min <= max { (min, max) } else { (max, min) }
-    } else {
-        return fallback;
-    };
-    if value.is_finite() {
-        value.clamp(lo, hi)
-    } else {
-        fallback
-    }
 }
 
 pub(super) fn format_save_output_error(err: &str, loc: UiLocale) -> String {

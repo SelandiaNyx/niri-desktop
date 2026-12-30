@@ -13,6 +13,10 @@ pub struct StudioWorkers {
     pub perf_write_lock: Arc<Mutex<()>>,
     pub(crate) package_write_lock: Arc<Mutex<()>>,
     pub notif_write_lock: Arc<Mutex<()>>,
+    // Local recording survives a view or window rebuild. The daemon owns
+    // every remote recording independently of Studio's process lifetime.
+    pub screen_recorder: Arc<Mutex<niridesk_sys::ScreenRecorderController>>,
+    pub(crate) recording_shutdown: tokio::sync::watch::Sender<bool>,
 }
 
 impl StudioWorkers {
@@ -23,7 +27,27 @@ impl StudioWorkers {
             perf_write_lock: Arc::default(),
             package_write_lock: Arc::default(),
             notif_write_lock: Arc::default(),
+            screen_recorder: Arc::default(),
+            recording_shutdown: tokio::sync::watch::channel(false).0,
         }))
+    }
+
+    /// Called after the last application loop has returned. All process and
+    /// file I/O stays on the existing Tokio worker, including a pending stop.
+    /// Do not retain the runtime or any GTK objects in the finishing task.
+    pub(crate) fn finish_recording(&self) -> bool {
+        self.recording_shutdown.send_replace(true);
+        let local = self.screen_recorder.clone();
+        let task = self.tokio_rt.spawn(async move {
+            let mut controller = local.lock().await;
+            controller.stop().await.is_ok()
+        });
+        self.tokio_rt.block_on(async move {
+            matches!(
+                tokio::time::timeout(std::time::Duration::from_secs(26), task).await,
+                Ok(Ok(true))
+            )
+        })
     }
 }
 

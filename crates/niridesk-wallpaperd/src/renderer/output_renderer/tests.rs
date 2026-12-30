@@ -36,6 +36,7 @@ fn dummy_renderer(
         has_prev_frame,
         has_curr_frame,
         static_texture: None,
+        held_texture: None,
     }
 }
 
@@ -608,4 +609,38 @@ fn passes_guard_invalid_images_missing_surfaces_and_failed_make_current() {
         r.present(&mut egl, 0.5, (0.0, 0.0, 0.0), None),
         Err(RenderError::Egl { op: "eglMakeCurrent", .. })
     ));
+}
+
+#[test]
+fn managed_rollback_retains_old_texture_for_later_scale_changes() {
+    let mut egl = synthetic_egl();
+    let mut renderer = dummy_renderer(640, 480, None, None, false, true);
+    let texture = |tex| {
+        Some(StaticTexture {
+            tex,
+            width: 640,
+            height: 480,
+        })
+    };
+    assert!(!renderer.hold_texture(true));
+    renderer.static_texture = texture(1);
+    assert!(renderer.hold_texture(true));
+    renderer.static_texture = texture(2);
+    assert!(!renderer.hold_texture(false));
+    renderer.finish_texture(&mut egl, false);
+    assert_eq!(renderer.static_texture.as_ref().map(|v| v.tex), Some(1));
+    // No EGL context is available here. Preserve the other handle for
+    // teardown and refuse another reservation until it is released.
+    assert_eq!(renderer.held_texture.as_ref().map(|v| v.tex), Some(2));
+    assert!(!renderer.hold_texture(true));
+    renderer.held_texture = None;
+    assert!(renderer.hold_texture(true));
+    renderer.static_texture = texture(3);
+    renderer.finish_texture(&mut egl, true);
+    assert_eq!(renderer.static_texture.as_ref().map(|v| v.tex), Some(3));
+    assert_eq!(renderer.held_texture.as_ref().map(|v| v.tex), Some(1));
+    assert!(!renderer.can_present_image(&egl, 640, 480));
+    assert!(!renderer.pass_succeeded(&mut egl));
+    renderer.discard_uninstalled_frame();
+    assert!(!renderer.has_curr_frame() && !renderer.has_prev_frame());
 }

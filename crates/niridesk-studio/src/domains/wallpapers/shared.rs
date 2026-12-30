@@ -19,7 +19,7 @@ use niridesk_sys::{WallpaperBackendsInstalled, WallpaperItem, WallpaperStateFile
 
 use super::helpers::resolve_primary_output_info;
 use crate::domains::SubtabSwitchFn;
-use crate::runtime::StudioInitialData;
+use crate::domains::wallpapers::WallpaperSeed;
 
 pub(super) const MAX_THUMB_CACHE: usize = 96;
 
@@ -77,6 +77,7 @@ pub(super) type VoidHookSlot = Rc<RefCell<Option<VoidListener>>>;
 #[derive(Clone)]
 pub(super) struct WallpaperDomainShared {
     pub library_items: Rc<RefCell<Vec<WallpaperItem>>>,
+    pub(super) editor: Rc<super::Editor>,
     pub wp_state: Rc<RefCell<WallpaperStateFile>>,
     pub selected_key: Rc<RefCell<Option<String>>>,
     pub(super) selecting: Rc<Cell<bool>>,
@@ -97,7 +98,9 @@ pub(super) struct WallpaperDomainShared {
 
 impl WallpaperDomainShared {
     pub(super) fn new(
-        initial: &StudioInitialData,
+        initial: &WallpaperSeed,
+        editor: Rc<super::Editor>,
+        draft: Rc<RefCell<WallpaperStateFile>>,
         hero_badge: gtk4::Label,
         switch_subtab: SubtabSwitchFn,
     ) -> Self {
@@ -122,7 +125,8 @@ impl WallpaperDomainShared {
 
         Self {
             library_items: Rc::new(RefCell::new(initial.wallpaper_library.items.clone())),
-            wp_state: Rc::new(RefCell::new(initial.wallpaper_state.clone())),
+            editor,
+            wp_state: draft,
             selected_key: Rc::new(RefCell::new(initial_sel)),
             selecting: Rc::new(Cell::new(false)),
             active_applied_key: Rc::new(RefCell::new(
@@ -145,6 +149,18 @@ impl WallpaperDomainShared {
             gallery_refresh_hook: Rc::new(RefCell::new(None)),
             outputs_refresh_hook: Rc::new(RefCell::new(None)),
         }
+    }
+
+    /// Invalidate every cross-card subscription before removing widgets.
+    /// Some callbacks close over other signals and can otherwise retain
+    /// both views across undo or a locale change.
+    pub(super) fn disconnect(&self) {
+        self.selection_listeners.borrow_mut().clear();
+        self.display_fit_listeners.borrow_mut().clear();
+        self.playlist_listeners.borrow_mut().clear();
+        self.audio_listeners.borrow_mut().clear();
+        self.gallery_refresh_hook.borrow_mut().take();
+        self.outputs_refresh_hook.borrow_mut().take();
     }
 
     pub fn on_selection_changed(&self, cb: VoidListener) {
@@ -217,4 +233,11 @@ impl WallpaperDomainShared {
             cb();
         }
     }
+}
+
+/// Takes any pending value from `slot` without holding the `RefCell` borrow across drop/removal.
+pub(super) fn take_slot<T>(slot: &RefCell<Option<T>>) -> Option<T> {
+    slot.try_borrow_mut()
+        .ok()
+        .and_then(|mut pending| pending.take())
 }

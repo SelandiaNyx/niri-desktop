@@ -5,6 +5,17 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Capture and recording
+
+- Choose a window through the system picker. Accept only the authorized stream and stop on revocation. Screen capture stays on the selected output.
+- Save and undo recording settings independently of starting a session. Check the actual session before stopping it and verify the finalized video before reporting success. Keep existing files intact.
+- Test hardware encoding on blank frames and use a compatible software encoder when needed. Localize the capture CLI, bound recognition tools and hide Wi-Fi credentials in normal terminal output.
+- Recognize text, QR codes or both from one selection. Studio shows the result first. Enable automatic copying per panel or copy each result separately. The CLI supports `--no-copy-text`.
+
+### System tray
+
+- Bind actions and delayed menus to a live icon and its original surface. Handle long object paths, same-process registrations on separate connections, owner changes and multiple names for one object.
+
 ### Display configuration
 
 - Place the rail on a selected display, all displays or the focused display. An unavailable display keeps its saved preference. Studio reports fallback and unconfirmed changes.
@@ -14,6 +25,9 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 - Migrate only recognized legacy render blocks at session startup. Keep recoverable originals and leave other desktop settings alone if a conflict blocks the update.
 
 ### Desktop background
+
+- Review independent image and video assignments in Studio. Keep offline displays, check the connected set before applying, and offer reload and undo. Preserve unrelated edits when saving preferences.
+- Keep the last frame and release audio when the controlling process exits. Preserve the frame aspect ratio on resize until the next confirmed handoff.
 
 - Shell tests now retire the application windows they created before starting the next test. Earlier panels could block frame callbacks on a second display during a full test run.
 

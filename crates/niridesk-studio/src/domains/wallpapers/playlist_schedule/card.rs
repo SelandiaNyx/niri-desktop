@@ -6,29 +6,29 @@
 //!   (`helpers.rs`).
 
 use std::rc::Rc;
-use std::sync::Arc;
-use std::time::Duration;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
-use niridesk_ipc::{DaemonRequest, IpcClient, UiLocale};
+use niridesk_ipc::UiLocale;
+use crate::domains::wallpapers::Change;
 use niridesk_sys::{PlaylistInterval, PlaylistOrder, PlaylistTrigger};
 
 use crate::domains::{
     DomainCoordinator, build_group_label, build_list, build_list_row, build_section_card,
     build_segmented, make_pill_button, set_pointer,
 };
-use crate::runtime::{StudioInitialData, StudioRuntime};
+use crate::runtime::StudioRuntime;
+use crate::domains::wallpapers::WallpaperSeed;
 
 use super::super::{WallpaperDomainShared, sync_audio_mute_visual};
 use super::RotationOption;
 use super::card_actions::{PlaylistActionRefs, wire_playlist_card_actions};
 use super::helpers::{format_finish_fallback_hint, sync_playlist_badges};
-use super::queue_list::{build_queue_list_rebuilder, sanitize_queue_display_text};
+use super::queue_list::build_queue_list_rebuilder;
 
 pub(in crate::domains::wallpapers) fn build_playlist_schedule_card(
     runtime: &StudioRuntime,
-    initial: &StudioInitialData,
+    initial: &WallpaperSeed,
     coord: &DomainCoordinator,
     shared: &WallpaperDomainShared,
     loc: UiLocale,
@@ -144,7 +144,6 @@ pub(in crate::domains::wallpapers) fn build_playlist_schedule_card(
         let shuf_sw = shuffle_switch.clone();
         let anti_sw = anti_repeat_switch.clone();
         let clr_btn = pl_clear_btn.clone();
-        let coord_o = coord.clone();
 
         Rc::new(move || {
             let pl_snap = sh.wp_state.borrow().playlist.clone();
@@ -169,41 +168,7 @@ pub(in crate::domains::wallpapers) fn build_playlist_schedule_card(
             if rt.read_only_mode {
                 return;
             }
-            let ctrl = Arc::clone(&rt.wallpaper_ctrl);
-            let sock = rt.socket_path.clone();
-            let coord_p = coord_o.clone();
-            coord_o.spawn_scoped(
-                &rt,
-                async move {
-                    let save_res = {
-                        let mut guard = ctrl.lock().await;
-                        guard.state_mut().playlist = pl_snap;
-                        guard.save_state().map_err(|e| e.to_string())
-                    };
-                    save_res?;
-                    if let Err(err) = tokio::time::timeout(
-                        Duration::from_millis(800),
-                        IpcClient::send_oneshot(&sock, DaemonRequest::WallpaperReloadDisplay),
-                    )
-                    .await
-                    .map_err(|_| "timeout".to_string())
-                    .and_then(|r| r.map_err(|e| e.to_string()))
-                    {
-                        tracing::debug!(%err, "WallpaperReloadDisplay IPC after playlist save failed");
-                    }
-                    Ok::<_, String>(())
-                },
-                move |res| {
-                    if let Err(err) = res {
-                        let safe = sanitize_queue_display_text(&err, 240);
-                        let msg = match loc {
-                            UiLocale::ZhCn => format!("保存播放列表失败：{safe}"),
-                            UiLocale::EnUs => format!("Failed saving playlist: {safe}"),
-                        };
-                        coord_p.toast(&msg);
-                    }
-                },
-            );
+            sh.changed(Change::Live);
         })
     };
 

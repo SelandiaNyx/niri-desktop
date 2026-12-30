@@ -18,7 +18,9 @@ use rustix::io::Errno;
 
 mod publish;
 mod stage;
+mod stream;
 pub use stage::PrivateStage;
+pub use stream::{PendingStream, StreamIdentity};
 #[cfg(test)]
 mod tests;
 

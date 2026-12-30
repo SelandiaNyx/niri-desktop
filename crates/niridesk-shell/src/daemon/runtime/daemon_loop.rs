@@ -272,6 +272,10 @@ pub fn run_shell_daemon(args: ShellCliArgs) -> Result<(), String> {
     rt.block_on(async {
         ipc_handle.shutdown().await;
     });
+    // Only a real in-flight recording may extend the desktop's usual
+    // shutdown deadline. Ask before Shutdown so no new launch can slip in.
+    let (record_tx, record_rx) = oneshot::channel();
+    let _ = backend_for_shutdown.cmd_tx.send(BackendCommand::PrepareRecordingShutdown(record_tx));
     let (ack_tx, ack_rx) = oneshot::channel();
     if backend_for_shutdown
         .cmd_tx
@@ -279,9 +283,12 @@ pub fn run_shell_daemon(args: ShellCliArgs) -> Result<(), String> {
         .is_ok()
     {
         rt.block_on(async {
-            if tokio::time::timeout(Duration::from_millis(BACKEND_SHUTDOWN_TIMEOUT_MS), ack_rx)
-                .await
-                .is_err()
+            let normal = tokio::time::Instant::now() + Duration::from_millis(BACKEND_SHUTDOWN_TIMEOUT_MS);
+            let deadline = match tokio::time::timeout_at(normal, record_rx).await {
+                Ok(Ok(true)) => tokio::time::Instant::now() + Duration::from_secs(25),
+                _ => normal,
+            };
+            if tokio::time::timeout_at(deadline, ack_rx).await.is_err()
             {
                 tracing::warn!("backend hub shutdown acknowledgement timed out");
             }

@@ -32,6 +32,7 @@ mod network;
 mod net_bt_media;
 mod notif_relay;
 mod startup;
+mod tray_menu;
 mod tray_power_polkit;
 
 #[cfg(test)]

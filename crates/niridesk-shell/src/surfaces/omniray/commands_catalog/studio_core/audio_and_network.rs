@@ -79,11 +79,11 @@ pub(super) const ENTRIES_AUDIO_AND_NETWORK: &[StudioSettingEntry] = &[
         tab: StudioTab::AudioCapture,
         card_id: "capture-ocr-swatches",
         icon_name: "color-select-symbolic",
-        title_zh: "离线屏幕识字 OCR 与 24 色取色盘",
-        title_en: "Offline Screen OCR & Color Swatches",
-        subtitle_zh: "触发离线中英文 OCR 识字并复制最近 24 个屏幕取色历史",
-        subtitle_en: "Run offline OCR capture and copy from 24 recent screen color swatches",
-        keywords: "ocr color picker swatch hex rgb oklch 识字 取色 色板",
+        title_zh: "屏幕识字、扫码与取色",
+        title_en: "Screen OCR, Codes & Colors",
+        subtitle_zh: "识别文字和条码，可选自动复制，查看最近 24 个取色记录",
+        subtitle_en: "Read text and codes, choose automatic copying and browse 24 recent colors",
+        keywords: "ocr color picker swatch hex rgb oklch 识字 取色 色板 qr barcode zbar 自动复制 二维码 条形码 扫码",
     },
     // Domain 5: Network & Remote (7 cards)
     StudioSettingEntry {

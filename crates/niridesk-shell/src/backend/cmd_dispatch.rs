@@ -151,13 +151,20 @@ pub(super) async fn dispatch_backend_command(
             rt.studio.open_welcome(rt.telemetry.has_studio_window());
         }
         BackendCommand::CloseStudio => rt.studio.close(),
+        BackendCommand::WallpaperReviewed { revision, intent, reply } => {
+            if rt.ephemeral || reply.is_closed() { return None; }
+            rt.telemetry.refresh_wallpaper_outputs().await;
+            rt.telemetry.reload_performance_policy();
+            let env = rt.telemetry.wallpaper_env(rt.audio_disp.audio(), rt.audio_disp.latest_snap());
+            rt.wallpaper.reviewed(revision, intent, reply, &env).await;
+        }
         BackendCommand::WallpaperSelect { choice, request, reply } => {
             let env = rt.telemetry.wallpaper_env(rt.audio_disp.audio(), rt.audio_disp.latest_snap());
             rt.wallpaper.select(choice, request, reply, &env).await;
         }
         BackendCommand::WallpaperReloadDisplay { reply } => {
             if !rt.ephemeral && !reply.as_ref().is_some_and(oneshot::Sender::is_closed) {
-                rt.telemetry.refresh_outputs_non_empty().await;
+                rt.telemetry.refresh_wallpaper_outputs().await;
                 rt.telemetry.reload_performance_policy();
                 let env = rt.telemetry.wallpaper_env(rt.audio_disp.audio(), rt.audio_disp.latest_snap());
                 let result = rt.wallpaper.reload_display(&env).await;
@@ -188,7 +195,15 @@ pub(super) async fn dispatch_backend_command(
                 .upload_stage_tray_icon(icon_hash, width, height, rgba_b64)
                 .await;
         }
-        BackendCommand::ToggleScreenRecord => rt.screen_recorder.toggle().await,
+        BackendCommand::ToggleScreenRecord => {
+            rt.screen_recorder.dispatch(niridesk_ipc::DaemonRequest::ScreenRecordToggle, None);
+        }
+        BackendCommand::RecordingCall { request, reply } => {
+            rt.screen_recorder.dispatch(*request, Some(reply));
+        }
+        BackendCommand::PrepareRecordingShutdown(reply) => {
+            let _ = reply.send(rt.screen_recorder.begin_shutdown());
+        }
         BackendCommand::RunScreenOcr {
             preferred_lang,
             delay_ms,

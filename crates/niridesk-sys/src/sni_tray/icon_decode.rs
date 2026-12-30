@@ -246,6 +246,19 @@ pub fn parse_sni_service_registration(
 
 /// Split an entry from `RegisteredStatusNotifierItems` into `(bus_name, object_path)`.
 pub fn split_registered_sni_id(registered_id: &str) -> Result<(String, String), SniError> {
+    // Object-path registration accepts a full-length path. The watcher then
+    // prefixes the exporter's unique name, so a canonical ID may exceed the
+    // inbound message limit. Validate both fields without widening registration.
+    if registered_id.len() > MAX_SERVICE_ADDRESS_BYTES
+        && registered_id.len() <= 2 * MAX_SERVICE_ADDRESS_BYTES
+        && registered_id.starts_with(':')
+        && let Some(slash) = registered_id.find('/')
+    {
+        let (name, path) = registered_id.split_at(slash);
+        if validate_dbus_target(name, path) {
+            return Ok((name.to_owned(), path.to_owned()));
+        }
+    }
     let addr = parse_sni_service_registration(registered_id, None)?;
     Ok((addr.bus_name, addr.object_path))
 }

@@ -26,7 +26,7 @@ impl WallpaperBackendController {
         let target_paused = self.screen_locked
             || self.state.manual_paused
             || !self.state.auto_pause_reasons.is_empty();
-        let finite_playback = self.state.playlist.is_finite_playback();
+        let finite_playback = super::RuntimeLayout::finite_source(&self.state, output_name);
         let engine_prefs = self.state.engine.clone();
         let audio_prefs = self.state.audio.clone();
 
@@ -269,6 +269,15 @@ impl WallpaperBackendController {
         })
     }
 
+    /// Undoing a first selection may restore a document with no wallpaper.
+    /// Only release a verified owned renderer. The Shell provides its
+    /// procedural background and never guesses a fallback media path.
+    pub async fn apply_default_backdrop(&mut self) -> Result<(), WallpaperError> {
+        self.handoff_to_gtk().await?;
+        self.state.selection = None;
+        Ok(())
+    }
+
     /// A selected GTK image has already passed the client preparation gate.
     /// An intentional procedural backdrop does not need an image file.
     async fn handoff_to_gtk(&mut self) -> Result<(), WallpaperError> {
@@ -289,7 +298,8 @@ impl WallpaperBackendController {
             let display = self
                 .state
                 .effective_display_for_output(Some(&item_key), output_name.as_deref());
-            let finite_playback = self.state.playlist.is_finite_playback();
+            let finite_playback =
+                super::RuntimeLayout::finite_source(&self.state, output_name.as_deref());
             let effective_mute = self.effective_muted_for_live_display();
             self.effective_muted = effective_mute;
             let engine_prefs = self.state.engine.clone();

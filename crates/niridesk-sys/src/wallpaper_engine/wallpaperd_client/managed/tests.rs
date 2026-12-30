@@ -2,6 +2,8 @@
 //! displays. The actor controls when to acknowledge a load, drop the commit
 //! reply, or change the output set. It never opens a media path.
 
+mod batch;
+
 use niridesk_ipc::wallpaper::{
     DaemonStatus, IpcRequest, IpcResponse, LoadRequest, ManagedChange, MediaKind, OutputStatus,
     WallpaperFitMode, WallpaperLayer, bind_private_socket, run_ipc_server,
@@ -132,6 +134,9 @@ async fn switch(case: Case) -> (Result<u32, WallpaperError>, Counts) {
                     let reply = request.reply().unwrap_or(state);
                     match request {
                         ManagedRequest::Inspect => {}
+                        ManagedRequest::InspectOutputs | ManagedRequest::PrepareBatch { .. } => {
+                            panic!("single source must not require batch support")
+                        }
                         ManagedRequest::Claim { .. } => state = reply,
                         ManagedRequest::Prepare { targets, .. } => {
                             counts.prepared += 1;
@@ -185,8 +190,15 @@ async fn switch(case: Case) -> (Result<u32, WallpaperError>, Counts) {
     session.set_socket_path(&path);
     session.set_binary_override(Some(None));
     let result = session
-        .present_video(WallpaperLayer::Background, "no", 0, LoadRequest::new(VIDEO))
-        .await;
+        .present_video(
+            WallpaperLayer::Background,
+            "no",
+            0,
+            LoadRequest::new(VIDEO),
+            None,
+        )
+        .await
+        .map(|(state, _)| state.daemon_pid);
     session.reset_events();
     stop.send(true).unwrap();
     server.await.unwrap();

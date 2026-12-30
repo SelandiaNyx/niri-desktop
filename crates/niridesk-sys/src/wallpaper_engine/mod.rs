@@ -48,11 +48,11 @@ pub use stage_client::{
     StageResponse, StageRole, StageSubscriber, StageWallpaperFitMode, decode_rgba_base64,
     default_stage_socket_path, encode_rgba_base64, is_stage_supported_image,
 };
-pub use wallpaperd_client::{
-    WallpaperdClient, WallpaperdEvent, WallpaperdFitMode, WallpaperdLayer,
-    WallpaperdLoadRequest, WallpaperdSetFitModeRequest, WallpaperdSubscriber,
-};
 use thiserror::Error;
+pub use wallpaperd_client::{
+    OutputChange, OutputRefresh, WallpaperdClient, WallpaperdEvent, WallpaperdFitMode,
+    WallpaperdLayer, WallpaperdLoadRequest, WallpaperdSetFitModeRequest, WallpaperdSubscriber,
+};
 
 pub const STEAM_WORKSHOP_WALLPAPER_ENGINE_APP_ID: &str = "431960";
 pub(crate) const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "svg", "gif"];
@@ -68,6 +68,12 @@ pub enum WallpaperError {
 
     #[error("invalid wallpaper configuration: {0}")]
     InvalidConfig(String),
+
+    /// Only a newly spawned, still unclaimed renderer can report this.
+    /// Its Wayland registry has not yet converged with the Niri snapshot.
+    /// No Prepare has been sent, so waiting for a new observation is safe.
+    #[error("display enumeration has not settled")]
+    OutputTopologyPending,
 
     #[error("another wallpaper instance is using the background")]
     RendererBusy,
@@ -128,6 +134,7 @@ pub(crate) fn command_in_path(bin: &str) -> bool {
     })
 }
 
+#[cfg(test)]
 pub(crate) fn atomic_write_private(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
     crate::fs_safe::atomic_write_bytes_strict(target, bytes, 0o600, false)
 }
@@ -170,7 +177,10 @@ pub(crate) fn is_process_alive(pid: u32) -> bool {
     std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
-pub use controller::{WallpaperBackendController, WallpaperPauseState, WallpaperRenderAction};
+pub use controller::{
+    RuntimeLayout, RuntimeOutput, WallpaperBackendController, WallpaperPauseState,
+    WallpaperRenderAction,
+};
 pub use policies::{
     PlaylistInterval, PlaylistOrder, PlaylistTrigger, WallpaperLibraryFilter,
     compute_output_occlusion, filter_wallpaper_items, is_wallpaper_sink_input,
@@ -179,10 +189,10 @@ pub use policies::{
 pub use scanner::{
     AspectCategory, WallpaperBackendsInstalled, WallpaperItem, WallpaperKind,
     WallpaperLibrarySnapshot, WallpaperResolution, WallpaperSource, WallpaperToolchain,
-    deduplicate_local_wallpapers_dir, default_local_wallpapers_dir,
-    describe_standalone_media_file, discover_steam_libraries, find_local_wallpaper_duplicates,
-    import_file_to_local_wallpapers_dir, parse_vdf_library_paths, parse_workshop_project_dir,
-    scan_wallpaper_library, scan_wallpaper_roots_isolated,
+    deduplicate_local_wallpapers_dir, default_local_wallpapers_dir, describe_standalone_media_file,
+    discover_steam_libraries, find_local_wallpaper_duplicates, import_file_to_local_wallpapers_dir,
+    parse_vdf_library_paths, parse_workshop_project_dir, scan_wallpaper_library,
+    scan_wallpaper_roots_isolated,
 };
 pub use scene_props::{
     ScenePropertyDef, ScenePropertyKind, ScenePropertyOption, parse_scene_properties,
@@ -192,8 +202,8 @@ pub use shuffle_bag::{
     selection_entry_for_item, sync_active_wallpaper_to_all_outputs,
 };
 pub use state::{
-    WallpaperAudioConfig, WallpaperDisplayPrefs, WallpaperEnginePrefs, WallpaperFitMode,
-    WallpaperOutputOverride, WallpaperPlaylistConfig, WallpaperPlaylistEntry,
+    WallpaperAudioConfig, WallpaperDisplayPrefs, WallpaperDocument, WallpaperEnginePrefs,
+    WallpaperFitMode, WallpaperOutputOverride, WallpaperPlaylistConfig, WallpaperPlaylistEntry,
     WallpaperRatingFilter, WallpaperSelectionEntry, WallpaperStateFile,
     compute_wallpaper_draw_rect, resolve_effective_fit_mode,
 };

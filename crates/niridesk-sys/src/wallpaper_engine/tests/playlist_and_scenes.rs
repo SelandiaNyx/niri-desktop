@@ -1,5 +1,5 @@
 //! Unit tests for pure-native wallpaper controller orchestration, gaming occlusion pause,
-//! curated playlist queueing/anti-repeat/fallback, Workshop static preview fallback, and
+//! curated playlist boundaries and anti-repeat, Workshop static preview fallback, and
 //! zero-hardcode DRM connector detection.
 
 use std::fs;
@@ -65,7 +65,7 @@ fn screen_lock_and_gaming_smart_mute_invariants_survive_live_updates() {
 }
 
 #[test]
-fn curated_playlist_queue_toggle_order_anti_repeat_and_fallback() {
+fn curated_playlist_queue_toggle_order_anti_repeat_and_explicit_clear() {
     let items: Vec<WallpaperItem> = (0..5)
         .map(|i| {
             let p = PathBuf::from(format!("/tmp/curated-{i}.png"));
@@ -87,7 +87,7 @@ fn curated_playlist_queue_toggle_order_anti_repeat_and_fallback() {
     assert!(!state.is_in_playlist("/tmp/curated-3.png"));
 
     assert!(state.toggle_playlist_item("/tmp/curated-3.png", "preview"));
-    assert!(state.toggle_playlist_item("/tmp/curated-1.png", "live"));
+    assert!(state.toggle_playlist_item("/tmp/curated-1.png", "preview"));
     assert!(state.toggle_playlist_item("/tmp/curated-4.png", "preview"));
     state.playlist.enabled = true;
     state.playlist.order = "sequential".to_string();
@@ -147,8 +147,128 @@ fn curated_playlist_queue_toggle_order_anti_repeat_and_fallback() {
         path: "/tmp/nonexistent-item.png".into(),
         mode: "preview".into(),
     }];
-    let fallback = ctrl.select_next_wallpaper(&items, &filter).unwrap();
-    assert_eq!(fallback.canonical_key, "/tmp/curated-0.png");
+    assert!(ctrl.select_next_wallpaper(&items, &filter).is_none());
+    ctrl.state.playlist.items.clear();
+    let unrestricted = ctrl.select_next_wallpaper(&items, &filter).unwrap();
+    assert_eq!(unrestricted.canonical_key, "/tmp/curated-0.png");
+}
+
+#[test]
+fn curated_entries_require_unambiguous_visible_media_and_matching_modes() {
+    let path = PathBuf::from("/virtual/clip.mp4");
+    let mut movie = make_test_item("clip", WallpaperKind::Video, &path, None);
+    movie.canonical_key = "/virtual/project".to_owned();
+    let other = make_test_item("other", WallpaperKind::Image, &path, None);
+    let filter = WallpaperLibraryFilter::default();
+    let mut controller = WallpaperBackendController::new(
+        PathBuf::from("/virtual/unused.json"),
+        WallpaperStateFile::default(),
+    );
+    let entry = |path: &str, mode: &str| WallpaperPlaylistEntry {
+        path: path.to_owned(),
+        mode: mode.to_owned(),
+    };
+    let alias = entry("/virtual/clip.mp4", "video");
+    controller.state.playlist.items = vec![alias.clone()];
+    let only_movie = std::slice::from_ref(&movie);
+    assert_eq!(
+        controller.select_next_wallpaper(only_movie, &filter),
+        Some(&movie)
+    );
+    let only_video = WallpaperLibraryFilter {
+        kind: Some(WallpaperKind::Video),
+        ..Default::default()
+    };
+    for library in [
+        [movie.clone(), other.clone()],
+        [other.clone(), movie.clone()],
+    ] {
+        assert!(
+            controller
+                .select_next_wallpaper(&library, &filter)
+                .is_none()
+        );
+        assert!(
+            controller
+                .select_next_wallpaper(&library, &only_video)
+                .is_none()
+        );
+    }
+
+    // A second alias cannot turn a still-preview choice into a video.
+    controller
+        .state
+        .playlist
+        .items
+        .push(entry(&movie.canonical_key, "preview"));
+    assert!(
+        controller
+            .select_next_wallpaper(only_movie, &filter)
+            .is_none()
+    );
+    controller.state.playlist.items.reverse();
+    assert!(
+        controller
+            .select_next_wallpaper(only_movie, &filter)
+            .is_none()
+    );
+    for invalid in ["preview", "image", "unknown", ""] {
+        controller.state.playlist.items = vec![entry(&movie.canonical_key, invalid)];
+        assert!(
+            controller
+                .select_next_wallpaper(only_movie, &filter)
+                .is_none()
+        );
+    }
+    controller.state.playlist.items = vec![alias];
+    let mut hidden = movie.clone();
+    hidden.source = WallpaperSource::SteamWorkshop;
+    hidden.content_rating = "Mature".into();
+    controller.state.rating_filter.mature = false;
+    let unrelated = make_test_item(
+        "local",
+        WallpaperKind::Image,
+        &PathBuf::from("/virtual/other.png"),
+        None,
+    );
+    assert!(
+        controller
+            .select_next_wallpaper(&[hidden, unrelated], &filter)
+            .is_none()
+    );
+
+    let bad = PathBuf::from(std::ffi::OsStr::from_bytes(b"/virtual/bad_\xff.mp4"));
+    let ambiguous = make_test_item("bad", WallpaperKind::Video, &bad, None);
+    controller.state.playlist.items = vec![entry(&ambiguous.canonical_key, "live")];
+    assert!(
+        controller
+            .select_next_wallpaper(&[ambiguous], &filter)
+            .is_none()
+    );
+}
+
+#[test]
+fn legacy_project_queue_entries_remain_static_and_need_a_preview() {
+    let path = PathBuf::from("/virtual/scene");
+    let preview = PathBuf::from("/virtual/scene/preview.png");
+    let mut state = WallpaperStateFile::default();
+    state.toggle_playlist_item("/virtual/scene", "live");
+    let mut controller =
+        WallpaperBackendController::new(PathBuf::from("/virtual/unused.json"), state);
+    let filter = WallpaperLibraryFilter::default();
+    for kind in [WallpaperKind::Scene, WallpaperKind::Web] {
+        let mut item = make_test_item("sample", kind, &path, None);
+        assert!(
+            controller
+                .select_next_wallpaper(std::slice::from_ref(&item), &filter)
+                .is_none()
+        );
+        item.preview_path = Some(preview.clone());
+        assert_eq!(
+            controller.select_next_wallpaper(std::slice::from_ref(&item), &filter),
+            Some(&item)
+        );
+    }
 }
 
 #[test]

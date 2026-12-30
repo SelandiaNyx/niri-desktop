@@ -258,7 +258,6 @@ impl ShellCoordinator {
             stage_tooltip_disabled: stage_rail_bridge::stage_tooltip_disabled_from_env(),
             stage_rail_dirty: false,
             last_stage_rail_state: None,
-            last_stage_tray_anchor: None,
             residence_policy: initial_residence,
             eco_idle_trim_timer: None,
             startup_clock_timer: None,

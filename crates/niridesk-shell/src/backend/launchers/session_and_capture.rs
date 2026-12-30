@@ -1,23 +1,20 @@
-//! Session locker (`niridesk-lock`), hardware screen recorder, OCR, color picker, and AI stream.
+//! Session locker (`niridesk-lock`), OCR, color picker, and AI stream.
 //!
 //! What this file owns:
 //! - Single-instance detached `niridesk-lock` launcher with named reaper thread and lock-guard
 //!   reset on thread-spawn failure so `RLIMIT_NPROC` exhaustion can never permanently wedge locking.
-//! - `ScreenRecorderState` wrapping `ScreenRecorderController` + overflow-safe elapsed tracking.
 //! - Async launchers for `run_screen_ocr`, Niri `pick_color`, and AI chat completion streaming.
 //!
 //! What this file does NOT own: `niridesk-studio` lifecycle (`studio_supervisor.rs`) or cross-app
 //! theme writes (`theme_writer.rs`).
 
-use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use niridesk_sys::{
-    AiChatMessage, AiConnectionSettings, AiStreamEvent, NiriClient, ScreenRecorderConfig,
-    ScreenRecorderController, ScreenRecordingResult, run_screen_ocr,
+    AiChatMessage, AiConnectionSettings, AiStreamEvent, NiriClient, run_screen_ocr,
 };
 use tokio::sync::mpsc;
 
@@ -109,140 +106,6 @@ impl SessionLockerHandle {
             Err(_) => {
                 self.active_locker_pid.store(0, Ordering::SeqCst);
             }
-        }
-    }
-}
-
-/// Hardware screen recorder wrapper supporting live `niridesk-capture record` and ephemeral mock mode.
-pub(in crate::backend) struct ScreenRecorderState {
-    controller: ScreenRecorderController,
-    ephemeral_started: Option<Instant>,
-    last_reported_active: bool,
-    ephemeral: bool,
-    ui_tx: mpsc::UnboundedSender<UiEvent>,
-}
-
-impl ScreenRecorderState {
-    pub(in crate::backend) fn new(ephemeral: bool, ui_tx: mpsc::UnboundedSender<UiEvent>) -> Self {
-        Self {
-            controller: ScreenRecorderController::new(),
-            ephemeral_started: None,
-            last_reported_active: false,
-            ephemeral,
-            ui_tx,
-        }
-    }
-
-    pub(in crate::backend) fn emit_status_tick(&mut self) {
-        if self.ephemeral {
-            if let Some(started) = self.ephemeral_started {
-                self.last_reported_active = true;
-                let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                let _ = self.ui_tx.send(UiEvent::ScreenRecordingChanged {
-                    active: true,
-                    elapsed_ms,
-                    finished: None,
-                    error: None,
-                });
-            }
-        } else {
-            let st = self.controller.status();
-            if st.active {
-                self.last_reported_active = true;
-                let _ = self.ui_tx.send(UiEvent::ScreenRecordingChanged {
-                    active: true,
-                    elapsed_ms: st.elapsed_ms,
-                    finished: None,
-                    error: None,
-                });
-            } else if self.last_reported_active {
-                // `niridesk-capture record` exited unexpectedly (crash / external signal): clear the
-                // Rail `● REC` pill immediately instead of leaving `recording_active` stuck true.
-                self.last_reported_active = false;
-                let _ = self.ui_tx.send(UiEvent::ScreenRecordingChanged {
-                    active: false,
-                    elapsed_ms: 0,
-                    finished: None,
-                    error: None,
-                });
-            }
-        }
-    }
-
-    pub(in crate::backend) async fn toggle(&mut self) {
-        if self.ephemeral {
-            if let Some(started) = self.ephemeral_started.take() {
-                self.last_reported_active = false;
-                let dur = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                let _ = self.ui_tx.send(UiEvent::ScreenRecordingChanged {
-                    active: false,
-                    elapsed_ms: 0,
-                    finished: Some(ScreenRecordingResult {
-                        // Inert virtual label (never written to disk and never under `/tmp`).
-                        output_path: PathBuf::from("ephemeral.mp4"),
-                        duration_ms: dur,
-                        file_size_bytes: 0,
-                    }),
-                    error: None,
-                });
-            } else {
-                self.ephemeral_started = Some(Instant::now());
-                self.last_reported_active = true;
-                let _ = self.ui_tx.send(UiEvent::ScreenRecordingChanged {
-                    active: true,
-                    elapsed_ms: 0,
-                    finished: None,
-                    error: None,
-                });
-            }
-        } else if self.controller.status().active {
-            self.last_reported_active = false;
-            match self.controller.stop().await {
-                Ok(res) => {
-                    let _ = self.ui_tx.send(UiEvent::ScreenRecordingChanged {
-                        active: false,
-                        elapsed_ms: 0,
-                        finished: res,
-                        error: None,
-                    });
-                }
-                Err(err) => {
-                    let _ = self.ui_tx.send(UiEvent::ScreenRecordingChanged {
-                        active: false,
-                        elapsed_ms: 0,
-                        finished: None,
-                        error: Some(err.to_string()),
-                    });
-                }
-            }
-        } else {
-            let cfg = ScreenRecorderConfig::load_default();
-            match self.controller.start(&cfg) {
-                Ok(st) => {
-                    self.last_reported_active = st.active;
-                    let _ = self.ui_tx.send(UiEvent::ScreenRecordingChanged {
-                        active: st.active,
-                        elapsed_ms: st.elapsed_ms,
-                        finished: None,
-                        error: None,
-                    });
-                }
-                Err(err) => {
-                    self.last_reported_active = false;
-                    let _ = self.ui_tx.send(UiEvent::ScreenRecordingChanged {
-                        active: false,
-                        elapsed_ms: 0,
-                        finished: None,
-                        error: Some(err.to_string()),
-                    });
-                }
-            }
-        }
-    }
-
-    pub(in crate::backend) async fn shutdown(&mut self) {
-        if !self.ephemeral {
-            let _ = tokio::time::timeout(Duration::from_millis(350), self.controller.stop()).await;
         }
     }
 }

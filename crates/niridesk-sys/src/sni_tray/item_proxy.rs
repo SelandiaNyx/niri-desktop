@@ -2,6 +2,8 @@
 //!
 //! Queries properties, pixmaps, tooltips, and owner PID/process name with bounded 250ms–1.5s timeouts.
 
+mod owner;
+
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
@@ -95,7 +97,9 @@ pub struct SniToolTip {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SniItemSnapshot {
+    /// Action address. Pinned watcher snapshots use the unique sender plus the object path.
     pub registered_id: String,
+    /// Original service address from registration, retained for display and live owner checks.
     pub bus_name: String,
     pub object_path: String,
     pub interface_name: String,
@@ -300,6 +304,14 @@ impl SniItemClient {
 
     /// Query all standard `StatusNotifierItem` properties and decode `IconPixmap` into RGBA8 + Cairo BGRA8.
     pub async fn query_snapshot(&self, preferred_icon_px: u32) -> Result<SniItemSnapshot, SniError> {
+        self.snapshot_named(preferred_icon_px, &self.bus_name).await
+    }
+
+    pub(super) async fn snapshot_named(
+        &self,
+        preferred_icon_px: u32,
+        registered_name: &str,
+    ) -> Result<SniItemSnapshot, SniError> {
         let (interface_name, props) = self.detect_interface_and_props().await?;
         let owner_pid = self.resolve_owner_pid().await;
         let process_name =
@@ -310,7 +322,7 @@ impl SniItemClient {
             .and_then(owned_variant_to_string)
             .map(|s| sanitize_single_line_text(&s, MAX_TRAY_ID_CHARS))
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| self.bus_name.clone());
+            .unwrap_or_else(|| registered_name.to_owned());
         let title = props
             .get("Title")
             .and_then(owned_variant_to_string)
@@ -374,7 +386,7 @@ impl SniItemClient {
 
         Ok(SniItemSnapshot {
             registered_id: self.registered_id.clone(),
-            bus_name: self.bus_name.clone(),
+            bus_name: registered_name.to_owned(),
             object_path: self.object_path.clone(),
             interface_name,
             id,

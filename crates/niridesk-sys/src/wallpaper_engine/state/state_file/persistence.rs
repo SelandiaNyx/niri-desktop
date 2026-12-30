@@ -2,8 +2,7 @@
 //! [`WallpaperStateFile`].
 //!
 //! - **What this file owns**: `wallpaper.json` default path lookup, bounded symlink-rejecting
-//!   loads via `fs_safe::read_string_bounded_strict`, `0o600` atomic saves via
-//!   `atomic_write_private` with a 4 MiB ceiling, favorites, playlist queue ops, and `roots` ops.
+//!   loads, first creation through the reviewed document API, favorites, queue and roots.
 //! - **Explicitly does NOT own**: Per-output overrides (`display_and_outputs.rs`) or Workshop
 //!   `scene_properties` helpers (`scene_props.rs`).
 
@@ -12,12 +11,12 @@ use std::path::{Path, PathBuf};
 
 use crate::db::state_root_dir;
 
+use super::super::super::WallpaperError;
+use super::super::{WallpaperDocument, WallpaperPlaylistEntry};
 use super::WallpaperStateFile;
-use super::super::WallpaperPlaylistEntry;
-use super::super::super::{WallpaperError, atomic_write_private};
 
 /// Hard ceiling for both reading and writing `wallpaper.json` to guard against runaway files.
-const MAX_WALLPAPER_STATE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_WALLPAPER_STATE_BYTES: usize = super::super::document::LIMIT;
 
 impl WallpaperStateFile {
     pub fn default_path() -> PathBuf {
@@ -25,15 +24,15 @@ impl WallpaperStateFile {
     }
 
     pub fn load_from(path: &Path) -> Result<Self, WallpaperError> {
-        let raw = match crate::fs_safe::read_string_bounded_strict(
-            path,
-            MAX_WALLPAPER_STATE_BYTES,
-            true,
-        ) {
-            Ok(s) => s,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(err) => return Err(err.into()),
-        };
+        let raw =
+            match crate::fs_safe::read_string_bounded_strict(path, MAX_WALLPAPER_STATE_BYTES, true)
+            {
+                Ok(s) => s,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(Self::default());
+                }
+                Err(err) => return Err(err.into()),
+            };
         let stripped = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
         Ok(serde_json::from_str(stripped)?)
     }
@@ -42,19 +41,11 @@ impl WallpaperStateFile {
         Self::load_from(&Self::default_path()).unwrap_or_default()
     }
 
+    /// A detached value does not identify which fields the caller reviewed.
+    /// Allow initial export and unchanged round trips only. For an existing
+    /// document retain the original WallpaperDocument and call commit.
     pub fn save_to(&self, path: &Path) -> Result<(), WallpaperError> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut bytes = serde_json::to_vec_pretty(self)?;
-        bytes.push(b'\n');
-        if bytes.len() > MAX_WALLPAPER_STATE_BYTES {
-            return Err(WallpaperError::InvalidConfig(
-                "wallpaper.json exceeds 4 MiB safety limit".into(),
-            ));
-        }
-        atomic_write_private(path, &bytes)?;
-        Ok(())
+        WallpaperDocument::create_or_check(path, self)
     }
 
     pub fn is_favorite(&self, path_or_id: &str) -> bool {

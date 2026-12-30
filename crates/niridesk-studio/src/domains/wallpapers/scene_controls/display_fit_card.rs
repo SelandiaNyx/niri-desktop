@@ -4,14 +4,13 @@
 //! - **What this file owns**: Building and debounced-persisting global wallpaper fit settings.
 //! - **Explicitly does NOT touch**: Dynamic scene `project.json` properties or per-output policies.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::Arc;
-use std::time::Duration;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
-use niridesk_ipc::{DaemonRequest, IpcClient, UiLocale};
+use niridesk_ipc::UiLocale;
+use crate::domains::wallpapers::Change;
 use niridesk_sys::WallpaperFitMode;
 
 use super::helpers::format_signed_percent;
@@ -23,7 +22,8 @@ use crate::domains::{
     build_group_label, build_list, build_list_row, build_section_card, build_segmented,
     set_pointer,
 };
-use crate::runtime::{StudioInitialData, StudioRuntime};
+use crate::runtime::StudioRuntime;
+use crate::domains::wallpapers::WallpaperSeed;
 
 pub(super) const ALIGN_PCT_MIN: f64 = -100.0;
 pub(super) const ALIGN_PCT_MAX: f64 = 100.0;
@@ -50,23 +50,9 @@ pub(super) fn clamp_zoom_percent(raw: f64) -> i32 {
     }
 }
 
-/// Takes any pending value from `slot` without holding the `RefCell` borrow across drop/removal.
-pub(super) fn take_slot<T>(slot: &RefCell<Option<T>>) -> Option<T> {
-    slot.try_borrow_mut()
-        .ok()
-        .and_then(|mut pending| pending.take())
-}
-
-/// Idempotently removes a tracked `glib::SourceId` from `slot` after releasing the borrow.
-pub(super) fn clear_timer_slot(slot: &RefCell<Option<glib::SourceId>>) {
-    if let Some(id) = take_slot(slot) {
-        id.remove();
-    }
-}
-
 pub(in crate::domains::wallpapers) fn build_display_fit_card(
-    runtime: &StudioRuntime,
-    initial: &StudioInitialData,
+    _runtime: &StudioRuntime,
+    initial: &WallpaperSeed,
     shared: &WallpaperDomainShared,
     loc: UiLocale,
 ) -> gtk4::Box {
@@ -102,91 +88,12 @@ pub(in crate::domains::wallpapers) fn build_display_fit_card(
     let init_disp = initial.wallpaper_state.display.clone();
     let init_mode = init_disp.fit_mode();
 
-    // Debounced live display-prefs persister (defined before segmented controls)
-    let display_sync_seq = Rc::new(Cell::new(0_u64));
-    let display_sync_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
-    {
-        let timer_destroy = Rc::clone(&display_sync_timer);
-        fit_card.connect_destroy(move |_| {
-            clear_timer_slot(&timer_destroy);
-        });
-    }
-    let persist_display_and_sync: Rc<dyn Fn(u64)> = {
-        let rt = runtime.clone();
+    // Share a single debounce and revision across the whole window.
+    let persist_display_and_sync: Rc<dyn Fn()> = {
         let sh = shared.clone();
-        let seq_ref = Rc::clone(&display_sync_seq);
-        let timer_ref = Rc::clone(&display_sync_timer);
-        let card_weak = fit_card.downgrade();
-
-        Rc::new(move |debounce_ms: u64| {
-            clear_timer_slot(&timer_ref);
-            if rt.read_only_mode {
-                sh.notify_display_fit_changed();
-                return;
-            }
-            let seq = seq_ref.get().wrapping_add(1);
-            seq_ref.set(seq);
-            let dispatch = {
-                let rt_c = rt.clone();
-                let st_c = Rc::clone(&sh.wp_state);
-                let sh_c = sh.clone();
-                move || {
-                    sh_c.notify_display_fit_changed();
-                    let (disp, wp_props) = {
-                        let g = st_c.borrow();
-                        (
-                            g.display.clone(),
-                            g.extra.get("wallpaper_properties").cloned(),
-                        )
-                    };
-                    let ctrl = Arc::clone(&rt_c.wallpaper_ctrl);
-                    let sock = rt_c.socket_path.clone();
-                    rt_c.tokio_rt.spawn(async move {
-                        {
-                            let mut guard = ctrl.lock().await;
-                            guard.state_mut().display = disp;
-                            if let Some(props) = wp_props {
-                                guard
-                                    .state_mut()
-                                    .extra
-                                    .insert("wallpaper_properties".to_string(), props);
-                            }
-                            if let Err(err) = guard.save_state() {
-                                tracing::warn!(%err, "failed saving wallpaper display fit state");
-                            }
-                        }
-                        if let Err(err) = tokio::time::timeout(
-                            Duration::from_millis(800),
-                            IpcClient::send_oneshot(&sock, DaemonRequest::WallpaperReloadDisplay),
-                        )
-                        .await
-                        .map_err(|_| "timeout".to_string())
-                        .and_then(|r| r.map_err(|e| e.to_string()))
-                        {
-                            tracing::debug!(%err, "WallpaperReloadDisplay IPC after fit change failed");
-                        }
-                    });
-                }
-            };
-            if debounce_ms == 0 {
-                dispatch();
-            } else {
-                let seq_check = Rc::clone(&seq_ref);
-                let timer_done = Rc::clone(&timer_ref);
-                let card_check = card_weak.clone();
-                let src =
-                    glib::timeout_add_local_once(Duration::from_millis(debounce_ms), move || {
-                        // Clear the slot BEFORE running dispatch so destroy/reschedule cannot
-                        // double-remove this already-firing one-shot SourceId.
-                        let _ = take_slot(&timer_done);
-                        if seq_check.get() == seq && card_check.upgrade().is_some() {
-                            dispatch();
-                        }
-                    });
-                if let Ok(mut pending) = timer_ref.try_borrow_mut() {
-                    *pending = Some(src);
-                }
-            }
+        Rc::new(move || {
+            sh.notify_display_fit_changed();
+            sh.changed(Change::Live);
         })
     };
 
@@ -217,7 +124,7 @@ pub(in crate::domains::wallpapers) fn build_display_fit_card(
                 desc_lbl.set_text(tip);
                 desc_lbl.set_tooltip_text(Some(tip));
             }
-            sync_fn(0);
+            sync_fn();
         })
     };
     mode_list_row.trailing.append(&mode_seg.container);
@@ -241,6 +148,7 @@ pub(in crate::domains::wallpapers) fn build_display_fit_card(
         .active(init_disp.blur_backdrop)
         .valign(gtk4::Align::Center)
         .build();
+    blur_switch.set_widget_name("wp-display-blur");
     blur_switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
         blur_list_row.title.upcast_ref(),
     ])]);
@@ -320,7 +228,7 @@ pub(in crate::domains::wallpapers) fn build_display_fit_card(
                 return;
             }
             st_ref.borrow_mut().display.align_x = f64::from(pct) / 100.0;
-            sync_fn(50);
+            sync_fn();
         });
     }
     {
@@ -337,7 +245,7 @@ pub(in crate::domains::wallpapers) fn build_display_fit_card(
                 return;
             }
             st_ref.borrow_mut().display.align_y = f64::from(pct) / 100.0;
-            sync_fn(50);
+            sync_fn();
         });
     }
     {
@@ -354,7 +262,7 @@ pub(in crate::domains::wallpapers) fn build_display_fit_card(
                 return;
             }
             st_ref.borrow_mut().display.zoom = f64::from(pct) / 100.0;
-            sync_fn(50);
+            sync_fn();
         });
     }
     {
@@ -362,7 +270,7 @@ pub(in crate::domains::wallpapers) fn build_display_fit_card(
         let sync_fn = Rc::clone(&persist_display_and_sync);
         blur_switch.connect_state_set(move |_, active| {
             st_ref.borrow_mut().display.blur_backdrop = active;
-            sync_fn(0);
+            sync_fn();
             glib::Propagation::Proceed
         });
     }
@@ -403,7 +311,7 @@ pub(in crate::domains::wallpapers) fn build_display_fit_card(
                 g.display.align_y = 0.0;
                 g.display.zoom = 1.0;
             }
-            sync_fn(0);
+            sync_fn();
         });
     }
 

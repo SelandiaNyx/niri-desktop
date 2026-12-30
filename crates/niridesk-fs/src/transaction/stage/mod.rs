@@ -115,6 +115,26 @@ impl PrivateStage {
         self.authored.get_or_insert_default();
     }
 
+    /// A streaming writer can change the length until it is closed. Never
+    /// infer its identity from the directory contents at shutdown. Only the
+    /// caller's still-open inode, at the expected names, may be retired.
+    pub(super) fn seal_stream(&mut self, pin: &File, names: &[&OsStr]) -> io::Result<()> {
+        if self.authored.as_ref().is_none_or(|map| !map.is_empty()) || self.sealed.is_some() {
+            return Err(denied());
+        }
+        let known = cleanup::Image::read(pin)?;
+        let mut expected = BTreeMap::new();
+        for name in names {
+            let current = child(&self.directory.file, name, false)?;
+            if cleanup::Image::read(&current)? != known {
+                return Err(changed());
+            }
+            expected.insert(PathBuf::from(name), known);
+        }
+        self.authored = Some(expected);
+        self.seal()
+    }
+
     pub(crate) fn create_output(&self, name: &OsStr, data: &[u8]) -> io::Result<()> {
         if self.authored.is_some() || self.sealed.is_some() {
             return Err(denied());

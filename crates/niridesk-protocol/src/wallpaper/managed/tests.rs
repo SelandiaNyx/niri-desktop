@@ -123,3 +123,77 @@ fn managed_requests_round_trip_and_legacy_load_stays_unchanged() {
     let malformed = r#"{"cmd":"managed","request":{"action":"retire"}}"#;
     assert!(serde_json::from_str::<IpcRequest>(malformed).is_err());
 }
+
+fn assignment(name: &str, global: u32, kind: super::super::MediaKind) -> ManagedAssignment {
+    let mut load = LoadRequest::new("/media/fixture");
+    load.output = Some(name.into());
+    load.paused = Some(false);
+    load.muted = Some(true);
+    load.finite_playback = Some(false);
+    ManagedAssignment {
+        target: ManagedOutput {
+            name: name.into(),
+            global,
+            logical: [800, 600],
+            physical: [1200, 900],
+            scale_120: 180,
+        },
+        kind,
+        load,
+    }
+}
+
+#[test]
+fn batch_is_additive_and_cannot_commit_an_ambiguous_or_partial_mapping() {
+    use super::super::MediaKind;
+    let first = assignment("east", 1, MediaKind::Image);
+    let second = assignment("west", 2, MediaKind::Video);
+    let expected = ManagedState::initial(92);
+    let batch = |entries| ManagedRequest::PrepareBatch { expected, entries };
+    let good = vec![first.clone(), second.clone()];
+    let topology = IpcResponse::ManagedOutputs {
+        state: expected,
+        outputs: good.iter().map(|e| e.target.clone()).collect(),
+    };
+    let wire = serde_json::to_string(&topology).unwrap();
+    assert_eq!(
+        serde_json::from_str::<IpcResponse>(&wire).unwrap(),
+        topology
+    );
+    let request = batch(good);
+    assert_eq!(request.reply(), expected.advance(ManagedChange::Begin));
+    let wire = serde_json::to_string(&request).unwrap();
+    assert_eq!(
+        serde_json::from_str::<ManagedRequest>(&wire).unwrap(),
+        request
+    );
+    assert_eq!(ManagedRequest::InspectOutputs.expected(), None);
+    for entries in [
+        vec![],
+        vec![second.clone(), first.clone()],
+        vec![first.clone(), first.clone()],
+        vec![first, assignment("west", 1, MediaKind::Video)],
+    ] {
+        assert_eq!(batch(entries).reply(), None);
+    }
+    for name in ["", "*", "aLl", " west", "west\n"] {
+        assert_eq!(
+            batch(vec![assignment(name, 4, MediaKind::Image)]).reply(),
+            None
+        );
+    }
+    for mutation in 0..8 {
+        let mut e = second.clone();
+        match mutation {
+            0 => e.target.logical[0] = 0,
+            1 => e.target.physical[1] = 0,
+            2 => e.target.scale_120 = 0,
+            3 => e.load.output = None,
+            4 => e.load.output = Some("east".into()),
+            5 => e.load.finite_playback = Some(true),
+            6 => e.load.fallback_image = Some("/test".into()),
+            _ => e.load.path = "wrong".into(),
+        }
+        assert_eq!(batch(vec![e]).reply(), None);
+    }
+}

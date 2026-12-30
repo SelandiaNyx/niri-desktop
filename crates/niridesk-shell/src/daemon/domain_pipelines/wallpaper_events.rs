@@ -131,6 +131,8 @@ pub(in crate::daemon) fn handle_wallpaper_ui_event(
                     WallpaperResult::Blocked => tr(loc,"其他服务可能仍在使用背景。请先停止播放，再重试。","Another wallpaper service may still be active. Stop playback and try again."),
                     WallpaperResult::Empty => tr(loc,"暂无可轮换的壁纸。","No wallpapers available for rotation."),
                     WallpaperResult::Failed => tr(loc,"无法载入所选壁纸。","Could not load the selected wallpaper."),
+                    WallpaperResult::Unsaved => tr(loc,"已切换壁纸，但未能保存。请重新载入设置。","Wallpaper changed but could not be saved. Reload the settings."),
+                    WallpaperResult::Independent => tr(loc,"正在使用分屏壁纸，已暂停轮换。","Rotation is paused while separate wallpapers are configured."),
                     WallpaperResult::Preferences => tr(loc,"无法安全读取壁纸偏好。","Could not read wallpaper preferences safely."),
                     _ => tr(loc,"无法确认壁纸是否切换。","Could not confirm the wallpaper change."),
                 };

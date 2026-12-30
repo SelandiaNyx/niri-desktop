@@ -1,11 +1,10 @@
-//! Filesystem path resolution, private `0o700` staging dirs, atomic PNG writes, and bounded reads.
+//! Filesystem path resolution, atomic PNG writes, and bounded reads.
 //!
 //! # Responsibilities
 //! - Resolves executables in `$PATH`, user home via `getpwuid_r` (with `ERANGE` retry), and default
 //!   screenshot paths (never falling back to world-writable `/tmp/Screenshots`).
-//! - Provides UID-owned `0o700` private staging directories ([`private_runtime_or_temp_dir`]),
-//!   symlink-safe atomic writes ([`write_bytes_atomic`]), and zero-TOCTOU non-blocking bounded
-//!   regular-file reads ([`read_bytes_bounded`]).
+//! - Uses the shared filesystem library for symlink-safe atomic writes
+//!   ([`write_bytes_atomic`]) and bounded regular-file reads ([`read_bytes_bounded`]).
 //!
 //! # Non-Responsibilities
 //! - Does NOT decode images or spawn clipboard/OCR helpers.
@@ -14,7 +13,7 @@ use std::env;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-pub(crate) use niridesk_fs::{private_runtime_or_temp_dir, read_bytes_bounded_strict as read_bytes_bounded};
+pub(crate) use niridesk_fs::read_bytes_bounded_strict as read_bytes_bounded;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 

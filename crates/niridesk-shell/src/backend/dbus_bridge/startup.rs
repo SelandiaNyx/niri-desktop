@@ -21,7 +21,7 @@ use crate::backend::telemetry_workers::WirelessBatteryProber;
 use crate::notifications_dbus::{
     DbusNotificationCommand, OutboundNotificationSignal, spawn_notifications_dbus_server,
 };
-use crate::state::UiEvent;
+use crate::state::{TrayPublication, UiEvent};
 
 impl DbusBridge {
     /// Connect session/system D-Bus bridges respecting `ephemeral` and `host_safe_dbus` isolation.
@@ -165,16 +165,26 @@ async fn start_sni_watcher(
             let mut items_rx = watcher.watch_items();
             let mut updates_rx = watcher.watch_item_updates();
             bg_tasks.push(tokio::spawn(async move {
+                // A roster replacement can be coalesced into one watch notification, even
+                // when the before/after addresses match. Rotate the Stage ID namespace
+                // for that case, but keep ordinary icon and tooltip updates stable.
+                let mut scope: Arc<str> = Arc::from(glib::uuid_string_random().as_str());
                 if let Ok(initial) =
-                    tokio::time::timeout(DBUS_OP_TIMEOUT, watcher.snapshot_all_items(24)).await
+                    tokio::time::timeout(DBUS_OP_TIMEOUT, watcher.snapshot_pinned_items(24)).await
                     && !initial.is_empty()
+                    && matches!(items_rx.has_changed(), Ok(false))
                 {
-                    let _ = ui_tx.send(UiEvent::TrayItemsUpdated(initial));
+                    let _ = ui_tx.send(UiEvent::TrayItemsUpdated(TrayPublication::new(
+                        scope.clone(),
+                        initial,
+                    )));
                 }
                 loop {
                     let changed = tokio::select! {
+                        biased;
                         res = items_rx.changed() => {
                             let _ = items_rx.borrow_and_update();
+                            scope = Arc::from(glib::uuid_string_random().as_str());
                             res.is_ok()
                         }
                         res = updates_rx.changed() => {
@@ -191,9 +201,13 @@ async fn start_sni_watcher(
                         break;
                     }
                     if let Ok(snaps) =
-                        tokio::time::timeout(DBUS_OP_TIMEOUT, watcher.snapshot_all_items(24)).await
+                        tokio::time::timeout(DBUS_OP_TIMEOUT, watcher.snapshot_pinned_items(24)).await
+                        && matches!(items_rx.has_changed(), Ok(false))
                     {
-                        let _ = ui_tx.send(UiEvent::TrayItemsUpdated(snaps));
+                        let _ = ui_tx.send(UiEvent::TrayItemsUpdated(TrayPublication::new(
+                            scope.clone(),
+                            snaps,
+                        )));
                     }
                 }
             }));

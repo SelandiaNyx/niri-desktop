@@ -23,6 +23,7 @@ mod casts;
 mod clock_cast_workspace;
 mod media_perf_theme;
 mod surfaces_and_shell;
+mod recording;
 mod wallpaper;
 mod validation;
 mod rail;
@@ -65,7 +66,7 @@ pub(in crate::daemon) fn handle_ipc_call(
     request: DaemonRequest,
     reply: &mut Option<oneshot::Sender<DaemonResponse>>,
 ) -> Option<DaemonResponse> {
-    if super::desktop_modes::defer(rc, &request, reply) || casts::deferred(rc, &request, reply)
+    if recording::defer(rc, &request, reply) || super::desktop_modes::defer(rc, &request, reply) || casts::deferred(rc, &request, reply)
         || wallpaper::defer(rc, &request, reply) || rail::defer(rc, &request, reply)
         || rail_layout::defer(rc,&request,reply) {
         return None;
@@ -207,18 +208,15 @@ pub(in crate::daemon) fn handle_ipc_request(
         DaemonRequest::SetLocale { locale } => {
             surfaces_and_shell::handle_set_locale(rc_coord, locale)
         }
-        DaemonRequest::ScreenRecordToggle => {
-            handle_ui_event(rc_coord, UiEvent::ToggleScreenRecord);
-            DaemonResponse::Ack {
-                message: "screen_record_toggled".to_string(),
-            }
-        }
+        DaemonRequest::ScreenRecordToggle | DaemonRequest::GetScreenRecording
+        | DaemonRequest::SetScreenRecording { .. } => recording::unconfirmed(),
         DaemonRequest::OcrCapture => {
             handle_ui_event(rc_coord, UiEvent::TriggerOcrCapture);
             DaemonResponse::Ack {
                 message: "ocr_dispatched".to_string(),
             }
         }
+        DaemonRequest::WallpaperReviewed { .. } => wallpaper::unconfirmed(),
         DaemonRequest::WallpaperCycle => {
             if !rc_coord.borrow().model.ephemeral { return wallpaper::unconfirmed(); }
             handle_ui_event(rc_coord, UiEvent::CycleWallpaper);

@@ -10,6 +10,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use crate::state::{TrayMenuRequest, TrayPublication};
 
 use niridesk_ipc::{
     DockEdge, MediaCommand, OsdPayload, PerfMode, ShellSurface, StudioTab, SurfaceAction, UiLocale,
@@ -18,7 +19,7 @@ use niridesk_sys::{
     AiStreamEvent, AiWorkspaceConfig,
     AudioSnapshot, BluetoothSnapshot, DesktopAppEntry, GpuLaunchMode, MprisTrackInfo,
     NetworkStatus, NiriLiveState, OcrOutcome, PolkitAuthPrompt, ScreenRecordingResult,
-    SniItemSnapshot, SniScrollOrientation, SystemTelemetrySnapshot, TrayMenuNode,
+    SniScrollOrientation, SystemTelemetrySnapshot, TrayMenuNode,
     WallpaperDisplayPrefs, WifiAccessPoint, WirelessBatterySnapshot,
 };
 
@@ -177,7 +178,7 @@ pub enum UiEvent {
     TrayContextMenu { registered_id: String, x: i32, y: i32 },
     TrayScroll { registered_id: String, delta: i32, orientation: SniScrollOrientation },
     TrayFetchMenu { registered_id: String, menu_path: String, x: i32, y: i32 },
-    TrayMenuClick { registered_id: String, menu_path: String, item_id: i32 },
+    TrayMenuClick { request: Arc<TrayMenuRequest>, item_id: i32 },
 
     // Native AI Assistant Drawer (`Mod+A`)
     AiNewConversation,
@@ -257,11 +258,10 @@ pub enum UiEvent {
         applied: Option<Arc<tokio::sync::Notify>>,
     },
     PerfUnavailable,
-    TrayItemsUpdated(Vec<SniItemSnapshot>),
+    TrayItemsUpdated(TrayPublication),
     TrayMenuFetched {
-        registered_id: String,
-        menu_path: String,
-        root: TrayMenuNode,
+        request: Arc<TrayMenuRequest>,
+        root: Option<TrayMenuNode>,
     },
     AiStreamBatch {
         request_id: u64,
