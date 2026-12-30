@@ -26,6 +26,8 @@ ui_lang="$(detect_ui_language)"
 source "${root}/tools/lib/control-deploy.sh"
 # shellcheck source=tools/lib/control-transaction.sh
 source "${root}/tools/lib/control-transaction.sh"
+# shellcheck source=tools/lib/control-render.sh
+source "${root}/tools/lib/control-render.sh"
 # shellcheck source=tools/lib/control-status.sh
 source "${root}/tools/lib/control-status.sh"
 

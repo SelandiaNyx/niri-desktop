@@ -34,12 +34,20 @@ NiriDesk（`crates/niridesk-sys/src/hardware/`、`tools/niri-render-guard.sh`、
 
 `tools/niri-render-guard.sh` 与 `niri/scripts/gpu-run` 共同 `source` 单一真源共享分类库 **`tools/lib-gpu-topology.sh`**（只读 sysfs 识别 Intel / AMD Ryzen APU / NVIDIA 核显与独显，不打开 `/dev/dri/*` 也不唤醒休眠独显），避免两份脚本规则漂移。
 
-通过 `~/.config/systemd/user/niri.service.d/10-gpu-render-guard.conf`（由 `systemd/niri.service.d/10-gpu-render-guard.conf.in` 渲染）在 `niri.service` 启动前（`ExecStartPre`）运行纯 Bash 的 `tools/niri-render-guard.sh`，并将受管输出**物理隔离至已被 `.gitignore` 忽略的机器本地文件 `niri/conf/render-guard.kdl`**（模板见 `niri/conf/render-guard.kdl.example`，与 `conf/custom-binds.kdl` 和 `conf/local.kdl` 完全解耦）：
+通过 `~/.config/systemd/user/niri.service.d/10-gpu-render-guard.conf`（由 `systemd/niri.service.d/10-gpu-render-guard.conf.in` 渲染）在 `niri.service` 启动前（`ExecStartPre`）运行纯 Bash 的 `tools/niri-render-guard.sh`，并将受管输出**物理隔离至已被 `.gitignore` 忽略的机器本地文件 `niri/conf/render-guard.kdl`**（模板见 `niri/conf/render-guard.kdl.example`）。
 
 - 动态扫描 `/dev/dri/by-path/pci-*-render` 及各卡 DRM 接口的 `connected` 状态；
 - 在多显卡主机上自动锁定已连接显示器的独立显卡至 `niri/conf/render-guard.kdl` 的 `// BEGIN NIRIDESK-RENDER-GUARD` .. `// END NIRIDESK-RENDER-GUARD` 标记块；
 - **可选且无硬编码的 Intel `xe` VRR 规避**：脚本内**不**硬编码任何个人游戏名单。仅在检测到主显示显卡实际使用 Intel `xe` 驱动、未设置 `NIRIDESK_DISABLE_XE_VRR_QUIRK=1` 且存在用户自建的 **`niri/conf/xe-vrr-matches.conf`**（git-ignore，模板见 `niri/conf/xe-vrr-matches.conf.example`）时，过滤畸形/越界行并经 `niri validate -c` 校验后才注入 `variable-refresh-rate false` 规则；**AMD (`amdgpu`)、Intel `i915` 与 NVIDIA 平台均保持原生按需 VRR 不受任何误伤**；
-- 常规开机标记块一致时执行 **0 次磁盘写入**；若更换 PCIe 插槽、拔除独显退回单卡环境，自动重选或解除 `render-drm-device` 锁定，并自动剥离旧版 `conf/local.kdl` 遗留的 `NIRIDESK-RENDER-GUARD` 块，避免 Niri 黑屏或规则重复。
+- 常规开机时已识别的标记块保持一致就不会写盘。更换插槽或退回单卡时可重选或解除锁定。
+
+**手写设置与旧版迁移**。脚本只接受一对独占整行的标记。它核对新生成的内容摘要，对旧版仅接受已知模板、标准选卡格式或与当前生成结果相同的内容。标记缺失且文件非空、重复、嵌套、顺序错误、内容被编辑或块外已指定渲染设备时，都会保留原件。自定义目标可用新文件、空文件或已受管文件，已知的其他配置分片受保护。支持整个 Niri 目录的符号链接，拒绝文件本身的链接和多重硬链接。
+
+仅在目标名为 `render-guard.kdl` 时检查相邻的 `local.kdl`。如果旧块可确认来源且与目标一致或目标尚未初始化，脚本会保留原来块外的字节和换行。设定 `NIRIDESK_DISABLE_RENDER_GUARD_MIGRATION=1` 后，发现旧块就跳过整组更新。
+
+**冲突与恢复**。每份参与变更的配置都会先通过 `niri validate`。文件超过 256 KiB、权限或归属不安全、工具和文件系统不支持原子交换时，脚本会提示并停止更新。提交时逐份复核实际换出的文件。第二份写入失败时，脚本仅回退还保持本次写入状态的部分。两次交换之间有短暂间隔，突然断电或强制终止可能中断自动回退。
+
+出现更新或冲突时，日志会给出同目录内的私有恢复目录 `.niridesk-render-guard.*`。`before-0.kdl` 保存已有的渲染文件，`before-1.kdl` 保存要迁移的 `local.kdl`，对应的 `.sha256` 可核对原文。首次新建没有旧文件快照。若检测到并发保存，`swap-*.kdl` 可能包含更晚的版本。请先核实两份文件的当前内容。
 
 ```bash
 ./tools/niri-render-guard.sh --dry-run --config niri/conf/render-guard.kdl

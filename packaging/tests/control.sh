@@ -10,11 +10,17 @@ source "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/environment.sh"
 tree="${fixture}/checkout"
 mkdir -p -- "${tree}"/{tools/lib,niri/conf,target/release}
 cp -T -- "${repo}/control.sh" "${tree}/control.sh"
+cp -- "${repo}/tools/lib-render-guard.sh" "${tree}/tools/"
 cp -- "${repo}"/tools/lib/{common,control-*}.sh "${tree}/tools/lib/"
 cp -R -- "${repo}"/{systemd,portals} "${tree}/"
 printf 'config\n' > "${tree}/niri/config.kdl"
 printf 'preview\n' > "${tree}/niri/preview.kdl"
-printf 'old-guard\n' > "${tree}/niri/conf/render-guard.kdl"
+umask 077
+chmod 0700 -- "${tree}/niri/conf"
+guard_file="${tree}/niri/conf/render-guard.kdl"
+local_file="${tree}/niri/conf/local.kdl"
+rules_file="${tree}/niri/conf/xe-vrr-matches.conf"
+printf 'old-guard\n' > "${guard_file}"
 
 cat > "${mock}/cargo" <<'SH'
 #!/usr/bin/env bash
@@ -36,6 +42,26 @@ cat > "${mock}/niri" <<'SH'
 #!/usr/bin/env bash
 [[ "$1 $2" == "validate -c" && -f "$3" ]] || exit 56
 if [[ "${FAIL_PHASE:-}" == preflight ]]; then exit 57; fi
+conf="$fixture/checkout/niri/conf"
+case "${FAIL_PHASE:-}:$3" in
+    "guard-rule:$XDG_STATE_HOME/niridesk/.deployment."*/guard/render-guard.kdl)
+        printf '# changed\n' >"$conf/xe-vrr-matches.conf" ;;
+    "guard-check:$conf/.niridesk."*/entry)
+        printf '// final local edit\n' >"$conf/local.kdl" ;;
+    "guard-invalid:$conf/.niridesk."*/entry)
+        : >"$fixture/rejected"; exit 61 ;;
+    "guard-resave:$fixture/checkout/niri/config.kdl")
+        if [[ -L $XDG_CONFIG_HOME/niri ]]; then
+            cp -pT -- "$conf/render-guard.kdl" "$conf/replacement"
+            /usr/bin/mv -fT -- "$conf/replacement" "$conf/render-guard.kdl"
+            : >"$fixture/raced"
+        fi ;;
+    "guard-post:$fixture/checkout/niri/config.kdl")
+        if [[ -L $XDG_CONFIG_HOME/niri ]]; then
+            printf '// changed after exchange\n' >"$conf/local.kdl"
+            : >"$fixture/raced"
+        fi ;;
+esac
 if [[ "${FAIL_PHASE:-}" == committed && -L "${XDG_CONFIG_HOME}/niri" ]]; then exit 58; fi
 SH
 cat > "${mock}/systemctl" <<'SH'
@@ -47,6 +73,12 @@ cat > "${mock}/mv" <<'SH'
 if [[ "${FAIL_PHASE:-}" == undo && "${!#}" == "${XDG_CONFIG_HOME}/niri" ]]; then exit 47; fi
 if [[ ! -e "${fixture}/raced" ]]; then
     case "${FAIL_PHASE:-}:${!#}" in
+        "guard-exchange:$fixture/checkout/niri/conf/render-guard.kdl")
+            printf '// newer original\n' >"${!#}"
+            : >"$fixture/raced" ;;
+        "guard-sibling:$fixture/checkout/niri/conf/render-guard.kdl")
+            printf '// concurrent save\n' >"$fixture/checkout/niri/conf/local.kdl"
+            : >"$fixture/raced" ;;
         "late:${XDG_BIN_HOME}/niridesk-studio")
             printf 'late arrival\n' > "${!#}"
             : > "${fixture}/raced" ;;
@@ -67,6 +99,12 @@ chmod +x -- "${mock}/mv"
 cat > "${tree}/tools/niri-render-guard.sh" <<'SH'
 #!/usr/bin/env bash
 [[ "$1" == --config && "$2" == "${XDG_STATE_HOME}/niridesk/.deployment."*/guard/render-guard.kdl ]] || exit 59
+conf="$fixture/checkout/niri/conf"
+case ${FAIL_PHASE:-} in
+    guard-save) printf '// user saved\n' >"$conf/render-guard.kdl" ;;
+    guard-local) printf '// BEGIN NIRIDESK-RENDER-GUARD\n' >"$conf/local.kdl" ;;
+    guard-existing) printf 'unexpected migration\n' >"$fixture/unexpected" ;;
+esac
 printf 'new-guard\n' > "$2"
 SH
 chmod +x -- "${tree}/tools/niri-render-guard.sh"
@@ -203,11 +241,25 @@ done
 )
 # Simulate a user edit between verification and rename, with both existing
 # entries and missing destinations. Neither an exchange nor EXIT may erase it.
-for phase in late identical edit dir; do
+for phase in late identical edit dir guard-exchange guard-sibling guard-post guard-resave; do
     expect_failure 1 install "${phase}"
     [[ -f "${fixture}/raced" && ! -e "${manifest}" ]]
     rm -- "${fixture}/raced"
     case "${phase}" in
+        guard-exchange)
+            [[ $(<"$guard_file") == '// newer original' ]]
+            printf 'old-guard\n' >"$guard_file" ;;
+        guard-resave)
+            # The user replaced our write with equal bytes and timestamps.
+            # Keep their inode and leave the original available for recovery.
+            [[ $(<"$guard_file") == new-guard ]]
+            retained=("$tree"/niri/conf/.niridesk.*/entry)
+            [[ ${#retained[@]} == 1 && $(<"${retained[0]}") == old-guard ]]
+            printf 'old-guard\n' >"$guard_file" ;;
+        guard-sibling|guard-post)
+            [[ $(<"$guard_file") == old-guard ]]
+            grep -q '^// ' "$local_file"
+            rm -- "$local_file" ;;
         late)
             [[ "$(<"${XDG_BIN_HOME}/niridesk-studio")" == 'late arrival' ]]
             rm -- "${XDG_BIN_HOME}/niridesk-studio" ;;
@@ -235,7 +287,33 @@ simulate_control install
 [[ "$(<"${cfg}/systemd/user/niridesk@.service")" == 'custom legacy unit' ]]
 assert_no_user_helpers
 cp -- "${manifest}" "${fixture}/first"
+# Deployment owns the reviewed target only. An early conflict skips that
+# optional item and still lets other entries complete with the same manifest.
+archives=("$state"/backups/*/@guard.sha256)
+[[ -f ${archives[0]} ]]
+(cd -- "${archives[0]%/*}" && sha256sum --quiet -c @guard.sha256)
+for phase in guard-save guard-rule guard-local guard-existing guard-check guard-invalid; do
+    printf 'old-guard\n' >"$guard_file"
+    if [[ $phase == guard-existing ]]; then
+        printf '// BEGIN NIRIDESK-RENDER-GUARD\n// legacy\n// END NIRIDESK-RENDER-GUARD\n' >"$local_file"
+    fi
+    simulate_control update "$phase"
+    cmp -- "$manifest" "$fixture/first"
+    if [[ $phase == guard-save ]]; then
+        [[ $(<"$guard_file") == '// user saved' ]]
+    else
+        [[ $(<"$guard_file") == old-guard ]]
+    fi
+    case $phase in
+        guard-local|guard-existing) grep -q NIRIDESK-RENDER-GUARD "$local_file";;
+        guard-check) grep -q 'final local edit' "$local_file";;
+        guard-rule) grep -q changed "$rules_file";;
+        guard-invalid) [[ -f $fixture/rejected ]];;
+    esac
+    rm -f -- "$local_file" "$rules_file"
+done
 simulate_control update
+[[ $(<"$guard_file") == new-guard ]]
 cmp -- "${manifest}" "${fixture}/first"
 expect_failure 47 uninstall undo
 cmp -- "${manifest}" "${fixture}/first"

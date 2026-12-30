@@ -303,16 +303,14 @@ run_config_checks() {
         fi
     done
 
-    # Non-destructive script self-test matrix (dry-run, synthetic GPU & xe quirk probes)
-    if timeout --kill-after=2s 5s "${root}/tools/niri-render-guard.sh" --dry-run --config "${root}/niri/conf/render-guard.kdl" >/dev/null; then
-        step_ok "tools/niri-render-guard.sh --dry-run"
-    else
-        step_fail "tools/niri-render-guard.sh --dry-run"
-    fi
-
     # Synthetic gpu-run & niri-render-guard verification (NVIDIA offload omits DRI_PRIME, symlink invocation, xe quirk opt-in/out).
     local synth_tmp=""
     if synth_tmp="$(mktemp -d 2>/dev/null)"; then
+        if timeout --kill-after=2s 30s "${root}/tools/lib/check-render-guard.sh" "${synth_tmp}"; then
+            step_ok "render guard dry run, exact markers, partial commits and edit conflicts"
+        else
+            step_fail "render guard transaction fixtures failed"
+        fi
         local s_dri="${synth_tmp}/by-path" s_pci="${synth_tmp}/pci" s_link="${synth_tmp}/niri-link" s_cfg="${synth_tmp}/conf"
         mkdir -p -- "${s_dri}" "${s_pci}/0000:00:02.0" "${s_pci}/0000:01:00.0/drm/card1/card1-DP-1" "${s_cfg}" "${synth_tmp}/xe" "${synth_tmp}/nvidia"
         printf '0x030000\n' > "${s_pci}/0000:00:02.0/class"

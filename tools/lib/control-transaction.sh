@@ -184,7 +184,14 @@ deployment_plan_item() {
             *) fail "Unsafe deployment directory: ${dest%/*}" ;;
         esac
     fi
-    before="$(deployment_fingerprint "${dest}")" || fail "Cannot inspect ${dest}"
+    if [[ $key == @guard ]]; then
+        # The preview was made from these bytes. Sampling a fresh baseline
+        # here would mistake a save during rendering for the reviewed input.
+        before="${deployment_guard_inputs%%$'\n'*}"
+        if [[ $before != - ]]; then before="f${before##*:}"; fi
+    else
+        before="$(deployment_fingerprint "${dest}")" || fail "Cannot inspect ${dest}"
+    fi
     if [[ -n "${deployment_hash[${key}]:-}" && "${before}" != - && "${before}" != "${deployment_hash[${key}]}" ]]; then
         printf '  %s %s\n' "$(msg_tr 'Keeping local changes at' '保留本地手动修改')" "${dest}" >&2
         return 0
@@ -193,6 +200,10 @@ deployment_plan_item() {
         after=-
     else
         after="$(deployment_fingerprint "${source}")" || fail "Cannot inspect ${source}"
+        if [[ $key == @guard && $after != "${3:-}" ]]; then
+            deployment_guard_skip
+            return 0
+        fi
         [[ "${after}" != - ]] || fail "Missing staged file: ${source}"
     fi
     if [[ "${action}" == uninstall ]]; then
@@ -295,6 +306,7 @@ deployment_finish() {
         for (( i=${#deployment_swapped[@]}-1; i>=0; i-- )); do
             key="${deployment_swapped[i]}"
             if deployment_parent_is_safe "${key}" &&
+                { [[ $key != @guard ]] || deployment_guard_owned "${deployment_dest[@guard]}"; } &&
                 deployment_matches "${deployment_dest[${key}]}" "${deployment_after[${key}]}" &&
                 deployment_swap "${key}" "${deployment_after[${key}]}" "${deployment_before[${key}]}" &&
                 deployment_matches "${deployment_slot[${key}]}/entry" "${deployment_after[${key}]}"; then
@@ -329,13 +341,22 @@ deployment_commit() {
     (umask 077 && mkdir -p -- "${state_dir}/backups")
     archive="$(mktemp -d -- "${state_dir}/backups/$(date -u +%Y%m%dT%H%M%SZ).XXXXXXXX")"
     for key in "${deployment_plan[@]}"; do
+        if [[ $key == @guard ]] && ! deployment_guard_current "${deployment_dest[@guard]}"; then
+            deployment_guard_skip
+            continue
+        fi
         deployment_prepare_slot "${key}"
         dest="${deployment_dest[${key}]}"
         saved=-
         if [[ "${deployment_before[${key}]}" != - ]]; then
             saved="${archive}/${key}"
             mkdir -p -- "${saved%/*}"
-            run_with_timeout 45 cp -axT -- "${dest}" "${saved}"
+            if [[ $key == @guard ]]; then
+                run_with_timeout 5 cp -aT -- "$deployment_work/guard.before" "$saved"
+                printf '%s  @guard\n' "${deployment_before[@guard]#f}" >"$saved.sha256"
+            else
+                run_with_timeout 45 cp -axT -- "${dest}" "${saved}"
+            fi
             deployment_matches "${saved}" "${deployment_before[${key}]}" || fail "Changed during snapshot: ${dest}"
         fi
         if [[ "${action}" == uninstall ]]; then
@@ -374,18 +395,29 @@ deployment_commit() {
 
     for key in "${deployment_plan[@]}"; do
         dest="${deployment_dest[${key}]}"
+        if [[ $key == @guard ]]; then
+            [[ -n ${deployment_slot[@guard]:-} ]] || continue
+            if ! deployment_guard_ready; then
+                deployment_guard_cancel
+                continue
+            fi
+        fi
         deployment_parent_is_safe "${key}" || fail "Unsafe deployment directory: ${dest%/*}"
         deployment_matches "${dest}" "${deployment_before[${key}]}" || fail "Changed during deployment: ${dest}"
         deployment_matches "${deployment_slot[${key}]}/entry" "${deployment_after[${key}]}" || fail "Staged copy changed: ${dest}"
         deployment_pending="${key}"
         deployment_swap "${key}" "${deployment_before[${key}]}" "${deployment_after[${key}]}"
         deployment_swapped+=("${key}") deployment_pending=""
-        deployment_matches "${dest}" "${deployment_after[${key}]}" &&
+        { [[ $key != @guard ]] || deployment_guard_committed; } &&
+            deployment_matches "${dest}" "${deployment_after[${key}]}" &&
             deployment_matches "${deployment_slot[${key}]}/entry" "${deployment_before[${key}]}" ||
             fail "$(msg_tr 'Entry changed during replacement' '替换期间目标发生变化，已停止部署') ${dest}"
     done
     if [[ "${action}" == install || "${action}" == update ]]; then
         validate_deployed_configs
+    fi
+    if [[ -n ${deployment_slot[@guard]:-} ]] && ! deployment_guard_committed; then
+        fail "$(msg_tr 'Render settings changed during deployment.' '部署期间渲染配置发生变化。')"
     fi
     if [[ "${deployment_before[niri]:-}" == d* &&
         "$(stat -c %d -- "${deployment_slot[niri]}")" == "$(stat -c %d -- "${archive}")" ]]; then

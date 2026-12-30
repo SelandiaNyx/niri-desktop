@@ -67,7 +67,10 @@ stage_payload() {
     done < "${src}/packaging/assets.list"
     grep -Fqx -- 'ExecStart=/usr/bin/niridesk-shell' "${dest}/lib/systemd/user/niridesk-shell.service"
     grep -Fq -- '/usr/share/niridesk/tools/niri-render-guard.sh' "${dest}/lib/systemd/user/niri.service.d/10-gpu-render-guard.conf"
-    [[ -x "${dest}/share/niridesk/tools/niri-render-guard.sh" && -f "${dest}/share/niridesk/niri/config.kdl" ]]
+    [[ -x "${dest}/share/niridesk/tools/lib-gpu-topology.sh" &&
+        -x "${dest}/share/niridesk/tools/lib-render-guard.sh" &&
+        -x "${dest}/share/niridesk/tools/lib-render-publish.sh" &&
+        -x "${dest}/share/niridesk/tools/niri-render-guard.sh" && -f "${dest}/share/niridesk/niri/config.kdl" ]]
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

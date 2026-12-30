@@ -101,4 +101,6 @@ systemd/system/snapper-cleanup-retry.conf
 systemd/tmpfiles/99-niridesk-thp-madvise.conf
 systemd/udev/65-niridesk-rgb.rules
 tools/lib-gpu-topology.sh
+tools/lib-render-guard.sh
+tools/lib-render-publish.sh
 tools/niri-render-guard.sh

@@ -244,39 +244,6 @@ validate_deployed_configs() {
     run_with_timeout 10 niri validate -c "${root}/niri/preview.kdl"
 }
 
-stage_render_guard() {
-    local guard="${root}/tools/niri-render-guard.sh" conf="${root}/niri/conf"
-    local staged="${deployment_work}/guard" f
-    [[ -x "${guard}" ]] || return 0
-    if "${dry_run}"; then
-        run_with_timeout 10 "${guard}" --dry-run --config "${conf}/render-guard.kdl"
-        return 0
-    fi
-    if ! deployment_parent_is_safe @guard; then
-        printf '  %s %s\n' "$(msg_tr 'Keeping the existing render guard' '保留原渲染守护配置')" "${conf}" >&2
-        return 0
-    fi
-    # Render in a private sibling tree. A helper may also migrate the old local.kdl
-    # marker. Do not let a failed build/validation rewrite the active checkout.
-    if [[ -L "${conf}/render-guard.kdl" ]]; then
-        printf '  %s %s\n' "$(msg_tr 'Keeping symlink' '保留符号链接')" "${conf}/render-guard.kdl" >&2
-        return 0
-    fi
-    mkdir -m 0700 -- "${staged}"
-    for f in render-guard.kdl xe-vrr-matches.conf; do
-        if [[ -f "${conf}/${f}" && ! -L "${conf}/${f}" ]]; then
-            cp -aT -- "${conf}/${f}" "${staged}/${f}"
-        fi
-    done
-    if run_with_timeout 10 "${guard}" --config "${staged}/render-guard.kdl" &&
-        [[ -s "${staged}/render-guard.kdl" && ! -L "${staged}/render-guard.kdl" ]] &&
-        run_with_timeout 10 niri validate -c "${staged}/render-guard.kdl"; then
-        deployment_plan_item @guard "${staged}/render-guard.kdl"
-    else
-        printf '  %s\n' "$(msg_tr 'Keeping the existing render guard.' '保留原渲染守护配置。')" >&2
-    fi
-}
-
 deploy_configs() {
     stage_render_guard
     local key

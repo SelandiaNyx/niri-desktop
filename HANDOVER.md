@@ -62,6 +62,7 @@
 | 常驻双进程分工 | `niridesk-shell`（默认 `VulkanFirst` + `StageUiResidencePolicy::BalancedResident`）+ `niridesk-stage --role full`（`1.7 MiB` 单 `EGL 1.5 / GLES 3.2` 光学舞台，统一接管 4K 静态壁纸与单边 `niridesk-stage-rail` 5 岛/`UnifiedSpine`、活跃投屏胶囊、`dlopen` 文字图集、48 槽 Hash 增量 HiDPI 图标缓存与严格 **Idle 0 FPS**；接管后 `niridesk-shell` 自动 `unrealize` GTK4 5 岛，`dmabuf_fds = 0`） |
 | 实机内存与 CPU | 参考主机的历史测量见 [验证记录](VALIDATION.md)。正式桌面与嵌套会话的指标分开记录。 |
 | 设备遥测 | 处理器按在线逻辑编号和调频策略统计，显卡采样需确认运行状态，缺失数据不当作零功耗。节电策略及实机验证边界见[显卡指南](docs/GPU_MONITORING.md)。 |
+| 显卡渲染配置 | 安装时复核本机的三份输入。发现旧块时由[登录前守护](docs/GPU_MONITORING.md#2-合成器主渲染卡与驱动规避守护-toolsniri-render-guardsh)迁移。原件在本机私有目录。多卡组合与外接显卡热插拔仍须实机验证。 |
 | Studio 与 Omni-Ray | 11 页使用相同视觉体系，19 套主题支持深浅两种模式。卡片用稳定标识注册，须同时检查 Studio 搜索与 Omni-Ray 的 `>` 跳转。 |
 | 自动化测试与压测 | [验证矩阵](VALIDATION.md) 记录命令与阈值。`--tests` 从当前工作树离线构建并审核依赖与二进制。图形界面必须在嵌套会话复验，跳过的自检未计入通过。 |
 

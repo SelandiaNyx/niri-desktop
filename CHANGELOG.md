@@ -5,6 +5,11 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Display configuration
+
+- Keep manual render settings and edits made during installation. Check the render file, local overrides and optional display rules together before applying changes.
+- Migrate only recognized legacy render blocks at session startup. Keep recoverable originals and leave other desktop settings alone if a conflict blocks the update.
+
 ### Desktop background
 
 - On first sign-in the shell releases its fallback once Stage confirms that the default background is visible. If Stage exits, the shell restores its own background without interrupting a video wallpaper.

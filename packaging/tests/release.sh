@@ -185,6 +185,12 @@ package_fixture niridesk source-package
 package_fixture niridesk-bin binary-package
 diff -r --exclude=licenses -- "${fixture}/source-package" "${fixture}/binary-package"
 
+# An incomplete guard would silently disable the pre-session topology check.
+helper="${bin}/share/niridesk/tools/lib-render-publish.sh"
+mv -- "${helper}" "${fixture}/saved-helper"
+if package_fixture niridesk-bin incomplete-render-guard; then exit 1; fi
+mv -- "${fixture}/saved-helper" "${helper}"
+
 # Reject a stale archive containing a live seat grant even when it also
 # includes a complete, otherwise valid set of inactive resources.
 mkdir -p -- "${bin}/lib/udev/rules.d"

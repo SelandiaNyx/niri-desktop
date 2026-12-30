@@ -97,6 +97,9 @@ package() {
     -f "${root}/share/niridesk/tmpfiles/99-niridesk-thp-madvise.conf" &&
     -s "${root}/share/niridesk/udev/65-niridesk-rgb.rules" &&
     "$(stat -c %a -- "${root}/share/niridesk/udev/65-niridesk-rgb.rules")" == 644 &&
+    -x "${root}/share/niridesk/tools/lib-gpu-topology.sh" &&
+    -x "${root}/share/niridesk/tools/lib-render-guard.sh" &&
+    -x "${root}/share/niridesk/tools/lib-render-publish.sh" &&
     -x "${root}/share/niridesk/tools/niri-render-guard.sh" ]] || return 1
   cp -aT --no-preserve=ownership -- "${root}/share/niridesk" "${pkgdir}/usr/share/niridesk" || return 1
   install -Dm0644 -- "${root}/share/licenses/niridesk/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"

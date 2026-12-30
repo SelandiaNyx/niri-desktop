@@ -5,19 +5,16 @@
 #   - Manages ONLY the `// BEGIN NIRIDESK-RENDER-GUARD` .. `// END NIRIDESK-RENDER-GUARD` block in conf/render-guard.kdl
 #     (initializes parent dir and file cleanly on fresh hosts when absent).
 #   - Re-pins to the connected discrete GPU on multi-GPU hosts if PCIe topology shifts, and unpins on single-GPU hosts.
-#   - Performs zero-duplication migration: strips any legacy NIRIDESK-RENDER-GUARD block from sibling conf/local.kdl.
+#   - Performs zero-duplication migration: moves one recognized NIRIDESK-RENDER-GUARD block from sibling conf/local.kdl.
 # Boundaries & Fault Isolation:
 #   - Never touches user overrides in conf/local.kdl (outside legacy guard markers) or Studio binds in conf/custom-binds.kdl.
 #   - Zero disk writes on normal boots when the managed marker block already matches.
 #   - Non-fatal exit 0 with stderr warning on unexpected failure so Niri never fails to launch.
 set -uo pipefail
 
-BEGIN_MARKER="// BEGIN NIRIDESK-RENDER-GUARD"
-END_MARKER="// END NIRIDESK-RENDER-GUARD"
-
 dry_run=false
 config_path="${XDG_CONFIG_HOME:-$HOME/.config}/niri/conf/render-guard.kdl"
-guard_tmp_file=""
+umask 077
 
 # Resolve shared GPU topology helper through symlinks (matches niri/scripts/gpu-run).
 SCRIPT_SELF="$(readlink -f -- "${BASH_SOURCE[0]}")"
@@ -30,13 +27,14 @@ else
     exit 0
 fi
 
-# shellcheck disable=SC2329 # invoked indirectly via trap EXIT INT TERM
-cleanup_guard_tmp() {
-    if [[ -n "${guard_tmp_file}" && -e "${guard_tmp_file}" ]]; then
-        rm -f -- "${guard_tmp_file}" 2>/dev/null || true
-    fi
-}
-trap cleanup_guard_tmp EXIT INT TERM
+# Keep publication independent of the GPU selection algorithm. Both helpers
+# must be available even when this script is invoked through a symlink.
+# shellcheck source=tools/lib-render-guard.sh
+source "${SCRIPT_DIR}/lib-render-guard.sh" || exit 0
+# shellcheck source=tools/lib-render-publish.sh
+source "${SCRIPT_DIR}/lib-render-publish.sh" || exit 0
+trap render_finish EXIT
+trap 'exit 0' HUP INT TERM
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -72,8 +70,8 @@ done
 # balanced quotes and zero `{`, `}`, `;`, `/*`, `*/`, or `//` outside quotes) so malformed entries
 # cannot break out of the surrounding `window-rule { ... }` block or markers.
 collect_xe_vrr_match_lines() {
-    local matches_file="$1"
-    [[ -f "${matches_file}" && -r "${matches_file}" ]] || return 0
+    local rules="$1"
+    [[ -n $rules ]] || return 0
     if command -v awk >/dev/null 2>&1; then
         LC_ALL=C awk '
             {
@@ -82,7 +80,7 @@ collect_xe_vrr_match_lines() {
                 sub(/^[[:space:]]+/, "", s)
                 sub(/[[:space:]]+$/, "", s)
                 if (s == "" || s ~ /^#/ || s ~ /^\/\//) next
-                if (s !~ /^match[[:space:]]+/) {
+                if (s !~ /^match[[:space:]]+/ || index(s, "NIRIDESK-RENDER-GUARD")) {
                     printf "niri-render-guard warning: ignoring non-match line %d in xe-vrr-matches.conf\n", NR > "/dev/stderr"
                     next
                 }
@@ -146,81 +144,14 @@ collect_xe_vrr_match_lines() {
                 }
                 printf "    %s\n", s
             }
-        ' "${matches_file}"
+        ' <<<"$rules"
     fi
-}
-
-strip_legacy_guard_from_sibling_local() {
-    local target_real="$1"
-    local sibling_local sibling_real local_raw prefix suffix local_updated local_dir local_mode
-    sibling_local="$(dirname -- "${target_real}")/local.kdl"
-    [[ -f "${sibling_local}" && -r "${sibling_local}" ]] || return 0
-    sibling_real="$(readlink -f -- "${sibling_local}" 2>/dev/null || true)"
-    [[ -n "${sibling_real}" && "${sibling_real}" != "${target_real}" ]] || return 0
-    [[ -f "${sibling_real}" && -r "${sibling_real}" ]] || return 0
-
-    local_raw="$(<"${sibling_real}")"
-    if [[ "${local_raw}" != *"${BEGIN_MARKER}"*"${END_MARKER}"* ]]; then
-        return 0
-    fi
-
-    if "${dry_run}"; then
-        printf '[dry-run] Would strip legacy NIRIDESK-RENDER-GUARD block from %s.\n' "${sibling_real}"
-        return 0
-    fi
-
-    prefix="${local_raw%%"${BEGIN_MARKER}"*}"
-    suffix="${local_raw#*"${END_MARKER}"}"
-    suffix="${suffix#$'\r'}"
-    suffix="${suffix#$'\n'}"
-
-    if [[ -z "${suffix}" ]]; then
-        local_updated="${prefix%"${prefix##*[![:space:]]}"}"
-    else
-        if [[ "${prefix}" == *$'\n\n' && "${suffix}" == $'\n'* ]]; then
-            suffix="${suffix#$'\n'}"
-        elif [[ -z "${prefix}" ]]; then
-            while [[ "${suffix}" == $'\n'* ]]; do
-                suffix="${suffix#$'\n'}"
-            done
-        fi
-        local_updated="${prefix}${suffix}"
-    fi
-
-    local_dir="$(dirname -- "${sibling_real}")"
-    local_mode="$(LC_ALL=C stat -c '%a' -- "${sibling_real}" 2>/dev/null || printf '644')"
-    guard_tmp_file="$(mktemp "${local_dir}/.local.kdl.XXXXXX")" || return 0
-    local write_ok=0
-    if [[ -n "${local_updated}" ]]; then
-        printf '%s\n' "${local_updated}" > "${guard_tmp_file}" && write_ok=1
-    else
-        : > "${guard_tmp_file}" && write_ok=1
-    fi
-    if (( write_ok == 1 )) && chmod "${local_mode}" -- "${guard_tmp_file}"; then
-        mv -f -- "${guard_tmp_file}" "${sibling_real}" || rm -f -- "${guard_tmp_file}"
-    else
-        rm -f -- "${guard_tmp_file}"
-    fi
-    guard_tmp_file=""
 }
 
 guard_main() {
-    local target_exists=true
-    local real_path=""
-    local original=""
-    if [[ ! -e "${config_path}" ]]; then
-        if [[ -L "${config_path}" ]]; then
-            return 0
-        fi
-        target_exists=false
-        if ! "${dry_run}"; then
-            mkdir -p -- "$(dirname -- "${config_path}")" || return 0
-        fi
-        real_path="$(readlink -f -- "${config_path}" 2>/dev/null || printf '%s' "${config_path}")"
-    else
-        real_path="$(readlink -f -- "${config_path}")" || return 0
-        [[ -f "${real_path}" && -r "${real_path}" ]] || return 0
-        original="$(<"${real_path}")"
+    if ! render_open "$config_path"; then
+        render_note '配置目录忙、权限不安全或文件无法核实，已跳过更新。' 'Config busy, unsafe or unverifiable. Update skipped.'
+        return 0
     fi
 
     local by_paths=()
@@ -285,7 +216,7 @@ guard_main() {
     scan_drm_nodes
 
     # Guard against early-boot udev/module-probe race where dGPU (e.g. xe) has not finished probing yet.
-    if (( ${#by_paths[@]} <= 1 )) && [[ "${original}" == *"render-drm-device"* || -n "${NIRIDESK_PREFERRED_RENDER_BY_PATH:-}" ]]; then
+    if (( ${#by_paths[@]} <= 1 )) && { render_has_pin || [[ -n "${NIRIDESK_PREFERRED_RENDER_BY_PATH:-}" ]]; }; then
         if command -v udevadm >/dev/null 2>&1; then
             udevadm settle --timeout=2 >/dev/null 2>&1 || true
         fi
@@ -379,105 +310,56 @@ guard_main() {
     # optional `conf/xe-vrr-matches.conf` (see `xe-vrr-matches.conf.example`), or opt out anytime
     # via NIRIDESK_DISABLE_XE_VRR_QUIRK=1.
     local xe_quirk_block=""
-    local xe_matches_file xe_match_lines candidate_quirk quirk_valid
+    local xe_match_lines candidate_quirk
     if [[ "${display_driver}" == "xe" && "${NIRIDESK_DISABLE_XE_VRR_QUIRK:-0}" != "1" ]]; then
-        xe_matches_file="$(dirname -- "${real_path}")/xe-vrr-matches.conf"
-        xe_match_lines="$(collect_xe_vrr_match_lines "${xe_matches_file}")"
+        # Read once, then recheck the source at commit just like the two KDL
+        # leaves. A missing optional file is a valid empty match list.
+        if ! render_watch_rules; then
+            render_note '无法核实可变刷新率匹配文件，已保留原配置。' 'Could not verify the VRR match file. Existing configuration kept.'
+            return 0
+        fi
+        # shellcheck disable=SC2154 # captured by render_watch_rules above
+        xe_match_lines="$(collect_xe_vrr_match_lines "$render_bytes")" || return 1
         if [[ -n "${xe_match_lines}" ]]; then
             candidate_quirk="window-rule {
 ${xe_match_lines}
     variable-refresh-rate false
 }"
-            quirk_valid=1
-            if command -v niri >/dev/null 2>&1; then
-                guard_tmp_file="$(mktemp "${TMPDIR:-/tmp}/niridesk-xe-quirk.XXXXXX.kdl")" || quirk_valid=0
-                if (( quirk_valid == 1 )); then
-                    if printf '%s\n' "${candidate_quirk}" > "${guard_tmp_file}"; then
-                        if ! timeout --kill-after=2s 5s niri validate -c "${guard_tmp_file}" >/dev/null 2>&1; then
-                            printf 'niri-render-guard warning: xe-vrr-matches.conf failed niri validate; omitting xe VRR quirk while preserving render-drm-device.\n' >&2
-                            quirk_valid=0
-                        fi
-                    else
-                        quirk_valid=0
-                    fi
-                    rm -f -- "${guard_tmp_file}" 2>/dev/null || true
-                    guard_tmp_file=""
-                fi
-            fi
-            if (( quirk_valid == 1 )); then
+            if ! render_valid "$candidate_quirk"; then
+                render_note '可变刷新率匹配规则校验失败，仅保留渲染设备选择。' 'VRR rules failed validation. Keeping only the render selection.'
+            else
                 xe_quirk_block=$'\n'"// 仅在检测到主显示显卡使用 Intel xe 驱动且存在 xe-vrr-matches.conf 时注入：规避 DRM Page flip busy (EBUSY) 卡顿。
 ${candidate_quirk}"
             fi
         fi
     fi
 
-    local new_block
-    if [[ -n "${selected}" && "${selected}" != *\"* && "${selected}" != *\\* ]]; then
-        new_block="${BEGIN_MARKER}
-// 自动守护主渲染节点（由 niri-render-guard 在会话启动前校验）；
-// 更换显卡、PCIe 插槽或退回单显卡时会自动重选或解除锁定，避免 Niri 黑屏。
+    local body
+    local render_single='// 单显卡或未检测到多卡环境：由 Niri 原生自动选择渲染节点。'
+    local render_dual='// 自动守护主渲染节点（由 niri-render-guard 在会话启动前校验）；
+// 更换显卡、PCIe 插槽或退回单显卡时会自动重选或解除锁定，避免 Niri 黑屏。'
+    if [[ -n "$selected" && $selected != *\"* && $selected != *\\* && $selected != *[[:cntrl:]]* ]]; then
+        body="$render_dual
 debug {
-    render-drm-device \"${selected}\"
-}${xe_quirk_block}
-${END_MARKER}"
+    render-drm-device \"$selected\"
+}$xe_quirk_block"
     else
-        new_block="${BEGIN_MARKER}
-// 单显卡或未检测到多卡环境：由 Niri 原生自动选择渲染节点。${xe_quirk_block}
-${END_MARKER}"
+        body="$render_single$xe_quirk_block"
     fi
 
     if "${dry_run}"; then
         printf '[dry-run] Discovered %d GPU render node(s); selected=%s; display_driver=%s\n' "${#by_paths[@]}" "${selected:-<auto>}" "${display_driver:-<unknown>}"
     fi
 
-    local default_header
-    default_header=$'// NiriDesk · Auto-Managed GPU Render Guard & Driver Quirk Isolation\n// Responsibility: Holds the machine-local primary `render-drm-device` pin and driver-scoped VRR workarounds.\n// Isolation boundary: Managed exclusively by tools/niri-render-guard.sh; never touches conf/local.kdl or conf/custom-binds.kdl.'
-
-    local updated=""
-    if [[ "${original}" == *"${BEGIN_MARKER}"*"${END_MARKER}"* ]]; then
-        local prefix="${original%%"${BEGIN_MARKER}"*}"
-        local suffix="${original#*"${END_MARKER}"}"
-        updated="${prefix}${new_block}${suffix}"
-    else
-        local trimmed="${original%"${original##*[![:space:]]}"}"
-        if [[ -n "${trimmed}" ]]; then
-            updated="${trimmed}"$'\n\n'"${new_block}"
-        else
-            updated="${default_header}"$'\n\n'"${new_block}"
-        fi
-    fi
-
-    if "${target_exists}" && [[ "${updated}" == "${original}" ]]; then
-        if "${dry_run}"; then
-            printf '[dry-run] No changes needed in %s.\n' "${real_path}"
-        fi
-        strip_legacy_guard_from_sibling_local "${real_path}"
+    if ! render_prepare "$body"; then
+        render_note '标记冲突、手写配置、校验失败或迁移已禁用，已保留原件。' 'Conflicting markers, manual edits, validation failure or disabled migration. Originals kept.'
         return 0
     fi
-
-    if "${dry_run}"; then
-        if "${target_exists}"; then
-            printf '[dry-run] Would update %s with:\n%s\n' "${real_path}" "${new_block}"
-        else
-            printf '[dry-run] Would initialize %s with:\n%s\n' "${real_path}" "${updated}"
-        fi
-        strip_legacy_guard_from_sibling_local "${real_path}"
-        return 0
+    if ! "$dry_run"; then
+        render_publish || render_note '校验、原子替换或并发复核失败，已停止更新。' 'Validation, atomic replacement or conflict check failed. Update stopped.'
     fi
-
-    local dir_path orig_mode
-    dir_path="$(dirname -- "${real_path}")"
-    orig_mode="$(LC_ALL=C stat -c '%a' -- "${real_path}" 2>/dev/null || printf '644')"
-    guard_tmp_file="$(mktemp "${dir_path}/.render-guard.kdl.XXXXXX")" || return 0
-    if printf '%s\n' "${updated}" > "${guard_tmp_file}" && chmod "${orig_mode}" -- "${guard_tmp_file}"; then
-        mv -f -- "${guard_tmp_file}" "${real_path}" || rm -f -- "${guard_tmp_file}"
-    else
-        rm -f -- "${guard_tmp_file}"
-    fi
-    guard_tmp_file=""
-    strip_legacy_guard_from_sibling_local "${real_path}"
     return 0
 }
 
-guard_main || printf 'niri-render-guard warning: non-fatal guard check skipped\n' >&2
+guard_main || render_note '已跳过本次更新。' 'Update skipped.'
 exit 0

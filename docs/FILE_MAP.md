@@ -22,7 +22,9 @@
 | `.github/workflows/` | `ci.yml` 运行主干检查，`abi-canary.yml` 检查滚动更新，`release.yml` 分离构建、签名、发布与软件源部署 | 手动构建不读取发布签名密钥、不发布。仅匹配工作区版本的标签推送进入发布阶段 |
 | `tools/lib-gpu-topology.sh` | **共享只读 PCI GPU 拓扑分类库**：提供单一真源 `read_sysfs_line` 与 `classify_pci_gpu_kind`，被 `tools/niri-render-guard.sh` 与 `niri/scripts/gpu-run` 共同 `source` | 仅只读 sysfs，绝不打开 `/dev/dri/*` 或唤醒 `D3cold` 休眠独显 |
 | `tools/lib/` | `common.sh` 提供路径与进程工具。`bootstrap-*`、`control-*` 分别服务系统引导与用户部署。`check-config-*`、`check-rust-guards*` 和 `check-linkage-fixtures.sh` 执行配置、源码和链接门禁 | 仅作为库加载。部署进入暂存阶段才安装清理和回滚钩子，失败时保留无法安全还原的副本 |
+| `tools/lib/control-render.sh` | 在 `control.sh` 的私有暂存阶段核对渲染文件、本地覆盖和刷新率规则，交换前后对照实际文件身份 | 仅计划渲染项。旧块交给会话开始前的守护脚本迁移，部署不写 `local.kdl`。回归见 `packaging/tests/control.sh` |
 | `tools/niri-render-guard.sh` | `niri.service` `ExecStartPre` 主渲染卡拓扑守护脚本（复用 `tools/lib-gpu-topology.sh`）：动态扫描 `/dev/dri/by-path/pci-*-render`、`sysfs` APU/dGPU 拓扑与连接状态，维护 git-ignore 的 `niri/conf/render-guard.kdl`；无硬编码游戏名单，仅在主卡为 `xe`、未设 `NIRIDESK_DISABLE_XE_VRR_QUIRK=1` 且存在可选 `conf/xe-vrr-matches.conf` 时过滤并经 `niri validate -c` 后注入规避 | 状态一致时 0 磁盘写入；单卡/无独显主机自动解除锁定；KDL 越界/畸形行自动丢弃 |
+| `tools/lib-render-guard.sh`、`tools/lib-render-publish.sh` | 前者定位唯一受管块、核对生成内容与旧块归属，后者先验证两份候选和原件，再逐项交换并核实实际换出的文件。独立回归见 `tools/lib/check-render-guard.sh` | 配置冲突或不支持安全交换时保留用户版本。恢复用的私有目录位于目标同层并由 Git 忽略 |
 | `tools/system_optimize.sh` | 冗余旧桌面包逆向依赖审计（`--dry-run` / `--porcelain-cleanup`；已移除活跃依赖 `bluez-utils` 与 `brightnessctl`，`grim`/`slurp`/`satty` 注明为可选旧版回退）与可选官方增强包安装脚本（仅 `--execute` 才交互式执行 `sudo pacman`） | 清理使用 `pacman -R`，禁止 `-Rns` 与 `pacman -Sy <pkg>` |
 | `README.md` / `CHANGELOG.md` / `docs/ROADMAP.md` | 项目总览、18-Crate 拓扑、快捷键速查、版本变更日志与 `v0.2.0 → v1.0.0` 多版本路线图 | 保持通用 Arch Linux 视角与零失效链接 |
 | `HANDOVER.md` / `VALIDATION.md` | 架构演进交接备忘与 5 阶段 Chaos Monkey 验证规范 | 仅用于工程基线与验收参考 |
@@ -381,7 +383,7 @@
 
 | 边缘组件 / 文件 | 唯一归属模块 | 缺失 / 禁用 / 损坏时的影响 | 是否波及其他边缘功能或核心桌面 | 隔离与一键恢复路径 |
 | :--- | :--- | :--- | :--- | :--- |
-| `niri/conf/render-guard.kdl` | `tools/niri-render-guard.sh` | 仅失去多卡主渲染节点固定或 `xe` 特定 VRR 规避 | **否**（`optional=true`；绝不影响 `custom-binds.kdl`、`local.kdl` 或单卡启动） | 删除文件或重跑 `./tools/niri-render-guard.sh` 自动重建 |
+| `niri/conf/render-guard.kdl` | `tools/niri-render-guard.sh` | 可能沿用旧的主渲染节点或可变刷新率规则 | 仅迁移 `local.kdl` 内能确认来源的旧块，保留块外所有字节。检测到手写设置或冲突时停写 | 失败时自动回退未被另行修改的内容。原件、摘要及保留的交换文件见 [显卡守护](GPU_MONITORING.md) |
 | `niri/conf/custom-binds.kdl` | `niridesk_sys::niri::shortcuts` | 额外快捷键及其结构化编辑 | **否**（可选引用，写前全树校验，保留 `binds/*.kdl`） | Studio 的快捷键卡可撤销最后一次单条修改，首次创建的文件恢复为缺失 |
 | `niri/conf/custom-window-rules.kdl` | `niridesk_sys::window_rules` | 仅 Studio 定制的单应用浮动/透明/规则失效 | **否**（`optional=true`；写前必经全树 `niri validate -c`，内置 `windows.kdl`/`window-rules-games.kdl` 零影响） | Studio Domain 9 删除规则或清空/删除该文件即复原 |
 | `niri/conf/local.kdl` | 用户手写覆盖及已有旧快捷键受管段 | 本地覆盖与其中的快捷键 | **否**（可选引用，保留文件内其他内容） | 原文编辑器审阅备份，旧快捷键可在快捷键卡原位撤销 |
