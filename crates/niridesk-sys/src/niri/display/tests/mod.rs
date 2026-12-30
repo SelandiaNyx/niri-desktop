@@ -6,8 +6,9 @@ use super::plan::{Outputs, Plan};
 use crate::niri::{NiriLogicalOutput, NiriOutput, NiriOutputMode};
 
 mod editing;
-mod fixture;
+pub(super) mod fixture;
 mod planning;
+mod recovery;
 mod session;
 mod storage;
 

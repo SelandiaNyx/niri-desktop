@@ -386,6 +386,17 @@ async fn bundle_kdl_validates_the_local_include_graph_and_never_imports_a_startu
     assert_eq!(item.status, Status::Ready);
     assert!(!item.details.contains("private-"));
     assert!(!cx.target.state_dir.exists());
+    {
+        use crate::managed_file::{DirectoryLock, open_dir};
+        let _trial = DirectoryLock::acquire(open_dir(&cx.target.niri_dir).unwrap()).unwrap();
+        assert!(
+            plan.apply(Scope::Desktop, Default::default())
+                .await
+                .is_err()
+        );
+        assert!(!cx.target.state_dir.exists());
+        assert_eq!(fs::read_to_string(&target).unwrap(), before);
+    }
     let manual = cx.target.niri_dir.join("conf/manual.kdl");
     fs::write(&manual, "// local edit after confirmation\n").unwrap();
     assert!(
@@ -477,4 +488,56 @@ async fn bundle_raw_records_reject_name_extensions_sparse_and_hidden_aliases() {
         );
     }
     assert!(!cx.target.state_dir.exists());
+}
+
+#[tokio::test]
+async fn bundle_terminal_palette_does_not_follow_a_recreated_installation_link() {
+    let fx = Fixture::new();
+    let repo = fx.dir.join("checkout");
+    let rel = "theme/alacritty.toml";
+    for (root, red) in [(&fx.source.niri_dir, "#ABCDEF"), (&repo, "#111111")] {
+        fs::create_dir_all(root.join("theme")).unwrap();
+        fs::write(
+            root.join(rel),
+            format!("[colors.normal]\nred = \"{red}\"\n"),
+        )
+        .unwrap();
+    }
+    fs::create_dir_all(fx.target.niri_dir.parent().unwrap()).unwrap();
+    let replace = || {
+        let temporary = fx.dir.join("new-link");
+        symlink("../checkout", &temporary).unwrap();
+        fs::rename(temporary, &fx.target.niri_dir).unwrap();
+    };
+    replace();
+    fx.export().await;
+    let action = Scope::ThemeTerminal;
+    let preview = fx.plan(Action::Import).await;
+    replace();
+    assert!(preview.apply(action, Default::default()).await.is_err());
+    assert!(
+        fs::read_to_string(repo.join(rel))
+            .unwrap()
+            .contains("#111111")
+    );
+    fx.plan(Action::Import)
+        .await
+        .apply(action, Default::default())
+        .await
+        .unwrap();
+    let undo = fx.plan(Action::Undo).await;
+    replace();
+    assert!(undo.apply(action, Default::default()).await.is_err());
+    assert!(
+        fx.plan(Action::Undo)
+            .await
+            .apply(action, Default::default())
+            .await
+            .is_err()
+    );
+    assert!(
+        fs::read_to_string(repo.join(rel))
+            .unwrap()
+            .contains("#ABCDEF")
+    );
 }

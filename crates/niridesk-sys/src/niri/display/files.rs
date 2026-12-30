@@ -1,27 +1,32 @@
-//! User-only storage for Niri display previews. Resolve the XDG root once,
-//! allow a dotfile-manager link at niri/ and pin the actual directory. Never
-//! follow links for conf/, the display file, or the private undo record.
-//! All methods are blocking and called on a worker or the independent helper.
+//! Guard the Niri installation across the Studio form, child process, live
+//! preview, publication and compensation. One owned top-level installation
+//! link is allowed. The display trial holds the root lock until verification.
+//! All I/O is confined to the worker or the short-lived preview process.
 
-use std::fs::{self, File};
+mod history;
+mod transaction;
+use history::History;
+
+use std::fs::File;
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-
-use ring::digest::{Context, SHA256};
-use serde::{Deserialize, Serialize};
 
 use super::document::{self, MAX_BYTES, Rules};
 use super::fallback::Fallback;
-use super::model::{Checked, DisplayContext, DisplayEdit, DisplayError as Error};
+use super::model::{Checked, DisplayContext, DisplayError as Error};
 use super::plan::{Outputs, Plan, Targets};
-use crate::fs_safe::{ensure_owned_private_dir, resolve_xdg_dir_strict};
-use crate::managed_file::{DirectoryLock, Image, anchored, open_dir, replace, same_dir};
+use crate::{
+    fs_safe::{resolve_xdg_dir_strict, transaction::Snapshot},
+    managed_file::{DirectoryLock, Image, anchored, open_dir, same_dir},
+    niri::includes::{self, Tree},
+};
+use niridesk_config::proof;
+use ring::digest::{Context, SHA256};
 
 const BASE: &str = "config.kdl";
 const FILE: &str = "display-settings.kdl";
-const RECORD_LIMIT: usize = 8 * 1024 * 1024;
-const RECORD_VERSION: u8 = 1;
+const MANUAL: &str = "monitor.kdl";
 
 #[derive(Debug, Clone)]
 pub(super) struct Paths {
@@ -42,18 +47,6 @@ impl Paths {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Snapshot {
-    version: u8,
-    directory: (u64, u64),
-    reference: [u8; 32],
-    pub before: Option<Image>,
-    pub after: Option<Image>,
-    pub edits: Vec<DisplayEdit>,
-    can_undo: bool,
-}
-
 fn storage(e: io::Error) -> Error {
     match e.kind() {
         ErrorKind::WouldBlock => Error::Busy,
@@ -70,97 +63,126 @@ fn optional_dir(path: &Path) -> Checked<Option<File>> {
     }
 }
 
-fn read_config(root: &File) -> Checked<Image> {
-    Image::read(&anchored(root).join(BASE), MAX_BYTES)
-        .map_err(storage)?
-        .ok_or(Error::Configuration)
+fn image(raw: &Snapshot) -> Checked<Image> {
+    let text = std::str::from_utf8(&raw.data)
+        .map_err(|_| Error::Configuration)?
+        .to_owned();
+    let image = Image {
+        text,
+        mode: raw.stamp.mode,
+    };
+    image.validate(MAX_BYTES).map_err(storage)?;
+    Ok(image)
 }
 
-/// Retain the last good undo until the file watcher's effects have been
-/// observed. If a reload fails, both the settings and their undo slot must
-/// go back together. A newer user edit to either file takes precedence.
-pub(super) struct RecordWrite {
-    state: File,
-    name: String,
-    previous: Option<Image>,
-    written: Option<Image>,
+fn read(root: &Path, name: &str) -> Checked<Option<Snapshot>> {
+    includes::read(root, Path::new(name)).map_err(storage)
 }
 
-impl RecordWrite {
-    fn restore(self) -> Checked<()> {
-        replace(
-            &self.state,
-            &self.name,
-            RECORD_LIMIT,
-            &self.written,
-            &self.previous,
-        )
-        .map_err(|_| Error::RecoveryIncomplete)
-    }
+fn directory(file: &File) -> Checked<(u64, u64)> {
+    let meta = file.metadata().map_err(storage)?;
+    Ok((meta.dev(), meta.ino()))
 }
 
 pub(super) struct Store {
     paths: Paths,
+    canonical: PathBuf,
+    installation: String,
     root: File,
     directory: (u64, u64),
-    config: Image,
+    config: Snapshot,
     fallback: Fallback,
+    manual: Option<Snapshot>,
     conf: Option<File>,
+    conf_id: Option<(u64, u64)>,
+    target: Option<Snapshot>,
+    history: Checked<History>,
     pub original: Option<Image>,
-    // Keep the lock all the way through rollback or final readback.
-    _lease: Option<DirectoryLock>,
+    lease: Option<DirectoryLock>,
 }
 
 impl Store {
     pub fn open(paths: Paths, exclusive: bool) -> Checked<Self> {
-        let canonical = fs::canonicalize(&paths.niri).map_err(storage)?;
+        let (canonical, installation) =
+            Tree::installation(&paths.niri.join(BASE)).map_err(storage)?;
         let root = open_dir(&canonical).map_err(storage)?;
         let lease = if exclusive {
             Some(DirectoryLock::acquire(root.try_clone().map_err(storage)?).map_err(storage)?)
         } else {
             None
         };
-        let meta = root.metadata().map_err(storage)?;
-        let directory = (meta.dev(), meta.ino());
-        let config = read_config(&root)?;
-        let fallback = Fallback::load(&root, &config.text)?;
-        let conf = optional_dir(&anchored(&root).join("conf"))?;
-        let original = match &conf {
-            Some(dir) => Image::read(&anchored(dir).join(FILE), MAX_BYTES).map_err(storage)?,
-            None => None,
+        let directory = directory(&root)?;
+        let config = read(&canonical, BASE)?.ok_or(Error::Configuration)?;
+        let fallback = Fallback::load(&root, &image(&config)?.text)?;
+        let manual = if let Some(expected) = &fallback.manual {
+            let raw = read(&canonical, MANUAL)?.ok_or(Error::Conflict)?;
+            if &image(&raw)? != expected {
+                return Err(Error::Conflict);
+            }
+            Some(raw)
+        } else {
+            None
         };
-        Ok(Self {
+        let conf = optional_dir(&anchored(&root).join("conf"))?;
+        let conf_id = conf.as_ref().map(self::directory).transpose()?;
+        let target = if conf.is_some() {
+            read(&canonical, document::DISPLAY_FILE)?
+        } else {
+            None
+        };
+        let original = target.as_ref().map(image).transpose()?;
+        // A damaged history must not hide the observed display topology.
+        // Writers still refuse to touch it before issuing any live action.
+        let history = History::read(&paths.state, directory);
+        let store = Self {
             paths,
+            canonical,
+            installation,
             root,
             directory,
             config,
             fallback,
+            manual,
             conf,
+            conf_id,
+            target,
+            history,
             original,
-            _lease: lease,
-        })
-    }
-
-    pub fn revision(&self) -> [u8; 32] {
-        self.revision_for(self.original.as_ref())
-    }
-
-    fn revision_for(&self, settings: Option<&Image>) -> [u8; 32] {
-        let mut context = Context::new(&SHA256);
-        context.update(&self.directory.0.to_le_bytes());
-        context.update(&self.directory.1.to_le_bytes());
-        for entry in [Some(&self.config), self.fallback.manual.as_ref(), settings] {
-            context.update(&[u8::from(entry.is_some())]);
-            let Some(image) = entry else {
-                continue;
-            };
-            context.update(&image.mode.to_le_bytes());
-            context.update(&image.text.len().to_le_bytes());
-            context.update(image.text.as_bytes());
+            lease,
+        };
+        store.verify_files(store.target.as_ref())?;
+        if exclusive {
+            store.history()?;
         }
-        let mut revision = [0; 32];
-        revision.copy_from_slice(context.finish().as_ref());
-        revision
+        Ok(store)
+    }
+
+    fn history(&self) -> Checked<&History> {
+        self.history.as_ref().map_err(|e| *e)
+    }
+
+    /// A form is short-lived. It binds both clocks and inode identities of
+    /// every observed file and the undo slot, including optional absence.
+    pub fn revision(&self) -> [u8; 32] {
+        let mut hash = Context::new(&SHA256);
+        hash.update(self.installation.as_bytes());
+        for (name, file) in [
+            (BASE, Some(&self.config)),
+            (MANUAL, self.manual.as_ref()),
+            (FILE, self.target.as_ref()),
+        ] {
+            hash.update(proof::version(name, file).as_bytes());
+        }
+        if let Some((dev, ino)) = self.conf_id {
+            hash.update(&dev.to_le_bytes());
+            hash.update(&ino.to_le_bytes());
+        }
+        if let Ok(history) = &self.history {
+            history.bind(&mut hash);
+        }
+        let mut result = [0; 32];
+        result.copy_from_slice(hash.finish().as_ref());
+        result
     }
 
     fn text(&self) -> &str {
@@ -178,47 +200,12 @@ impl Store {
 
     pub fn context(&self, outputs: &Outputs) -> Checked<DisplayContext> {
         let targets = self.targets(outputs)?;
-        let can_undo = self.undo().is_ok_and(|snapshot| {
-            super::plan::Plan::new(outputs.clone(), targets.clone(), snapshot.edits).is_ok()
-        });
+        let can_undo = self.undo(outputs, &targets).is_ok();
         Ok(DisplayContext {
             targets,
             revision: self.revision(),
             can_undo,
         })
-    }
-
-    fn record_name(&self) -> String {
-        let (dev, ino) = self.directory;
-        format!("undo-{dev:x}-{ino:x}.json")
-    }
-
-    pub fn undo(&self) -> Checked<Snapshot> {
-        let state = optional_dir(&self.paths.state)?.ok_or(Error::NoUndo)?;
-        if state.metadata().map_err(storage)?.mode() & 0o077 != 0 {
-            return Err(Error::NoUndo);
-        }
-        let record = Image::read(&anchored(&state).join(self.record_name()), RECORD_LIMIT)
-            .map_err(storage)?
-            .ok_or(Error::NoUndo)?;
-        if record.mode != 0o600 {
-            return Err(Error::NoUndo);
-        }
-        let snapshot: Snapshot = serde_json::from_str(&record.text).map_err(|_| Error::NoUndo)?;
-        if snapshot.version != RECORD_VERSION
-            || snapshot.directory != self.directory
-            || snapshot.reference != self.revision()
-            || !snapshot.can_undo
-            || snapshot.after != self.original
-            || snapshot.edits.is_empty()
-        {
-            return Err(Error::NoUndo);
-        }
-        if let Some(image) = &snapshot.before {
-            image.validate(MAX_BYTES).map_err(storage)?;
-            Rules::parse(&image.text)?;
-        }
-        Ok(snapshot)
     }
 
     pub fn desired(&self, text: String) -> Option<Image> {
@@ -237,127 +224,41 @@ impl Store {
     }
 
     pub fn unchanged(&self) -> Checked<()> {
-        self.check_image(&self.original)
+        self.verify_files(self.target.as_ref())?;
+        self.history()?.verify(self)
     }
 
-    fn check_image(&self, expected: &Option<Image>) -> Checked<()> {
-        let root = fs::canonicalize(&self.paths.niri).map_err(storage)?;
-        if !same_dir(&self.root, &root).map_err(storage)?
-            || read_config(&self.root)? != self.config
-            || !self.fallback.unchanged(&self.root)?
+    fn verify_root(&self) -> Checked<()> {
+        let (canonical, key) =
+            Tree::installation(&self.paths.niri.join(BASE)).map_err(|_| Error::Conflict)?;
+        if self.canonical != canonical
+            || self.installation != key
+            || !same_dir(&self.root, &canonical).map_err(storage)?
         {
             return Err(Error::Conflict);
         }
         let path = anchored(&self.root).join("conf");
-        if let Some(dir) = &self.conf {
-            if !same_dir(dir, &path).map_err(storage)?
-                || Image::read(&anchored(dir).join(FILE), MAX_BYTES).map_err(storage)? != *expected
-            {
+        if let Some(conf) = &self.conf {
+            if !same_dir(conf, &path).map_err(storage)? || self.conf_id != Some(directory(conf)?) {
                 return Err(Error::Conflict);
             }
-        } else if expected.is_some() || optional_dir(&path)?.is_some() {
+        } else if optional_dir(&path)?.is_some() {
             return Err(Error::Conflict);
         }
         Ok(())
     }
 
-    /// Called after validation, explicit confirmation and a fresh output
-    /// readback. Record both versions before any live configuration write.
-    pub fn save(
-        &mut self,
-        desired: &Option<Image>,
-        edits: Vec<DisplayEdit>,
-        undo: bool,
-    ) -> Checked<RecordWrite> {
-        if self._lease.is_none() {
-            return Err(Error::Busy);
-        }
-        self.unchanged()?;
-        let snapshot = Snapshot {
-            version: RECORD_VERSION,
-            directory: self.directory,
-            reference: self.revision_for(desired.as_ref()),
-            before: self.original.clone(),
-            after: desired.clone(),
-            edits,
-            can_undo: !undo,
-        };
-        let text = serde_json::to_string(&snapshot).map_err(|_| Error::Storage)?;
-        if text.len() > RECORD_LIMIT {
-            return Err(Error::Storage);
-        }
-        ensure_owned_private_dir(&self.paths.state).map_err(storage)?;
-        let state = open_dir(&self.paths.state).map_err(storage)?;
-        let name = self.record_name();
-        let previous = Image::read(&anchored(&state).join(&name), RECORD_LIMIT).map_err(storage)?;
-        let written = Some(Image { text, mode: 0o600 });
-        replace(&state, &name, RECORD_LIMIT, &previous, &written).map_err(storage)?;
-        let record = RecordWrite {
-            state,
-            name,
-            previous,
-            written,
-        };
-        if let Err(e) = self.publish(desired) {
-            record.restore()?;
-            return Err(e);
-        }
-        Ok(record)
-    }
-
-    pub fn check_publication(
-        &self,
-        installed: &Option<Image>,
-        record: &RecordWrite,
-    ) -> Checked<()> {
-        self.check_image(installed)?;
-        if !same_dir(&record.state, &self.paths.state).map_err(storage)?
-            || Image::read(&anchored(&record.state).join(&record.name), RECORD_LIMIT)
-                .map_err(storage)?
-                != record.written
+    fn verify_files(&self, expected: Option<&Snapshot>) -> Checked<()> {
+        self.verify_root()?;
+        if read(&self.canonical, BASE)?.as_ref() != Some(&self.config)
+            || !self.fallback.unchanged(&self.root)?
+            || self.manual.is_some() && read(&self.canonical, MANUAL)? != self.manual
+            || self.conf.is_some()
+                && read(&self.canonical, document::DISPLAY_FILE)?.as_ref() != expected
+            || self.conf.is_none() && expected.is_some()
         {
             return Err(Error::Conflict);
         }
-        Ok(())
-    }
-
-    /// A successful write can trigger Niri's file watcher. If the effective
-    /// layout then disagrees, atomically put the previous bytes back, but
-    /// never overwrite a concurrent edit or a replacement directory.
-    pub fn reverse_publication(
-        &self,
-        installed: &Option<Image>,
-        record: RecordWrite,
-    ) -> Checked<()> {
-        if installed == &self.original {
-            return record.restore();
-        }
-        let root = fs::canonicalize(&self.paths.niri).map_err(storage)?;
-        let dir = self.conf.as_ref().ok_or(Error::Storage)?;
-        if !same_dir(&self.root, &root).map_err(storage)?
-            || !same_dir(dir, &anchored(&self.root).join("conf")).map_err(storage)?
-        {
-            return Err(Error::Conflict);
-        }
-        replace(dir, FILE, MAX_BYTES, installed, &self.original).map_err(storage)?;
-        record.restore()
-    }
-
-    fn publish(&mut self, desired: &Option<Image>) -> Checked<()> {
-        self.unchanged()?;
-        if self.original == *desired {
-            return Ok(());
-        }
-        if self.conf.is_none() {
-            let path = anchored(&self.root).join("conf");
-            fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&path)
-                .map_err(storage)?;
-            self.conf = Some(open_dir(&path).map_err(storage)?);
-        }
-        let conf = self.conf.as_ref().ok_or(Error::Storage)?;
-        replace(conf, FILE, MAX_BYTES, &self.original, desired).map_err(storage)?;
-        Ok(())
+        self.verify_root()
     }
 }

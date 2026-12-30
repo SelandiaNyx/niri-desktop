@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 
-use crate::domains::set_pointer;
+use crate::domains::widgets_kit::build_compact_dropdown;
 
 pub(super) const CURSOR_SIZE_PRESETS: [u32; 4] = [20, 24, 32, 48];
 
@@ -40,10 +40,9 @@ pub(super) fn populate_dropdown_with_selection(
         dd.set_sensitive(false);
         return Vec::new();
     }
-    let mut list = items.to_vec();
-    if !active.is_empty() && !list.iter().any(|x| x == active) {
-        list.insert(0, active.to_string());
-    }
+    // An unresolved manual preference belongs in the badge, never in
+    // the set of choices that the catalog claims to have found.
+    let list = items.to_vec();
     let refs: Vec<&str> = list.iter().map(String::as_str).collect();
     let model = gtk4::StringList::new(&refs);
     dd.set_model(Some(&model));
@@ -62,13 +61,13 @@ pub(super) fn make_searchable_dropdown() -> gtk4::DropDown {
         gtk4::Expression::NONE,
         "string",
     );
-    let dd = gtk4::DropDown::new(Option::<gtk4::StringList>::None, Some(expr));
+    let dd = build_compact_dropdown(&[], 22);
+    dd.set_expression(Some(expr));
     dd.add_css_class("nd-user-content");
     dd.set_enable_search(true);
     dd.set_search_match_mode(gtk4::StringFilterMatchMode::Substring);
     dd.set_hexpand(true);
     dd.set_sensitive(false);
-    set_pointer(&dd);
     dd
 }
 
@@ -94,6 +93,7 @@ pub(super) struct FontsCardRefs {
     pub(super) cursor_size_spin: gtk4::SpinButton,
     pub(super) cursor_active_badge: gtk4::Label,
     pub(super) apply_cursor_btn: gtk4::Button,
+    pub(super) apply_size_btn: gtk4::Button,
     pub(super) size_pills: Rc<RefCell<Vec<(u32, gtk4::Button)>>>,
     pub(super) ui_font_list: Rc<RefCell<Vec<String>>>,
     pub(super) mono_font_list: Rc<RefCell<Vec<String>>>,

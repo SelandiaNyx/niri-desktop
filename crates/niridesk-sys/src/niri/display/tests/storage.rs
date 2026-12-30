@@ -36,3 +36,50 @@ fn refuse_redirected_display_files_and_hardlinks() {
     assert!(Store::open(paths, true).is_err());
     assert_eq!(fs::read_to_string(other).unwrap(), "// untouched\n");
 }
+
+#[test]
+fn resolve_one_relative_root_only_and_reject_second_or_intermediate_links() {
+    let (dir, mut paths) = config();
+    let actual = paths.niri.clone();
+    let root = actual.file_name().unwrap();
+    let alias = dir.join("visible");
+    let second = dir.join("second");
+    symlink(root, &alias).unwrap();
+    symlink("visible", &second).unwrap();
+    paths.niri = second;
+    assert!(Store::open(paths.clone(), true).is_err());
+    let parent = dir.join("parent");
+    symlink(dir.path(), &parent).unwrap();
+    paths.niri = parent.join(root);
+    assert!(Store::open(paths.clone(), true).is_err());
+    paths.niri = alias;
+    assert!(Store::open(paths, true).is_ok());
+}
+
+#[test]
+fn recovery_cannot_overwrite_an_identical_replacement_after_publication() {
+    let (_dir, paths) = config();
+    let mut store = Store::open(paths.clone(), true).unwrap();
+    let mut output = sample();
+    let mut plan = plan("", output.clone(), |next| next.scale = 1.5).unwrap();
+    let desired = store.desired(store.merge(&plan).unwrap());
+    output.logical.as_mut().unwrap().scale = 1.5;
+    plan.outputs.insert(output.name.clone(), output);
+    let edits = plan.undo_edits(&plan.outputs).unwrap();
+    let record = store.save(&desired, edits, &plan.after, false).unwrap();
+    store
+        .check_publication(&desired, &record, &plan.outputs, false)
+        .unwrap();
+    let target = paths.niri.join("conf/display-settings.kdl");
+    let bytes = fs::read(&target).unwrap();
+    crate::fs_safe::atomic_write_bytes_strict(&target, &bytes, 0o600, true).unwrap();
+    assert_eq!(
+        store.check_publication(&desired, &record, &plan.outputs, false),
+        Err(DisplayError::Conflict)
+    );
+    assert_eq!(
+        store.reverse_publication(&desired, record),
+        Err(DisplayError::Conflict)
+    );
+    assert_eq!(fs::read(&target).unwrap(), bytes);
+}

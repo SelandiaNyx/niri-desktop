@@ -108,7 +108,9 @@ impl NetworkManagerClient {
     pub async fn status(&self) -> Result<NetworkStatus, DbusServiceError> {
         with_dbus_timeout(DBUS_CALL_TIMEOUT, "NM status", async {
             let proxy = self.nm_proxy().await?;
-            let nm_state: u32 = proxy.get_property("State").await.unwrap_or(0);
+            // A missing service is distinct from a live manager reporting
+            // NM_STATE_UNKNOWN (0). Do not invent a usable radio snapshot.
+            let nm_state: u32 = proxy.get_property("State").await?;
             let connectivity: u32 = proxy.get_property("Connectivity").await.unwrap_or(0);
             let primary_raw: String = proxy.get_property("PrimaryConnectionType").await.unwrap_or_default();
             let primary_connection_type = sanitize_display_text(&primary_raw, MAX_NM_CONN_TYPE_CHARS);
@@ -392,4 +394,3 @@ pub fn classify_nm_wifi_security(flags: u32, wpa_flags: u32, rsn_flags: u32) -> 
         WifiSecurity::Open
     }
 }
-

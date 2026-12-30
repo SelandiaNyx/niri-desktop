@@ -45,19 +45,19 @@ pub use crate::dbus_services::{
     PolkitAuthPrompt, PolkitHelperOutcome, PowerProfilesClient, WifiAccessPoint, WifiSecurity,
     authenticate_polkit_cookie, is_excluded_mpris_bus_name, matches_gaming_window,
 };
+pub use crate::cmd_env::sanitized_tokio_reexec;
 pub use crate::desktop_appearance::{
-    CursorThemeInfo, DesktopAppearanceApplyOutcome, DesktopAppearanceSnapshot, FontCatalogSnapshot,
-    GtkAppearanceSettings, IconThemeInfo, apply_cursor_theme_and_size,
-    default_gtk_settings_paths, default_icon_search_dirs,
+    CursorThemeInfo, DesktopAppearanceSnapshot, FontCatalogSnapshot,
+    IconThemeInfo,
+    default_icon_search_dirs,
     discover_icon_and_cursor_themes, format_gtk_font_name, parse_fc_list_fonts,
-    parse_gtk_settings_ini, patch_gtk_settings_ini, patch_input_kdl_cursor,
-    probe_desktop_appearance_snapshot, probe_font_catalog, read_gtk_settings_ini_at,
+    probe_desktop_appearance_snapshot, probe_font_catalog,
     scan_icon_and_cursor_themes_in, split_gtk_font_name, validate_cursor_size,
     validate_font_family_name, validate_font_size_pt, validate_theme_id, visible_icon_themes,
-    write_gtk_settings_ini_at,
 };
 pub use crate::lunar_calendar::{LunarDate, gregorian_to_lunar, solar_term_for_date};
 pub use crate::niri::{
+    KdlBackup, KdlBackupDraft, KdlBackupIndex, KdlFileReview, KdlFileStatus, KdlRestoreReview,
     ConfigSnapshotMeta, DisplayOutputConfig, EdidFallbackReason, LayoutSwitchTarget, NiriAction,
     NiriCast, NiriCastKind, NiriCastTarget, NiriClient, NiriError, NiriEvent, NiriKeyboardLayouts,
     NiriKeybind, NiriLayerSurface, NiriLiveState, NiriLogicalOutput, NiriOutput, NiriOutputAction,
@@ -143,6 +143,6 @@ pub use crate::workspaces_config::{
     MAX_NAMED_WORKSPACES, MAX_WORKSPACE_NAME_CHARS, NAMED_WORKSPACES_BEGIN_MARKER,
     NAMED_WORKSPACES_END_MARKER, NAMED_WORKSPACES_FILE_HEADER, NAMED_WORKSPACES_REL_PATH,
     NamedWorkspaceSpec, load_named_workspaces, parse_named_workspaces_from_kdl,
-    render_named_workspaces_block, save_named_workspaces_validated,
-    upsert_named_workspaces_in_kdl, validate_named_workspaces, validate_workspaces_kdl_text,
+    render_named_workspaces_block, upsert_named_workspaces_in_kdl, validate_named_workspaces,
+    validate_workspaces_kdl_text,
 };

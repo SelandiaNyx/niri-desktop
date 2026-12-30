@@ -52,7 +52,44 @@ async fn no_early_confirmation_and_frame_lengths_are_bounded_before_allocation()
         ));
     }
     assert_eq!(
-        send(&mut a, &PreviewRequest::Undo, 1).await,
+        send(&mut a, &PreviewRequest::Undo { revision: [0; 32] }, 1).await,
         Err(Error::Invalid)
     );
+}
+
+#[test]
+fn unversioned_undo_is_never_accepted() {
+    assert!(serde_json::from_str::<PreviewRequest>("\"Undo\"").is_err());
+    let revision = [7u8; 32];
+    let request = PreviewRequest::Undo { revision };
+    let bytes = serde_json::to_vec(&request).unwrap();
+    assert!(matches!(serde_json::from_slice::<PreviewRequest>(&bytes),
+        Ok(PreviewRequest::Undo{revision:seen}) if seen==revision));
+}
+
+// Real monotonic time, using only two socketpairs. The client must be able
+// to keep a change in the last second. A delayed main loop gets no grace
+// period and cannot convert an automatic rollback to an accepted vote.
+#[tokio::test]
+async fn last_second_is_open_but_a_late_click_cannot_keep() {
+    async fn trial(delay: Duration) -> bool {
+        let (mut guard, mut ui) = UnixStream::pair().unwrap();
+        let click = async {
+            assert!(matches!(
+                read::<_, Message>(&mut ui, REPLY_LIMIT).await,
+                Ok(Message::Ready)
+            ));
+            tokio::time::sleep(delay).await;
+            ui.write_u8(KEEP).await.unwrap();
+        };
+        let (result, ()) = tokio::join!(vote(&mut guard, CONFIRM_TIME), click);
+        result
+    }
+    assert_eq!(CONFIRM_TIME, Duration::from_secs(10));
+    let (on_time, late) = tokio::join!(
+        trial(Duration::from_millis(9020)),
+        trial(Duration::from_millis(10050))
+    );
+    assert!(on_time);
+    assert!(!late);
 }

@@ -10,7 +10,7 @@ use std::time::Duration;
 use niridesk_ipc::{DaemonRequest, DaemonResponse, IpcClient};
 use niridesk_sys::{
     AspectCategory, AudioController, BluetoothSnapshot, BluezClient,
-    HardwareMonitor, NetworkManagerClient, NiriClient, NiriOutput, NiriSnapshotManager,
+    HardwareMonitor, NetworkManagerClient, NiriClient, NiriOutput,
     PowerProfilesClient, ProcessSampler, UserDesktopState, WallpaperItem, WallpaperKind,
     WallpaperLibrarySnapshot, WallpaperResolution, WallpaperSource, WallpaperStateFile,
     default_color_swatches_json_path, detect_cpu_topology, detect_optional_tools,
@@ -84,8 +84,6 @@ pub(super) fn build_fast_seed_wallpaper_library(
     }
 }
 
-// Single internal call site (`bridge_ipc`); borrows 9 distinct runtime handles/paths without a throwaway context struct.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn hydrate_all_domains_async(
     mut data: StudioInitialData,
     socket_path: &Path,
@@ -94,7 +92,6 @@ pub(super) async fn hydrate_all_domains_async(
     hw_monitor: &Arc<Mutex<Option<HardwareMonitor>>>,
     proc_sampler: &Arc<Mutex<Option<ProcessSampler>>>,
     niri_root_config: &Path,
-    snapshot_mgr: &NiriSnapshotManager,
 ) -> StudioInitialData {
     let base_snap = data.shell_snapshot.clone();
     let ipc_fut = async move {
@@ -283,7 +280,6 @@ pub(super) async fn hydrate_all_domains_async(
 
     let wp_state_clone = data.wallpaper_state.clone();
     let seed_wp = data.wallpaper_library.clone();
-    let snap_mgr_c = snapshot_mgr.clone();
     let fs_fut = tokio::task::spawn_blocking(move || {
         // Local wallpapers are strictly fixed to `~/Pictures/Wallpapers` (SHA-256 deduplicated);
         // Steam Workshop `431960` libraries are discovered alongside automatically.
@@ -296,7 +292,6 @@ pub(super) async fn hydrate_all_domains_async(
         let desktop_apps = scan_desktop_apps();
         let desktop_index = crate::domains::DesktopAppIndex::from_apps(&desktop_apps);
         let caches = inspect_user_caches();
-        let snaps = snap_mgr_c.list_snapshots().unwrap_or_default();
         let swatches = load_swatches_json(&default_color_swatches_json_path());
         // The notification card opens its own reviewed database snapshot
         // on demand. Never seed it from a potentially stale legacy JSON file.
@@ -309,7 +304,6 @@ pub(super) async fn hydrate_all_domains_async(
             wp_lib,
             (desktop_apps, desktop_index),
             caches,
-            snaps,
             swatches,
             opt_tools,
             avail_tz,
@@ -387,7 +381,6 @@ pub(super) async fn hydrate_all_domains_async(
         wp_lib,
         (apps, index),
         caches,
-        snaps,
         swatches,
         opt_tools,
         avail_tz,
@@ -400,7 +393,6 @@ pub(super) async fn hydrate_all_domains_async(
         data.desktop_apps = apps;
         data.desktop_index = index;
         data.cache_inspection = caches;
-        data.snapshots = snaps;
         data.color_swatches = swatches;
         data.hidraw_devices = hidraw_devs;
         data.mangohud = mangohud;

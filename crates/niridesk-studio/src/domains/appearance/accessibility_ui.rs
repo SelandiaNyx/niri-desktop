@@ -1,454 +1,252 @@
-//! Card `"appearance-accessibility"` — Global Accessibility Hub synchronizing high contrast,
-//! cursor size, text scale, and reduced motion across Studio, GTK3/4, Niri KDL, and `gsettings`.
-//!
-//! - **What this file owns**:
-//!   - 4-preset quick profile switcher (`Standard`, `VisionComfort`, `HighContrastLarge`, `MotionSafe`).
-//!   - High-contrast and global reduced-motion switches synchronized with `AppearanceSyncHooks`.
-//!   - Cursor size (`24/32/48px`) and text scale (`100/115/125/135%`) selectors.
-//!   - One-click baseline restoration (`restore_accessibility_baseline`).
-//! - **Does NOT own**: Color preset catalog (`themes_presets/`) or font/icon pickers (`fonts_sync/`).
-//! - **Safety invariants**: All file/KDL/`gsettings` operations run off the GTK main thread via
-//!   `coord.spawn_scoped(async move { tokio::task::spawn_blocking(...).await })`.
+//! Accessibility suggestions are local drafts, never a hidden global write.
+//! The two original rows for motion and contrast now have explicit scopes.
+//! Every action goes through object_review. Nothing reads or restores the
+//! stale legacy baseline, restarts an application, or changes opacity.
 
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
-
+use super::{
+    AppearanceSyncHooks,
+    object_review::{Draft, Reviewer},
+};
+use crate::{
+    desktop_settings::{Key, Value},
+    domains::{
+        DomainCoordinator, build_list, build_list_row, build_section_card, build_segmented,
+        make_pill_button, set_pointer,
+    },
+    runtime::StudioRuntime,
+};
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::os_convergence::{
-    AccessibilityPreset, AccessibilityState, apply_accessibility_state, probe_accessibility_state,
-    restore_accessibility_baseline,
-};
+use niridesk_sys::os_convergence::AccessibilityPreset;
+use std::{cell::Cell, rc::Rc};
 
-use super::AppearanceSyncHooks;
-use crate::domains::sanitize::sanitize_error_text;
-use crate::domains::{
-    DomainCoordinator, build_list, build_list_row, build_section_card, build_segmented,
-    make_pill_button, set_pointer,
-};
-use crate::runtime::StudioRuntime;
+type ReviewAction = Rc<dyn Fn(&gtk4::Button, Draft)>;
 
-fn set_weak_label(w: &glib::WeakRef<gtk4::Label>, text: &str) {
-    if let Some(lbl) = w.upgrade() {
-        lbl.set_text(text);
-    }
+fn action(
+    trailing: &gtk4::Box,
+    lane: &ReviewAction,
+    loc: UiLocale,
+    key: Key,
+    value: impl Fn() -> Option<Value> + 'static,
+) {
+    let button = make_pill_button(tr(loc, "预览", "Review"), false);
+    let lane = lane.clone();
+    button.connect_clicked(move |button| {
+        lane(
+            button,
+            Draft {
+                key,
+                value: value(),
+            },
+        )
+    });
+    trailing.append(&button);
 }
 
-fn set_weak_switch(w: &glib::WeakRef<gtk4::Switch>, active: bool) {
-    if let Some(sw) = w.upgrade() {
-        sw.set_active(active);
-    }
+fn flag(
+    list: &gtk4::Box,
+    lane: &ReviewAction,
+    loc: UiLocale,
+    key: Key,
+    title: &str,
+    hint: &str,
+) -> gtk4::Switch {
+    let row = build_list_row(None, title, Some(hint), false);
+    let switch = gtk4::Switch::builder()
+        .valign(gtk4::Align::Center)
+        .active(key == Key::Animations)
+        .build();
+    set_pointer(&switch);
+    switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[row
+        .title
+        .upcast_ref()])]);
+    row.trailing.append(&switch);
+    let weak = switch.downgrade();
+    action(&row.trailing, lane, loc, key, move || {
+        let active = weak.upgrade()?.is_active();
+        Some(if key == Key::Reduced {
+            Value::Name(if active { "reduce" } else { "no-preference" }.to_owned())
+        } else {
+            Value::Flag(active)
+        })
+    });
+    list.append(&row.root);
+    switch
 }
 
-fn set_weak_btn_sensitive(w: &glib::WeakRef<gtk4::Button>, sensitive: bool) {
-    if let Some(btn) = w.upgrade() {
-        btn.set_sensitive(sensitive);
-    }
-}
-
-/// Build Domain 1 card `"appearance-accessibility"` inside Sub-tab `"layout"`.
 pub(super) fn build_accessibility_card(
     runtime: &StudioRuntime,
     coord: &DomainCoordinator,
-    hooks: &AppearanceSyncHooks,
+    _hooks: &AppearanceSyncHooks,
     loc: UiLocale,
 ) -> gtk4::Box {
-    let (card, actions, body) = build_section_card(
+    let (card, _, body) = build_section_card(
         tr(loc, "无障碍与视觉舒适度", "Accessibility & Visual Comfort"),
         Some(tr(
             loc,
-            "一键联动高对比度、大号指针、全局字号缩放与减弱动效，同步至 GTK、Niri 与门户设置。",
-            "Coordinate high contrast, large cursors, text scaling, and reduced motion across GTK, Niri, and portal settings.",
+            "以下均为草稿。选择方案只会填入建议值，预览单项时可查看目标当前值并撤销。",
+            "These are drafts. Presets fill in suggestions. Review an individual destination to see its current value or undo a change.",
         )),
     );
-
-    let restore_btn = make_pill_button(tr(loc, "恢复基线", "Restore"), false);
-    restore_btn.set_sensitive(false);
-    actions.append(&restore_btn);
-
-    let list = build_list();
-    body.append(&list);
-
-    let state = Rc::new(RefCell::new(AccessibilityState::default()));
-    let updating = Rc::new(Cell::new(false));
-
-    let status_lbl = gtk4::Label::new(Some(tr(
+    let status = gtk4::Label::new(Some(tr(
         loc,
-        "正在读取无障碍设置…",
-        "Reading accessibility settings…",
+        "每次只更改选中的一项。其他设置保持不变。",
+        "Only the selected setting will change.",
     )));
-    status_lbl.add_css_class("nd-caption");
-    status_lbl.set_halign(gtk4::Align::Start);
-    status_lbl.set_wrap(true);
+    status.add_css_class("nd-caption");
+    status.set_xalign(0.0);
+    status.set_wrap(true);
+    status.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    let lane = Reviewer::new(runtime, coord, &status, loc);
 
-    // 1. High-Contrast & Global Reduced-Motion switches
-    let hc_row = build_list_row(
-        Some("accessibility-high-contrast-symbolic"),
-        tr(loc, "高对比度实色模式", "High Contrast Mode"),
+    let review = Rc::new(move |button: &gtk4::Button, draft| lane.show(button, draft));
+    let list = controls(&status, review, loc, runtime.read_only_mode);
+    body.append(&list);
+    body.append(&status);
+    card
+}
+
+fn controls(status: &gtk4::Label, lane: ReviewAction, loc: UiLocale, read_only: bool) -> gtk4::Box {
+    let list = build_list();
+    list.set_sensitive(!read_only);
+    let presets = build_list_row(None, tr(loc, "填入方案", "Fill draft"), None, false);
+    list.append(&presets.root);
+
+    let contrast = flag(
+        &list,
+        &lane,
+        loc,
+        Key::Contrast,
+        tr(loc, "高对比度", "High contrast"),
+        tr(
+            loc,
+            "供支持高对比度偏好的应用使用。",
+            "For apps that honor the contrast preference.",
+        ),
+    );
+    let reduced = flag(
+        &list,
+        &lane,
+        loc,
+        Key::Reduced,
+        tr(loc, "减弱动效", "Reduced motion"),
+        tr(
+            loc,
+            "本桌面或支持此偏好的会话应用。",
+            "For NiriDesk or apps supporting this preference.",
+        ),
+    );
+    let animations = flag(
+        &list,
+        &lane,
+        loc,
+        Key::Animations,
+        tr(loc, "启用动画", "Enable animations"),
+        tr(
+            loc,
+            "分别检查合成器、工具包或会话应用。",
+            "Review Niri, GTK or the session setting separately.",
+        ),
+    );
+
+    let cursor = Rc::new(Cell::new(24u32));
+    let sizes = build_segmented(
+        &[(24u32, "24", None), (32, "32", None), (48, "48", None)],
+        24,
+        {
+            let cursor = cursor.clone();
+            move |n| cursor.set(n)
+        },
+    );
+    let row = build_list_row(
+        None,
+        tr(loc, "指针大小", "Cursor size"),
         Some(tr(
             loc,
-            "将窗口不透明度锁定为 100% 并同步系统高对比度标志",
-            "Locks surface opacity to 100% and sets the system high-contrast flag",
+            "单位为像素，保留当前指针主题。",
+            "In pixels. Keeps the current theme.",
         )),
         false,
     );
-    let hc_sw = gtk4::Switch::builder()
-        .valign(gtk4::Align::Center)
-        .sensitive(!runtime.read_only_mode)
-        .build();
-    set_pointer(&hc_sw);
-    hc_sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[hc_row.title.upcast_ref()])]);
-    hc_row.trailing.append(&hc_sw);
-    list.append(&hc_row.root);
+    row.trailing.append(&sizes.container);
+    action(&row.trailing, &lane, loc, Key::Size, {
+        let cursor = cursor.clone();
+        move || Some(Value::Size(cursor.get() as i32))
+    });
+    list.append(&row.root);
 
-    let rm_row = build_list_row(
-        Some("preferences-desktop-accessibility-symbolic"),
-        tr(loc, "全局减弱动效", "Global Reduced Motion"),
-        Some(tr(
-            loc,
-            "同步关闭 Studio、GTK3、GTK4 与 Niri 合成器动画",
-            "Disables Studio, GTK3/4, and Niri compositor animations together",
-        )),
-        false,
+    let scale = Rc::new(Cell::new(100u16));
+    let scales = build_segmented(
+        &[
+            (100u16, "100%", None),
+            (115, "115%", None),
+            (125, "125%", None),
+            (135, "135%", None),
+        ],
+        100,
+        {
+            let scale = scale.clone();
+            move |pct| scale.set(pct)
+        },
     );
-    let rm_sw = gtk4::Switch::builder()
-        .valign(gtk4::Align::Center)
-        .sensitive(!runtime.read_only_mode)
-        .build();
-    set_pointer(&rm_sw);
-    rm_sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[rm_row.title.upcast_ref()])]);
-    rm_row.trailing.append(&rm_sw);
-    list.append(&rm_row.root);
-
-    // Shared apply closure (runs background file/gsettings patch + syncs Studio live theme)
-    let apply_state: Rc<dyn Fn(AccessibilityState)> = {
-        let rt = runtime.clone();
-        let cd = coord.clone();
-        let hk = hooks.clone();
-        let st_ref = Rc::clone(&state);
-        let upd_ref = Rc::clone(&updating);
-        let res_btn = restore_btn.downgrade();
-        let st_lbl = status_lbl.downgrade();
-        let hc_w = hc_sw.downgrade();
-        let rm_w = rm_sw.downgrade();
-        let ro = runtime.read_only_mode;
-        Rc::new(move |desired: AccessibilityState| {
-            if ro || upd_ref.get() {
-                return;
-            }
-            {
-                let mut ts = rt.theme_state.borrow_mut();
-                ts.reduced_motion = desired.reduced_motion;
-                ts.font_scale = (f32::from(desired.text_scale_percent) / 100.0).clamp(0.85, 1.35);
-                ts.opacity_override = if desired.high_contrast {
-                    Some(1.0)
-                } else {
-                    None
-                };
-            }
-            hk.sync_theme_change(&rt, &cd, false);
-
-            let niri_dir = rt
-                .niri_root_config
-                .parent()
-                .map(std::path::Path::to_path_buf)
-                .unwrap_or_default();
-            let d_bg = desired.clone();
-            let st_end = Rc::clone(&st_ref);
-            let upd_end = Rc::clone(&upd_ref);
-            let res_end = res_btn.clone();
-            let lbl_end = st_lbl.clone();
-            let hc_end = hc_w.clone();
-            let rm_end = rm_w.clone();
-            cd.spawn_scoped(
-                &rt,
-                async move {
-                    tokio::task::spawn_blocking(move || apply_accessibility_state(&niri_dir, &d_bg))
-                        .await
-                },
-                move |res| match res {
-                    Ok(Ok(saved)) => {
-                        upd_end.set(true);
-                        set_weak_switch(&hc_end, saved.high_contrast);
-                        set_weak_switch(&rm_end, saved.reduced_motion);
-                        set_weak_btn_sensitive(&res_end, !ro && saved.has_baseline);
-                        upd_end.set(false);
-                        *st_end.borrow_mut() = saved.clone();
-                        set_weak_label(&lbl_end, tr(
-                            loc,
-                            "已同步无障碍设置至 GTK、Niri 与门户配置",
-                            "Accessibility settings synced to GTK, Niri, and portal config",
-                        ));
-                    }
-                    Ok(Err(err)) => {
-                        let safe_err = sanitize_error_text(&err.to_string(), 160);
-                        set_weak_label(&lbl_end, &match loc {
-                            UiLocale::ZhCn => format!("同步失败：{safe_err}"),
-                            UiLocale::EnUs => format!("Sync failed: {safe_err}"),
-                        });
-                    }
-                    Err(_) => set_weak_label(&lbl_end, tr(loc, "后台任务异常中止", "Background task aborted")),
-                },
-            );
-        })
-    };
-
-    // 2–4. Build cursor & scale segmented controls before preset selector so Quick Profiles
-    // immediately mirror their target values in the UI without introducing an Rc cycle.
-    let preset_row = build_list_row(
-        None,
-        tr(loc, "快捷方案", "Quick Profile"),
-        None,
-        false,
-    );
-    let cursor_row = build_list_row(
-        None,
-        tr(loc, "鼠标指针大小", "Cursor Size"),
-        None,
-        false,
-    );
-    let cursor_opts = [
-        (24_u32, "24px", None),
-        (32_u32, "32px", None),
-        (48_u32, "48px", None),
-    ];
-    let cursor_seg = {
-        let st_c = Rc::clone(&state);
-        let apply_c = Rc::clone(&apply_state);
-        build_segmented(&cursor_opts, 24_u32, move |sz| {
-            let mut next = st_c.borrow().clone();
-            next.cursor_size = sz;
-            apply_c(next);
-        })
-    };
-    cursor_seg.container.set_sensitive(!runtime.read_only_mode);
-    cursor_row.trailing.append(&cursor_seg.container);
-
-    let scale_row = build_list_row(
-        None,
-        tr(loc, "界面缩放比例", "Text Scale"),
-        None,
-        false,
-    );
-    let scale_opts = [
-        (100_u16, "100%", None),
-        (115_u16, "115%", None),
-        (125_u16, "125%", None),
-        (135_u16, "135%", None),
-    ];
-    let scale_seg = {
-        let st_c = Rc::clone(&state);
-        let apply_c = Rc::clone(&apply_state);
-        build_segmented(&scale_opts, 100_u16, move |pct| {
-            let mut next = st_c.borrow().clone();
-            next.text_scale_percent = pct;
-            apply_c(next);
-        })
-    };
-    scale_seg.container.set_sensitive(!runtime.read_only_mode);
-    scale_row.trailing.append(&scale_seg.container);
-
-    let preset_opts = [
-        (AccessibilityPreset::Standard, tr(loc, "标准", "Standard"), None),
+    let row = build_list_row(None, tr(loc, "文字缩放", "Text scale"), None, false);
+    row.trailing.append(&scales.container);
+    action(&row.trailing, &lane, loc, Key::TextScale, {
+        let scale = scale.clone();
+        move || Some(Value::Scale((f64::from(scale.get()) / 100.0).to_bits()))
+    });
+    list.append(&row.root);
+    for (p, text) in [
+        (AccessibilityPreset::Standard, tr(loc, "标准", "Standard")),
         (
             AccessibilityPreset::VisionComfort,
             tr(loc, "舒适", "Comfort"),
-            None,
         ),
         (
             AccessibilityPreset::HighContrastLarge,
             tr(loc, "高对比", "Contrast"),
-            None,
         ),
-        (
-            AccessibilityPreset::MotionSafe,
-            tr(loc, "减动效", "Motion"),
-            None,
-        ),
-    ];
-    let preset_seg = {
-        let apply_c = Rc::clone(&apply_state);
-        let c_seg = cursor_seg.downgrade();
-        let s_seg = scale_seg.downgrade();
-        let hc_w = hc_sw.downgrade();
-        let rm_w = rm_sw.downgrade();
-        let upd_c = Rc::clone(&updating);
-        build_segmented(&preset_opts, AccessibilityPreset::Standard, move |p| {
-            let st = p.to_state();
-            upd_c.set(true);
-            c_seg.set_active(st.cursor_size);
-            s_seg.set_active(st.text_scale_percent);
-            set_weak_switch(&hc_w, st.high_contrast);
-            set_weak_switch(&rm_w, st.reduced_motion);
-            upd_c.set(false);
-            apply_c(st);
-        })
-    };
-    preset_seg.container.set_sensitive(!runtime.read_only_mode);
-    preset_row.trailing.append(&preset_seg.container);
-
-    // Preserve exact visual row order: Quick Profile -> Cursor Size -> Text Scale.
-    list.append(&preset_row.root);
-    list.append(&cursor_row.root);
-    list.append(&scale_row.root);
-
-    body.append(&status_lbl);
-
-    // Wire switch callbacks
-    {
-        let st_c = Rc::clone(&state);
-        let upd_c = Rc::clone(&updating);
-        let apply_c = Rc::clone(&apply_state);
-        hc_sw.connect_state_set(move |_w, active| {
-            if upd_c.get() {
-                return glib::Propagation::Proceed;
-            }
-            let mut next = st_c.borrow().clone();
-            next.high_contrast = active;
-            apply_c(next);
-            glib::Propagation::Proceed
-        });
-    }
-    {
-        let st_c = Rc::clone(&state);
-        let upd_c = Rc::clone(&updating);
-        let apply_c = Rc::clone(&apply_state);
-        rm_sw.connect_state_set(move |_w, active| {
-            if upd_c.get() {
-                return glib::Propagation::Proceed;
-            }
-            let mut next = st_c.borrow().clone();
-            next.reduced_motion = active;
-            next.gtk_animations_disabled = active;
-            next.niri_animations_disabled = active;
-            apply_c(next);
-            glib::Propagation::Proceed
-        });
-    }
-
-    // Wire Restore Baseline button
-    {
-        let rt = runtime.clone();
-        let cd = coord.clone();
-        let hk = hooks.clone();
-        let st_c = Rc::clone(&state);
-        let upd_c = Rc::clone(&updating);
-        let hc_w = hc_sw.downgrade();
-        let rm_w = rm_sw.downgrade();
-        let res_w = restore_btn.downgrade();
-        let lbl_w = status_lbl.downgrade();
-        let p_seg = preset_seg.downgrade();
-        let c_seg = cursor_seg.downgrade();
-        let s_seg = scale_seg.downgrade();
-        let ro = runtime.read_only_mode;
-        restore_btn.connect_clicked(move |_| {
-            if ro {
-                return;
-            }
-            let niri_dir = rt
-                .niri_root_config
-                .parent()
-                .map(std::path::Path::to_path_buf)
-                .unwrap_or_default();
-            let rt_d = rt.clone();
-            let cd_d = cd.clone();
-            let hk_d = hk.clone();
-            let st_d = Rc::clone(&st_c);
-            let upd_d = Rc::clone(&upd_c);
-            let hc_d = hc_w.clone();
-            let rm_d = rm_w.clone();
-            let res_d = res_w.clone();
-            let lbl_d = lbl_w.clone();
-            let p_d = p_seg.clone();
-            let c_d = c_seg.clone();
-            let s_d = s_seg.clone();
-            cd.spawn_scoped(
-                &rt,
-                async move {
-                    tokio::task::spawn_blocking(move || restore_accessibility_baseline(&niri_dir))
-                        .await
-                },
-                move |res| match res {
-                    Ok(Ok(Some(restored))) => {
-                        upd_d.set(true);
-                        set_weak_switch(&hc_d, restored.high_contrast);
-                        set_weak_switch(&rm_d, restored.reduced_motion);
-                        c_d.set_active(restored.cursor_size);
-                        s_d.set_active(restored.text_scale_percent);
-                        if let Some(p) = restored.matching_preset() {
-                            p_d.set_active(p);
-                        }
-                        set_weak_btn_sensitive(&res_d, false);
-                        upd_d.set(false);
-                        *st_d.borrow_mut() = restored.clone();
-                        {
-                            let mut ts = rt_d.theme_state.borrow_mut();
-                            ts.reduced_motion = restored.reduced_motion;
-                            ts.font_scale =
-                                (f32::from(restored.text_scale_percent) / 100.0).clamp(0.85, 1.35);
-                            ts.opacity_override = None;
-                        }
-                        hk_d.sync_theme_change(&rt_d, &cd_d, false);
-                        set_weak_label(&lbl_d, tr(loc, "已恢复调整前的默认基线", "Restored prior baseline"));
-                    }
-                    Ok(Ok(None)) => {
-                        set_weak_btn_sensitive(&res_d, false);
-                        set_weak_label(&lbl_d, tr(loc, "未找到可恢复基线", "No saved baseline found"));
-                    }
-                    Ok(Err(err)) => {
-                        let safe_err = sanitize_error_text(&err.to_string(), 160);
-                        set_weak_label(&lbl_d, &match loc {
-                            UiLocale::ZhCn => format!("恢复失败：{safe_err}"),
-                            UiLocale::EnUs => format!("Restore failed: {safe_err}"),
-                        });
-                    }
-                    Err(_) => set_weak_label(&lbl_d, tr(loc, "后台任务异常中止", "Background task aborted")),
-                },
-            );
-        });
-    }
-
-    // Initial asynchronous probe
-    {
-        let niri_dir = runtime
-            .niri_root_config
-            .parent()
-            .map(std::path::Path::to_path_buf)
-            .unwrap_or_default();
-        let st_i = Rc::clone(&state);
-        let upd_i = Rc::clone(&updating);
-        let hc_i = hc_sw.downgrade();
-        let rm_i = rm_sw.downgrade();
-        let res_i = restore_btn.downgrade();
-        let lbl_i = status_lbl.downgrade();
-        let p_i = preset_seg.downgrade();
-        let c_i = cursor_seg.downgrade();
-        let s_i = scale_seg.downgrade();
-        let ro = runtime.read_only_mode;
-        coord.spawn_scoped(
-            runtime,
-            async move {
-                tokio::task::spawn_blocking(move || probe_accessibility_state(&niri_dir)).await
-            },
-            move |res| {
-                if let Ok(cur) = res {
-                    upd_i.set(true);
-                    set_weak_switch(&hc_i, cur.high_contrast);
-                    set_weak_switch(&rm_i, cur.reduced_motion);
-                    c_i.set_active(cur.cursor_size);
-                    s_i.set_active(cur.text_scale_percent);
-                    if let Some(p) = cur.matching_preset() {
-                        p_i.set_active(p);
-                    }
-                    set_weak_btn_sensitive(&res_i, !ro && cur.has_baseline);
-                    upd_i.set(false);
-                    *st_i.borrow_mut() = cur;
-                    set_weak_label(&lbl_i, tr(loc, "已就绪", "Ready"));
-                }
-            },
+        (AccessibilityPreset::MotionSafe, tr(loc, "减动效", "Motion")),
+    ] {
+        let button = make_pill_button(text, false);
+        let size = sizes.downgrade();
+        let ratio = scales.downgrade();
+        let (cursor, scale) = (cursor.clone(), scale.clone());
+        let (high, reduce, animate) = (
+            contrast.downgrade(),
+            reduced.downgrade(),
+            animations.downgrade(),
         );
+        let message = status.downgrade();
+        button.connect_clicked(move |_| {
+            let draft = p.to_state();
+            cursor.set(draft.cursor_size);
+            scale.set(draft.text_scale_percent);
+            size.set_active(draft.cursor_size);
+            ratio.set_active(draft.text_scale_percent);
+            for (weak, on) in [
+                (&high, draft.high_contrast),
+                (&reduce, draft.reduced_motion),
+                (&animate, !draft.reduced_motion),
+            ] {
+                if let Some(switch) = weak.upgrade() {
+                    switch.set_active(on);
+                }
+            }
+            if let Some(status) = message.upgrade() {
+                status.set_text(tr(
+                    loc,
+                    "已填入建议值，尚未保存。",
+                    "Draft updated. Nothing saved.",
+                ));
+            }
+        });
+        presets.trailing.append(&button);
     }
 
-    card
+    list
 }
+
+#[cfg(test)]
+mod tests;

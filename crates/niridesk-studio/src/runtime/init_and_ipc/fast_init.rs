@@ -74,29 +74,22 @@ impl StudioRuntime {
         let input_kdl =
             InputSettingsKdl::load_from(&niri_dir.join("conf/input.kdl")).unwrap_or_default();
         let keybinds = parse_niri_keybinds(&niri_root_config).unwrap_or_default();
-        // Defer snapshot dir walks, JSON swatch loads, SQLite rule reads, $PATH scans,
+        // Defer JSON swatch loads, SQLite rule reads, $PATH scans,
         // and zone1970.tab parsing to `build_hydration_future` after the first window is presented.
-        let snapshots = Vec::new();
+        // Private configuration archives load only inside the backup card.
         let color_swatches = Vec::new();
         let notification_rules = Vec::new();
         let applications = crate::runtime::applications::Seed::load(&state_dir);
         let optional_tools = Vec::new();
 
         let system_timezone = read_system_timezone();
-        let clock_sync_system_tz = lang_file.effective_clock_timezone().is_none();
-        // Do not send unvalidated user strings to GTK, even briefly while
-        // awaiting the fully hydrated picker and clock preview.
-        let clock_timezone = if niridesk_sys::is_valid_iana_timezone(&lang_file.clock_timezone) {
-            lang_file.clock_timezone.trim_matches(' ').to_owned()
-        } else {
-            system_timezone.clone()
-        };
-        let mut available_timezones = Vec::with_capacity(4);
-        for tz in [system_timezone.as_str(), clock_timezone.as_str(), "UTC"] {
-            if !tz.is_empty() && !available_timezones.iter().any(|existing| existing == tz) {
-                available_timezones.push(tz.to_string());
-            }
-        }
+        let (clock_sync_system_tz, clock_timezone, available_timezones) =
+            super::clock_seed::prepare(
+                &system_timezone,
+                &lang_file.clock_timezone,
+                lang_file.clock_sync_system_tz,
+                niridesk_sys::is_valid_iana_timezone,
+            );
 
         let shell_snapshot = ShellStateSnapshot {
             perf_mode: user_state.performance.resolved_perf_mode(),
@@ -183,7 +176,6 @@ impl StudioRuntime {
             notification_rules,
             keybinds,
             niri_root_config: niri_root_config.clone(),
-            snapshots,
             wallpaper_state: wp_state,
             wallpaper_library: fast_wallpapers,
             health_audit: None,

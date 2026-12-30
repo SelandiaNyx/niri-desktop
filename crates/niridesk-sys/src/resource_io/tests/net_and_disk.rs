@@ -303,20 +303,6 @@ fn inspects_live_self_process_resources_and_handles_missing_pid_gracefully() {
             .iter()
             .all(|d| !d.device.starts_with("loop") && !d.device.starts_with("zram"))
     );
-
-    // Unprivileged check against PID 1 when not running as root
-    // SAFETY: `libc::geteuid()` is always safe and side-effect-free.
-    if unsafe { libc::geteuid() } != 0 {
-        let root_res = inspect_process_resources(1);
-        assert!(matches!(
-            root_res.io,
-            ProcessIoAccess::PermissionDenied | ProcessIoAccess::NotFound
-        ));
-        assert!(matches!(
-            root_res.fds,
-            ProcessFdAccess::PermissionDenied | ProcessFdAccess::NotFound
-        ));
-    }
 }
 
 #[test]
@@ -324,15 +310,20 @@ fn handles_eacces_permission_boundary_in_temp_fixture() {
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = TempRoot::new("eacces");
-    let pid_dir = tmp.0.join("999");
+    // PID 1 may be an ordinary user process inside a namespace. Exercise
+    // both outcomes using an explicit proc root instead of probing host init.
+    let pid_dir = tmp.0.join("1");
     let io_path = pid_dir.join("io");
     let fd_dir = pid_dir.join("fd");
     fs::create_dir_all(&fd_dir).unwrap();
     fs::write(&io_path, "read_bytes: 100\n").unwrap();
+    let readable = inspect_process_resources_in(1, &tmp.0);
+    assert!(matches!(readable.io, ProcessIoAccess::Available(_)));
+    assert!(matches!(readable.fds, ProcessFdAccess::Available(_)));
     fs::set_permissions(&io_path, fs::Permissions::from_mode(0o000)).unwrap();
     fs::set_permissions(&fd_dir, fs::Permissions::from_mode(0o000)).unwrap();
 
-    let res = inspect_process_resources_in(999, &tmp.0);
+    let res = inspect_process_resources_in(1, &tmp.0);
     // Restore permissions before drop cleanup
     let _ = fs::set_permissions(&io_path, fs::Permissions::from_mode(0o644));
     let _ = fs::set_permissions(&fd_dir, fs::Permissions::from_mode(0o755));

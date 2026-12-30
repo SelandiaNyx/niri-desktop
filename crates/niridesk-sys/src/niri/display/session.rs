@@ -45,10 +45,12 @@ impl Prepared {
                 }
                 (plan, desired, false)
             }
-            PreviewRequest::Undo => {
-                let snapshot = store.undo()?;
-                let plan = Plan::new(outputs, before, snapshot.edits)?;
-                (plan, snapshot.before, true)
+            PreviewRequest::Undo { revision } => {
+                if revision != store.revision() {
+                    return Err(Error::Conflict);
+                }
+                let (plan, original) = store.undo(&outputs, &before)?;
+                (plan, original, true)
             }
         };
         Ok(Self {
@@ -98,12 +100,15 @@ where
         let actual = live.verify(&plan.after).await?;
         let edits = plan.undo_edits(&actual)?;
         let mut watch = Reload::before(client, store.original != desired).await?;
-        let record = store.save(&desired, edits, undo)?;
+        let record = store.save(&desired, edits, &plan.after, undo)?;
         // Niri also watches includes. A syntactically valid file could select
         // a different rule after reload. Never report success for that case.
         if watch.observed().await.is_err()
-            || live.verify(&plan.after).await.is_err()
-            || store.check_publication(&desired, &record).is_err()
+            || live
+                .verify(&plan.after)
+                .await
+                .and_then(|outputs| store.check_publication(&desired, &record, &outputs, undo))
+                .is_err()
         {
             // If the first stream disappeared, open a fresh observer for
             // rollback. Never let a failure to observe block restoration.

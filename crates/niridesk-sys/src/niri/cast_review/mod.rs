@@ -6,7 +6,7 @@
 
 mod choices;
 mod live;
-mod socket;
+pub(in crate::niri) mod socket;
 #[cfg(test)]
 mod tests;
 

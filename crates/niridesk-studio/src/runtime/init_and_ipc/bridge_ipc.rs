@@ -71,7 +71,6 @@ impl StudioServices {
         let hw_monitor = Arc::clone(&self.hw_monitor);
         let proc_sampler = Arc::clone(&self.process_sampler);
         let niri_root = self.niri_root_config.clone();
-        let snap_mgr = self.snapshot_mgr.clone();
 
         async move {
             hydrate_all_domains_async(
@@ -82,7 +81,6 @@ impl StudioServices {
                 &hw_monitor,
                 &proc_sampler,
                 &niri_root,
-                &snap_mgr,
             )
             .await
         }

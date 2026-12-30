@@ -23,9 +23,12 @@ mod event_stream;
 pub(crate) mod includes;
 mod kdl_keybinds;
 mod kdl_snapshot;
+pub(crate) mod managed_leaf;
 mod models;
+pub(crate) mod reviewed_leaf;
 mod socket_io;
 mod socket_rpc;
+pub mod workspace_session;
 
 #[cfg(test)]
 mod tests;
@@ -38,6 +41,7 @@ pub use event_stream::{NiriEvent, NiriLiveState, WorkspaceColumnPips, parse_niri
 pub use kdl_keybinds::{parse_niri_keybinds, search_keybinds};
 pub(crate) use kdl_snapshot::validate_kdl_document;
 pub use kdl_snapshot::{
+    KdlBackup, KdlBackupDraft, KdlBackupIndex, KdlFileReview, KdlFileStatus, KdlRestoreReview,
     NiriSnapshotManager, atomic_write_kdl_validated, render_display_settings_kdl,
     validate_niri_config,
 };
@@ -68,9 +72,6 @@ pub enum NiriError {
 
     #[error("Niri KDL validation failed: {0}")]
     ValidationFailed(String),
-
-    #[error("snapshot not found: {0}")]
-    SnapshotNotFound(String),
 }
 
 /// Re-export of the canonical 17 Unicode Bidi override/isolate and zero-width format predicate.

@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use niridesk_ipc::ShellStateSnapshot;
 use niridesk_sys::{
     ArchPackageReport, AudioController, AudioSnapshot, BluetoothSnapshot, ConfigFilesManager,
-    ConfigSnapshotMeta, ContainerVirtReport, CpuTopologyInfo, DefaultAppRole, DesktopAppEntry,
+    ContainerVirtReport, CpuTopologyInfo, DefaultAppRole, DesktopAppEntry,
     DesktopSettingsKdl, GamingSchedulerStatus, HardwareMonitor, InputSettingsKdl, MangoHudStatus,
     NetworkStatus, NiriClient, NiriKeybind, NiriOutput, NiriSnapshotManager, NotificationRule,
     PickedColorSwatch, ProcessEntry, ProcessSampler, RemoteSecurityReport,
@@ -67,7 +67,6 @@ pub struct StudioInitialData {
     pub notification_rules: Vec<NotificationRule>,
     pub keybinds: Vec<NiriKeybind>,
     pub niri_root_config: PathBuf,
-    pub snapshots: Vec<ConfigSnapshotMeta>,
     pub wallpaper_state: WallpaperStateFile,
     pub wallpaper_library: WallpaperLibrarySnapshot,
     pub health_audit: Option<SystemHealthAuditReport>,

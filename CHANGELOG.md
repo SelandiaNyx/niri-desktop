@@ -5,6 +5,12 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Local configuration recovery and desktop preferences
+
+- Review selected Niri changes before restoring them. Each intermediate configuration must validate. Keep a private recovery record of verified writes and support restoring a removed backup before permanent deletion.
+- Bind display undo to the installation and replay the change before restoring. Check live workspace names against the original compositor and workspace ID. Permanent names share file history with the text editor.
+- Review one font, pointer or accessibility change at a time. Keep separate controls for app preferences, GTK files, Niri and desktop settings. Read back desktop settings in a fresh process and preserve the distinction between an explicit value and an inherited default.
+
 ### System language, console and platform controls
 
 - Review the installed language, console keymap or font before saving one change. Share file revisions and undo with the raw editor. Preserve unrelated regional and desktop settings.

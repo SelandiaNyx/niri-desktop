@@ -3,6 +3,7 @@
 //! Application discovery and file reads stay off the GTK thread.
 
 mod bridge_ipc;
+mod clock_seed;
 mod fast_init;
 mod types;
 mod workers;

@@ -49,7 +49,7 @@ pub(super) fn build_typography_group(
                 "预览并保存应用字号偏好。桌面文字大小由主题缩放控制。",
                 "Preview and save the app font size. Theme scaling controls desktop text size.",
             ),
-            tr(loc, "应用界面字体", "Apply UI Font"),
+            tr(loc, "预览字体", "Review font"),
             "nd-action-primary",
             tr(
                 loc,
@@ -72,7 +72,7 @@ pub(super) fn build_typography_group(
                 "设置桌面等宽字体字号 (6–48pt)",
                 "Set system monospace font size (6–48 pt)",
             ),
-            tr(loc, "应用等宽字体", "Apply Monospace Font"),
+            tr(loc, "预览字体", "Review font"),
             "nd-pill-btn",
             "0123456789 · -> != >= <= { } [ ]",
             "nd-metric-sm",
@@ -130,6 +130,7 @@ fn build_font_row(
     let active_badge = gtk4::Label::new(Some("…"));
     active_badge.add_css_class("nd-badge");
     active_badge.add_css_class("nd-user-content");
+    crate::domains::configure_ellipsize(&active_badge, 22);
     hdr.append(&title_lbl);
     hdr.append(&active_badge);
     row_box.append(&hdr);
@@ -169,6 +170,9 @@ fn build_font_row(
     if wrap_specimen {
         specimen.set_xalign(0.0);
         specimen.set_wrap(true);
+        specimen.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    } else {
+        crate::domains::configure_ellipsize(&specimen, 40);
     }
     row_box.append(&specimen);
 

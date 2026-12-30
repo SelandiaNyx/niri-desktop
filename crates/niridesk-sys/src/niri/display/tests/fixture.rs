@@ -87,11 +87,11 @@ impl Peer {
     }
 }
 
-pub(super) struct Rig {
+pub(in crate::niri::display) struct Rig {
     pub paths: Paths,
     pub target: PathBuf,
     pub client: NiriClient,
-    pub peer: Rc<RefCell<Peer>>,
+    pub(super) peer: Rc<RefCell<Peer>>,
     server: tokio::task::JoinHandle<()>,
     _dir: SocketWorkspace,
 }
@@ -197,6 +197,12 @@ impl Rig {
         }
     }
 
+    pub fn undo(&self) -> PreviewRequest {
+        PreviewRequest::Undo {
+            revision: self.context().revision,
+        }
+    }
+
     pub fn context(&self) -> DisplayContext {
         Store::open(self.paths.clone(), false)
             .unwrap()
@@ -219,6 +225,6 @@ impl Drop for Rig {
     }
 }
 
-pub(super) async fn run_case(f: impl std::future::Future<Output = ()>) {
+pub(in crate::niri::display) async fn run_case(f: impl std::future::Future<Output = ()>) {
     tokio::task::LocalSet::new().run_until(f).await;
 }

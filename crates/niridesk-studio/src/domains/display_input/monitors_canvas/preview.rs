@@ -242,7 +242,7 @@ impl Panel {
             {
                 return Err(DisplayError::NoUndo);
             }
-            return Ok(PreviewRequest::Undo);
+            return Ok(PreviewRequest::Undo { revision });
         }
         let edits = self
             .monitors

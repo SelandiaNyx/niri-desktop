@@ -30,6 +30,7 @@ pub(super) struct AssetsWidgets {
     pub(super) cursor_size_spin: gtk4::SpinButton,
     pub(super) cursor_active_badge: gtk4::Label,
     pub(super) apply_cursor_btn: gtk4::Button,
+    pub(super) apply_size_btn: gtk4::Button,
     pub(super) size_pills: Rc<RefCell<Vec<(u32, gtk4::Button)>>>,
 }
 
@@ -53,11 +54,8 @@ pub(super) fn build_assets_group(
     let icon_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     icon_row.set_hexpand(true);
     let icon_dd = make_searchable_dropdown();
-    let apply_icon_btn = build_primary_apply_button(
-        tr(loc, "应用图标主题", "Apply Icon Theme"),
-        read_only_mode,
-        ro_tip,
-    );
+    let apply_icon_btn =
+        build_primary_apply_button(tr(loc, "预览图标", "Review icons"), read_only_mode, ro_tip);
     icon_row.append(&icon_dd);
     icon_row.append(&apply_icon_btn);
     icon_row_box.append(&icon_row);
@@ -93,17 +91,14 @@ pub(super) fn build_assets_group(
     let cursor_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     cursor_row.set_hexpand(true);
     let cursor_dd = make_searchable_dropdown();
-    let apply_cursor_btn = build_primary_apply_button(
-        tr(loc, "应用指针主题", "Apply Cursor Theme"),
-        read_only_mode,
-        ro_tip,
-    );
+    let apply_cursor_btn =
+        build_primary_apply_button(tr(loc, "预览主题", "Review theme"), read_only_mode, ro_tip);
     cursor_row.append(&cursor_dd);
     cursor_row.append(&apply_cursor_btn);
     cursor_row_box.append(&cursor_row);
 
     let cursor_size_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let cursor_size_lbl = gtk4::Label::new(Some(tr(loc, "指针尺寸：", "Cursor Size:")));
+    let cursor_size_lbl = gtk4::Label::new(Some(tr(loc, "尺寸", "Size")));
     cursor_size_lbl.add_css_class("nd-caption");
     cursor_size_row.append(&cursor_size_lbl);
 
@@ -125,11 +120,15 @@ pub(super) fn build_assets_group(
     cursor_size_spin.set_width_chars(3);
     cursor_size_spin.set_tooltip_text(Some(tr(
         loc,
-        "设置指针像素大小 (16–96px)，同步写入 Niri input.kdl",
-        "Set cursor pixel size (16–96 px) synced to Niri input.kdl",
+        "选择指针大小（16 至 96 像素）。预览后可选择保存位置。",
+        "Choose a size from 16 to 96 pixels, then review where to save it.",
     )));
     set_pointer(&cursor_size_spin);
     cursor_size_row.append(&cursor_size_spin);
+    let apply_size_btn =
+        build_primary_apply_button(tr(loc, "预览大小", "Review size"), read_only_mode, ro_tip);
+    apply_size_btn.set_sensitive(!read_only_mode);
+    cursor_size_row.append(&apply_size_btn);
     cursor_row_box.append(&cursor_size_row);
     assets_list.append(&cursor_row_box);
 
@@ -144,6 +143,7 @@ pub(super) fn build_assets_group(
         cursor_size_spin,
         cursor_active_badge,
         apply_cursor_btn,
+        apply_size_btn,
         size_pills,
     }
 }
@@ -157,6 +157,7 @@ fn build_row_header(title: &str) -> (gtk4::Box, gtk4::Label) {
     let active_badge = gtk4::Label::new(Some("…"));
     active_badge.add_css_class("nd-badge");
     active_badge.add_css_class("nd-user-content");
+    configure_ellipsize(&active_badge, 22);
     hdr.append(&title_lbl);
     hdr.append(&active_badge);
     (hdr, active_badge)

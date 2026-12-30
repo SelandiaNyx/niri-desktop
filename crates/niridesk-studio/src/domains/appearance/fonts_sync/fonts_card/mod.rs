@@ -18,12 +18,14 @@
 //!     down the card cannot create reference cycles or keep widgets alive.
 //!   - External Fontconfig/XDG strings are whitespace-collapsed before `is_control()`, stripped of
 //!     Unicode Bidi/zero-width marks, and length-bounded before rendering into labels.
-//!   - Apply buttons remain disabled while `read_only_mode` is active or discovered lists are empty.
+//!   - Missing resources prevent saving, but cannot hide a matching undo.
 
 mod assets_group;
 mod sanitize;
 mod snapshot;
 mod typography_group;
+#[cfg(test)]
+mod widget_tests;
 
 pub(super) use sanitize::{
     MAX_META_TEXT_CHARS, clamp_cursor_size_f64, clamp_font_size_f64, format_cursor_badge_text,
@@ -58,11 +60,15 @@ pub(in crate::domains::appearance) fn build_fonts_themes_card(
     loc: UiLocale,
 ) -> gtk4::Box {
     let (card, actions, body) = build_section_card(
-        tr(loc, "系统字体、图标与指针主题", "System Fonts, Icons & Cursor Theme"),
+        tr(
+            loc,
+            "系统字体、图标与指针主题",
+            "System Fonts, Icons & Cursor Theme",
+        ),
         Some(tr(
             loc,
-            "字体与图标保存为桌面偏好，可在主题预设中撤销。指针主题会单独更新桌面和应用。",
-            "Fonts and icons are desktop preferences. Undo them in Presets. Cursor settings also affect applications.",
+            "按项目预览和撤销。字体与图标标记显示本桌面偏好，指针主题与大小分别设置。",
+            "Review or undo one setting at a time. Badges show local preferences. Cursor theme and size are independent.",
         )),
     );
 
@@ -130,6 +136,7 @@ pub(in crate::domains::appearance) fn build_fonts_themes_card(
             cursor_size_spin: assets.cursor_size_spin,
             cursor_active_badge: assets.cursor_active_badge,
             apply_cursor_btn: assets.apply_cursor_btn,
+            apply_size_btn: assets.apply_size_btn,
             size_pills: assets.size_pills,
             ui_font_list: caches.ui_font_list,
             mono_font_list: caches.mono_font_list,

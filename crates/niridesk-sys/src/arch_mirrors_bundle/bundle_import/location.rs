@@ -10,7 +10,7 @@ use crate::{
         effective_uid,
         transaction::{Directory, Snapshot},
     },
-    niri::includes::Tree,
+    niri::includes::{Installation, Tree},
     preference_document::writable_root,
 };
 use niridesk_config::proof;
@@ -118,7 +118,7 @@ pub(super) struct Target {
     pub tree: Option<Tree>,
     // Only a direct link for the user's niri profile is permitted. Bind the
     // selected profile even for the TOML next to the KDL theme.
-    profile: Option<(PathBuf, PathBuf)>,
+    profile: Option<Installation>,
 }
 
 impl Target {
@@ -127,9 +127,9 @@ impl Target {
         let mut profile = None;
         let path = if let Some(rel) = possible.strip_prefix("niri/") {
             let config = roots.niri_dir.join("config.kdl");
-            let canonical = Tree::resolve(&config)?;
-            let path = canonical.join(rel);
-            profile = Some((config, canonical));
+            let installation = Installation::open(&config)?;
+            let path = installation.root().join(rel);
+            profile = Some(installation);
             path
         } else if let Some(rel) = possible.strip_prefix("config/") {
             roots.xdg_config_dir.join(rel)
@@ -146,11 +146,17 @@ impl Target {
             None
         } else {
             let dir = parent.open(false)?;
-            let image = dir.read(path.file_name().ok_or_else(denied)?, LIMIT)?;
+            let image = match &profile {
+                Some(profile) => profile.member(&path, LIMIT)?,
+                None => dir.read(path.file_name().ok_or_else(denied)?, LIMIT)?,
+            };
             dir.verify()?;
             image
         };
-        let key = proof::scope_key(scope.archive(), &path);
+        let key = match &profile {
+            Some(profile) => profile.key(scope.archive(), &path),
+            None => proof::scope_key(scope.archive(), &path),
+        };
         let version = proof::version(&key, before.as_ref());
         Ok(Self {
             scope,
@@ -175,13 +181,14 @@ impl Target {
     }
     pub(super) fn bind_tree(&mut self) -> io::Result<()> {
         if let Some(rel) = self.scope.kdl_path() {
-            let (config, canonical) = self.profile.as_ref().ok_or_else(denied)?;
+            let profile = self.profile.as_ref().ok_or_else(denied)?;
+            profile.verify()?;
             let tree = Tree::capture(
-                config,
+                profile.config(),
                 Path::new(rel),
                 self.before.as_ref().ok_or_else(denied)?,
             )?;
-            if tree.canonical() != canonical {
+            if tree.canonical() != profile.root() {
                 return Err(stale());
             }
             self.tree = Some(tree);
@@ -189,8 +196,11 @@ impl Target {
         Ok(())
     }
     pub(super) fn verify(&self, dir: &Directory, image: Option<&Snapshot>) -> io::Result<()> {
-        if let Some((config, canonical)) = &self.profile
-            && Tree::resolve(config)? != *canonical
+        if let Some(profile) = &self.profile
+            && profile
+                .member(&self.parent.path.join(self.name()?), LIMIT)?
+                .as_ref()
+                != image
         {
             return Err(stale());
         }

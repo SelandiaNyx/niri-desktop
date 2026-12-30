@@ -11,6 +11,8 @@
 //!   (`self_test.rs`), `AdwApplication` startup (`app_lifecycle.rs`), or system I/O.
 
 mod app_lifecycle;
+#[doc(hidden)]
+pub mod desktop_settings;
 pub mod domains;
 pub mod i18n_helpers;
 #[cfg(test)]

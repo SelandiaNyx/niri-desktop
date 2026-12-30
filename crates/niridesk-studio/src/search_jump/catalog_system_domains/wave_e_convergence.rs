@@ -80,9 +80,9 @@ pub(super) const CARDS: &[StaticCardSpec] = &[
         card_id: "appearance-accessibility",
         zh: "无障碍与视觉舒适度",
         en: "Accessibility & Visual Comfort",
-        sub_zh: "一键联动高对比度、大号指针、全局字号缩放与减弱动效",
-        sub_en: "Coordinate high contrast, large cursors, text scaling, and reduced motion across GTK, Niri, and portal settings",
-        kw: "accessibility high contrast cursor size text scale reduced motion 无障碍 高对比度 大号指针 减弱动效",
+        sub_zh: "预览高对比度、指针大小、文字缩放和动效，按目标保存或撤销",
+        sub_en: "Review contrast, cursor size, text scale and motion. Save or undo per destination.",
+        kw: "accessibility high contrast cursor size text scale reduced motion 无障碍 高对比度 大号指针 减弱动效 GSettings GTK Niri review reset undo 预览 重置 撤销",
     },
     StaticCardSpec {
         tab: StudioTab::PerformanceGaming,

@@ -3,15 +3,15 @@
 //! - **What this file owns**: Bounded `fc-list` invocation and UI/monospace/Nerd Font
 //!   classification, plus priority-ordered scanning of XDG icon (`index.theme` with non-empty
 //!   `Directories=`) and cursor (`cursors/`) theme directories.
-//! - **Shared helper**: Exports `pub(super) async fn run_bounded_stdout` for `apply.rs`.
+//! - **Safety**: Query system Fontconfig only. Pin each icon catalog for bounded scanning.
 //! - **Explicitly does NOT touch**: Never writes config files or hardcodes theme/font names.
 
 use std::collections::{BTreeSet, HashSet};
-use std::fs;
+mod catalog;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::cmd_env::{SessionEnvScope, sanitized_tokio_command};
+use crate::cmd_env::{SessionEnvScope, sanitized_system_command};
 use crate::polkit::run_command_output_bounded_async;
 
 use super::types_and_validation::{
@@ -175,21 +175,27 @@ pub fn parse_fc_list_fonts(
 
 const MAX_COMMAND_OUTPUT_BYTES: usize = 1024 * 1024;
 
-pub(super) async fn run_bounded_stdout(
+async fn run_bounded_stdout(
     bin: &str,
     args: &[&str],
     scope: SessionEnvScope,
     timeout: Duration,
 ) -> Option<String> {
-    let mut cmd = sanitized_tokio_command(bin, scope).ok()?;
+    let mut cmd = sanitized_system_command(bin, scope).ok()?;
     cmd.args(args);
-    let out = run_command_output_bounded_async(cmd, timeout, MAX_COMMAND_OUTPUT_BYTES, bin)
+    let out = run_command_output_bounded_async(cmd, timeout, MAX_COMMAND_OUTPUT_BYTES + 1, bin)
         .await
         .ok()?;
     if !out.status.success() {
         return None;
     }
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    // A truncated family name can refer to a different font. Keep only
+    // complete lines if a large installation reaches the output ceiling.
+    let mut data = out.stdout;
+    if data.len() > MAX_COMMAND_OUTPUT_BYTES {
+        data.truncate(data.iter().rposition(|b| *b == b'\n')?);
+    }
+    String::from_utf8(data).ok()
 }
 
 /// Probe installed UI & monospace font families via bounded `fc-list : family`.
@@ -280,29 +286,18 @@ pub fn scan_icon_and_cursor_themes_in(
     let mut icon_themes = Vec::new();
     let mut cursor_themes = Vec::new();
 
-    for root in search_dirs {
-        let Ok(rd) = fs::read_dir(root) else {
+    for root in search_dirs.iter().take(32) {
+        let Some(tree) = catalog::Catalog::open(root) else {
             continue;
         };
-        for entry in rd.take(MAX_ICON_SCAN_ENTRIES_PER_DIR).flatten() {
-            let entry_path = entry.path();
-            if !entry_path.is_dir() {
+        for raw_id in tree.entries() {
+            if !validate_theme_id(&raw_id).is_ok_and(|id| id == raw_id) {
                 continue;
             }
-            let Some(raw_id) = entry.file_name().to_str().map(str::to_string) else {
-                continue;
-            };
-            if validate_theme_id(&raw_id).is_err() {
-                continue;
-            }
-
-            let index_path = entry_path.join("index.theme");
-            // System/theme directories commonly ship symlinks, so keep `reject_symlink = false`.
-            let parsed_index =
-                crate::fs_safe::read_string_bounded_strict(&index_path, 512 * 1024, false)
-                    .ok()
-                    .and_then(|txt| parse_icon_theme_index(&txt));
-
+            let entry_path = root.join(&raw_id);
+            let parsed_index = tree
+                .index(&raw_id)
+                .and_then(|txt| parse_icon_theme_index(&txt));
             if let Some(ref idx) = parsed_index
                 && idx.has_directories
                 && seen_icons.insert(raw_id.clone())
@@ -316,7 +311,7 @@ pub fn scan_icon_and_cursor_themes_in(
                 });
             }
 
-            if entry_path.join("cursors").is_dir() && seen_cursors.insert(raw_id.clone()) {
+            if tree.cursors(&raw_id) && seen_cursors.insert(raw_id.clone()) {
                 cursor_themes.push(CursorThemeInfo {
                     id: raw_id.clone(),
                     display_name: parsed_index

@@ -120,6 +120,20 @@ impl ConfigFilesManager {
         } else {
             Operation::Save
         };
+        // Display previews retain the root lock through the final Niri
+        // acknowledgement. Fail before creating a history or conf folder.
+        let niri = base.location.niri_parent()?;
+        let _root_lock = niri
+            .as_ref()
+            .map(crate::fs_safe::transaction::Directory::lock)
+            .transpose()
+            .map_err(|e| {
+                if e.kind() == ErrorKind::WouldBlock {
+                    changed()
+                } else {
+                    SystemOpsError::Io(e)
+                }
+            })?;
         let store = self.journal(&base.key, true)?.ok_or_else(denied)?;
         let history = History::begin(&store, &base.scope, effective_uid(), &base.version)?;
         let nonce = if undo {
@@ -177,6 +191,18 @@ impl ConfigFilesManager {
         // approximation of "absent" on undo of first creation.
         let dir = base.location.directory(true)?.ok_or_else(changed)?;
         let lock = dir.lock()?;
+        let verify=|replacement:Option<Option<&crate::fs_safe::transaction::Snapshot>>| -> std::io::Result<()> {
+            base.location.verify_member(replacement.unwrap_or(base.image.as_ref()))?;
+            if let Some((tree,leaf))=doc.niri_leaf(){
+                tree.verify_slot(replacement.map(|image|(leaf,image)))?;
+            }
+            Ok(())
+        };
+        // The directory lock protects cooperating writers. Check every
+        // other included file before and during the atomic replacement.
+        // A failed second check aborts the receipt and rolls back the
+        // replacement while its exchanged predecessor still exists.
+        verify(None).map_err(|_| changed())?;
         let mode = base.image.as_ref().map_or(0o600, |image| image.stamp.mode);
         let next = lock
             .replace(
@@ -184,7 +210,10 @@ impl ConfigFilesManager {
                 MAX_CONFIG_FILE_BYTES,
                 base.image.as_ref(),
                 desired.map(|s| (s.as_bytes(), mode)),
-                |next| prepared.complete(&proof::version(&base.scope, next)),
+                |next| {
+                    verify(Some(next))?;
+                    prepared.complete(&proof::version(&base.scope, next))
+                },
             )
             .map_err(|error| match error.kind() {
                 ErrorKind::AlreadyExists | ErrorKind::WouldBlock => changed(),

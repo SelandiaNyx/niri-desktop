@@ -583,10 +583,27 @@ run_config_checks() {
             mkdir -p -- "${unit_tmp}/run"
             chmod 0700 -- "${unit_tmp}/run"
 
-            verify_out="$(env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR="${unit_tmp}/run" XDG_CONFIG_HOME="${unit_tmp}" timeout --kill-after=2s 10s systemd-analyze --user verify \
-                "${unit_tmp}/systemd/user/niri.service" \
-                "${unit_tmp}/systemd/user/niridesk-shell.service" \
-                "${unit_tmp}/systemd/user/niridesk-niri.target" 2>&1)" || verify_rc=$?
+            # User socket units expand %t under XDG_RUNTIME_DIR. A long
+            # TMPDIR can exceed sockaddr_un even for unrelated system
+            # units. Pin only the private runtime through our descriptor.
+            # The rendered paths above still exercise every literal byte.
+            local verify_fd verify_runtime
+            if exec {verify_fd}<"${unit_tmp}/run"; then
+                verify_runtime="/proc/${BASHPID}/fd/${verify_fd}"
+                if [[ "${verify_runtime}" -ef "${unit_tmp}/run" ]]; then
+                    verify_out="$(env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR="${verify_runtime}" XDG_CONFIG_HOME="${unit_tmp}" timeout --kill-after=2s 10s systemd-analyze --user verify \
+                        "${unit_tmp}/systemd/user/niri.service" \
+                        "${unit_tmp}/systemd/user/niridesk-shell.service" \
+                        "${unit_tmp}/systemd/user/niridesk-niri.target" 2>&1)" || verify_rc=$?
+                else
+                    verify_out="Private runtime identity changed"
+                    verify_rc=1
+                fi
+                exec {verify_fd}<&-
+            else
+                verify_out="Cannot open the private verification runtime"
+                verify_rc=1
+            fi
 
             rm -rf -- "${unit_tmp}"
 

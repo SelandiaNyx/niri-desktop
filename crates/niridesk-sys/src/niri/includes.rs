@@ -15,9 +15,7 @@ use kdl::KdlDocument;
 use std::{
     collections::BTreeMap,
     ffi::OsStr,
-    fs,
     io::{self, ErrorKind},
-    os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
 };
 
@@ -64,55 +62,21 @@ pub(crate) fn parse(text: &str) -> io::Result<KdlDocument> {
     })
 }
 
-#[derive(Clone, PartialEq, Eq)]
-struct Anchor {
-    source: PathBuf,
-    link: (u64, u64, i64, i64),
-    canonical: PathBuf,
-    directory: (u64, u64),
-}
+mod anchor;
+mod installation;
+use anchor::Anchor;
+pub(crate) use installation::Installation;
 
-impl Anchor {
-    fn open(config: &Path) -> io::Result<Self> {
-        let source = config.parent().ok_or_else(invalid)?;
-        if !source.is_absolute() || config.file_name() != Some(OsStr::new(CONFIG)) {
-            return Err(invalid());
-        }
-        let uid = effective_uid();
-        let meta = fs::symlink_metadata(source)?;
-        let canonical = if meta.is_symlink() && meta.uid() == uid {
-            // Accept a single explicit Niri directory link, not an arbitrary
-            // symlinked parent or a linked configuration fragment.
-            Directory::open(source.parent().ok_or_else(invalid)?, uid)?;
-            fs::canonicalize(source)?
-        } else {
-            source.to_owned()
-        };
-        let directory = Directory::open(&canonical, uid)?.identity()?;
-        Ok(Self {
-            source: source.to_owned(),
-            link: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
-            canonical,
-            directory,
-        })
-    }
-
-    fn check(&self) -> io::Result<()> {
-        if Self::open(&self.source.join(CONFIG))? != *self {
-            return Err(stale());
-        }
-        Ok(())
-    }
-}
-
-fn relative(raw: &str) -> io::Result<&Path> {
+pub(super) fn relative(raw: &str) -> io::Result<&Path> {
     let path = Path::new(raw);
     if raw.len() > 512
         || raw.starts_with('~')
         || raw.contains(['\\', '$'])
-        || raw
-            .chars()
-            .any(|c| c.is_control() || crate::text_sanitize::is_bidi_or_invisible_format(c))
+        || raw.chars().any(|c| {
+            matches!(c, '\u{2028}' | '\u{2029}')
+                || c.is_control()
+                || crate::text_sanitize::is_bidi_or_invisible_format(c)
+        })
         || path.extension() != Some(OsStr::new("kdl"))
         || path.components().count() > 12
         || path
@@ -125,18 +89,61 @@ fn relative(raw: &str) -> io::Result<&Path> {
     Ok(path)
 }
 
-fn read(root: &Path, rel: &Path) -> io::Result<Option<Snapshot>> {
+/// Verify one bound member without requiring a complete graph, including
+/// for the display watchdog before its optional conf directory exists.
+pub(super) fn read(root: &Path, rel: &Path) -> io::Result<Option<Snapshot>> {
+    use rustix::fs::{CWD, FileType, Mode, OFlags, ResolveFlags, fstat, openat2};
+    use rustix::io::Errno;
+    // An installation may live on any mount. Inside it, forbid a mounted
+    // fragment or directory alias, including a bind to the same device.
+    // Pin an ordinary inode before reading bytes or opening a device/FIFO.
+    let file_flags = OFlags::PATH | OFlags::CLOEXEC;
+    let dir_flags = file_flags | OFlags::DIRECTORY;
+    let base = openat2(
+        CWD,
+        root,
+        dir_flags,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )?;
+    let flags = ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV;
+    let folder = rel.parent().ok_or_else(invalid)?;
+    let slot = if folder.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        folder
+    };
+    let pin = openat2(&base, slot, dir_flags, Mode::empty(), flags)?;
+    let identity = fstat(&pin)?;
     let mut parent = Directory::open(root, effective_uid())?;
-    for child in rel.parent().ok_or_else(invalid)?.iter() {
+    for child in folder.iter() {
         parent = parent.child(child, false, false)?;
     }
-    let name = rel.file_name().ok_or_else(invalid)?;
-    match fs::symlink_metadata(root.join(rel)) {
-        Ok(meta) if !meta.is_file() => return Err(invalid()),
-        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
-        _ => {}
+    if parent.identity()? != (identity.st_dev, identity.st_ino) {
+        return Err(stale());
     }
+    let name = rel.file_name().ok_or_else(invalid)?;
+    let inspect = || -> io::Result<Option<(u64, u64)>> {
+        match openat2(&pin, name, file_flags, Mode::empty(), flags) {
+            Ok(leaf) => {
+                let meta = fstat(&leaf)?;
+                if FileType::from_raw_mode(meta.st_mode) != FileType::RegularFile
+                    || meta.st_nlink != 1
+                    || meta.st_uid != effective_uid()
+                {
+                    return Err(invalid());
+                }
+                Ok(Some((meta.st_dev, meta.st_ino)))
+            }
+            Err(Errno::NOENT) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    };
+    let expected = inspect()?;
     let file = parent.read(name, MAX_BYTES)?;
+    if expected != file.as_ref().map(|f| (f.stamp.dev, f.stamp.ino)) || inspect()? != expected {
+        return Err(stale());
+    }
     parent.verify()?;
     Ok(file)
 }
@@ -211,6 +218,55 @@ impl Tree {
 
     pub(crate) fn canonical(&self) -> &Path {
         &self.root.canonical
+    }
+
+    /// A shared identity for the configured installation. Compare it before
+    /// and after an operation in addition to the file revision. An explicit
+    /// link is part of the identity, including replacement to the same path.
+    /// A real directory's ctime is excluded because writing a sibling advances it.
+    pub(crate) fn installation(config: &Path) -> io::Result<(PathBuf, String)> {
+        use niridesk_config::proof;
+        let anchor = Anchor::open(config)?;
+        let mut scope = proof::scope_key("niri-installation-v1", &anchor.source);
+        if let Some((parent_dev, parent_ino)) = anchor.parent {
+            let (dev, ino, sec, nsec) = anchor.link;
+            scope.push_str(&format!(
+                ".link.{parent_dev}.{parent_ino}.{dev}.{ino}.{sec}.{nsec}"
+            ));
+        }
+        let (dev, ino) = anchor.directory;
+        scope.push_str(&format!(".root.{dev}.{ino}"));
+        let digest = proof::scope_key(&scope, &anchor.canonical);
+        Ok((anchor.canonical, digest))
+    }
+
+    pub(super) fn for_snapshot(config: &Path) -> io::Result<Self> {
+        let expected = read(&Self::resolve(config)?, Path::new(CONFIG))?.ok_or_else(invalid)?;
+        Self::capture(config, Path::new(CONFIG), &expected)
+    }
+
+    pub(super) fn members(&self) -> &BTreeMap<PathBuf, Option<Snapshot>> {
+        &self.members
+    }
+
+    /// An exchange of a root-level file and the subsequent unlink of its
+    /// scratch sibling both advance the parent ctime. Only this reviewed
+    /// multi-file publisher may refresh that clock, never a link identity,
+    /// parent inode or another graph member. Reopen before AND after unlink.
+    pub(super) fn snapshot_installed(
+        &self,
+        path: &Path,
+        installed: Option<&Snapshot>,
+    ) -> io::Result<Self> {
+        let mut next = self.clone();
+        if next.root.source == next.root.canonical && path.parent() == Some(Path::new("")) {
+            let now = Anchor::open(&next.root.source.join(CONFIG))?;
+            next.root.link.2 = now.link.2;
+            next.root.link.3 = now.link.3;
+        }
+        *next.members.get_mut(path).ok_or_else(invalid)? = installed.cloned();
+        next.verify(None)?;
+        Ok(next)
     }
 
     /// Recheck every source before publication, including optional includes
@@ -297,14 +353,27 @@ impl Tree {
     }
 
     pub(crate) async fn validate(&self, path: &'static str, proposal: String) -> io::Result<()> {
+        self.validate_slot(Path::new(path), Some(proposal)).await
+    }
+
+    /// Validate the exact graph reviewed by the user. Undoing a creation
+    /// removes only that slot. Niri must still accept the resulting root.
+    pub(crate) async fn validate_slot(
+        &self,
+        target: &Path,
+        proposal: Option<String>,
+    ) -> io::Result<()> {
         let copy = self.clone();
-        let stage =
-            tokio::task::spawn_blocking(move || copy.stage(Path::new(path), Some(&proposal)))
-                .await
-                .map_err(|_| invalid())??;
-        validate_niri_config(stage.0.join(path))
+        let path = target.to_owned();
+        let check_leaf = proposal.is_some();
+        let stage = tokio::task::spawn_blocking(move || copy.stage(&path, proposal.as_deref()))
             .await
-            .map_err(|_| invalid())?;
+            .map_err(|_| invalid())??;
+        if check_leaf {
+            validate_niri_config(stage.0.join(target))
+                .await
+                .map_err(|_| invalid())?;
+        }
         validate_niri_config(stage.0.join(CONFIG))
             .await
             .map_err(|_| invalid())?;

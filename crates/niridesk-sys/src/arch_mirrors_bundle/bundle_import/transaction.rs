@@ -74,6 +74,15 @@ impl Change {
         if let Some(bundle) = source {
             bundle.check()?;
         }
+        // Importing an included KDL leaf while a display preview is
+        // pending would cause an unrelated compositor reload. Only those
+        // changes participate in the installation lock.
+        let niri = t
+            .tree
+            .as_ref()
+            .map(|tree| Directory::open(tree.canonical(), effective_uid()))
+            .transpose()?;
+        let _root_lock = niri.as_ref().map(Directory::lock).transpose()?;
         let saving = self.receipt.is_none();
         if saving != source.is_some() {
             return Err(stale());

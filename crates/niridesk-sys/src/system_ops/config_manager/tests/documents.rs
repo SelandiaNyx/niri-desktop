@@ -2,6 +2,7 @@
 //! or authorization agent. Exercise concurrent editors, symlink replacement,
 //! reversible creation, and separation of preview-only historical backups.
 
+mod niri;
 mod pacman;
 
 use std::fs;

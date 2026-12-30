@@ -226,6 +226,18 @@ impl AppearanceDocument {
             .flatten()
     }
 
+    /// Field editors must never consume a broader theme or layout undo.
+    /// Compare raw keys, since projection can conceal changes to defaults.
+    pub fn undo_fields(&self, keys: &[&str]) -> Option<&AppearanceConfigFile> {
+        if keys.is_empty()
+            || !keys.iter().all(|key| EDITABLE.contains(key))
+            || !self.document.undo_changes_only(keys)
+        {
+            return None;
+        }
+        self.undo_preview()
+    }
+
     pub fn undo_preview(&self) -> Option<&AppearanceConfigFile> {
         self.undo.as_ref()
     }

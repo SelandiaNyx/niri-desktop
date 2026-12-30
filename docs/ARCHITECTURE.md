@@ -20,7 +20,7 @@
      - `niridesk-island` (`Mod+M`, `368px`)：四向居中锚定的可扩展**灵动岛媒体胶囊 (`surfaces/dynamic_island/`)**，与 Stage 光学侧栏及 GTK4 兜底侧栏中央媒体胶囊无缝联动：在 `Playing` / `Paused` / `Stopped`（播完）全态保持收起胶囊与 `2px` 进度微条常驻，支持点击展开/收起（`PinnedClick` + `KeyboardMode::Exclusive`，带 `550ms` 悬停转固定防误关窗）、`180ms` 悬停/聚焦展开（`Hover` + `KeyboardMode::OnDemand`，移出自动收起）、中键快捷播放/暂停、交互式进度拖拽条与 `Seeked` D-Bus 实时同步、多播放器切换，以及**状态自适应左右翼键**（播放中自动显示 `⏪ -15s` / `+15s ⏩` 快退快进，暂停或播完后自动切换为 `⏮ 上一首` / `下一首 ⏭`，支持 `Space` / `←` / `→` / `Esc` 键盘操作）。
      - **Tier 2 (`All-in-One NiriDesk Studio` · `niridesk-studio`)**：显示器自适应独立浮动窗口（`org.niridesk.Studio`，按主屏 `70%W×80%H` 钳制于 `960×640..1280×840`，默认 `1280×840`，配合 `niri/conf/windows.kdl` 动态尺寸放行），左侧采用固定 `240px` **柔和粉彩圆底图标分组导航栏**（`.nd-nav-badge.tone-*`）与单行守护状态条，全 10 个子标签域统一采用 **`build_domain_frame` 32px 单行 Context Bar** 与 **三层表面层级（`.nd-domain-card` -> 发丝线 `.nd-list`/`.nd-row`、`.nd-tile`、`.nd-inset`）**，辅以 `build_segmented` 1-of-N 分段单选与 `GtkRevealer` 渐进折叠 `build_disclosure`（折叠时完整保留父子链供 `Ctrl+K` 自动展开与全量单语审计），并通过 `--self-test` 强制守卫双语横向最小宽 `<= 728px` 与全部全 OS 用户态 + `/etc` 底层控制（`jump_cards_audited = 111` / `109` 唯一卡片，含 4 步可跳过 OOBE 欢迎向导 `--welcome`/`--oobe`）：
        - **Home (`Home` · 系统总览，默认落地页)**：**新手 5 项就绪引导条 (`onboarding_strip/`: `home-onboarding`，检查 AUR 助手/镜像源/输入法/默认终端/本地外部软件包清单，联网检查由用户按需发起)**、整机状态总览、基于 7 层体检的**一键修复条**、**有界 `.pacnew`/`.pacsave` 注意力横幅**、[桌面场景](#35-桌面场景)、无线外设电量入口、2×4 常用快捷控制磁贴 + **4 磁贴实时子系统遥测条**与 2×2 快速直达工作台。
-     - **Domain 1 (`Appearance`，5 分段子标签：主题与配色 / 侧栏、语言与动效 / 字体、图标与生态同步 / 系统身份、账户与登录 / 终端与外壳)**：**顶部「桌面 + 锁屏」双联实时预览卡 (`preview_stage/`: `appearance-preview`)**、3 原型与 **19 套 WCAG AAA 预设（含低噪哑光 `dusk_material`「暮岚星蓝」）**、4 向侧栏与纯净中英切换、**Phase 2 舞台驻留与 GTK4 渲染器策略 (`stage_policy.rs`: `appearance-stage-policy`)**、**全局无障碍联动 (`accessibility_ui.rs`: `appearance-accessibility`)**、**可编排侧栏模块与声明式胶囊 (`rail_modules_ui/`: `appearance-rail-modules`)**、**Fontconfig UI/等宽/Nerd Font 字体 + XDG 图标 + 光标主题大小**、外部应用主题状态、系统身份 / 主机名变更预览与撤销 / 按需核实校时服务、分别管理运行和开机状态、分别设置系统与栏上时区、审阅本人登录 Shell + 预览并发布登录界面公共背景，以及 **新增第 5 子标签「终端与外壳」(`terminal_studio/`: `appearance-terminal`，跨 Alacritty/Foot/Kitty/Ghostty/WezTerm 默认终端切换、实时微缩终端预览框、隔离覆写参数与登录 Shell/Starship 状态)**。
+     - **Domain 1 (`Appearance`，5 分段子标签：主题与配色 / 侧栏、语言与动效 / 字体、图标与生态同步 / 系统身份、账户与登录 / 终端与外壳)**：**顶部「桌面 + 锁屏」双联实时预览卡 (`preview_stage/`: `appearance-preview`)**、3 原型与 **19 套 WCAG AAA 预设（含低噪哑光 `dusk_material`「暮岚星蓝」）**、4 向侧栏与纯净中英切换、**Phase 2 舞台驻留与 GTK4 渲染器策略 (`stage_policy.rs`: `appearance-stage-policy`)**、**逐项辅助功能设置 (`accessibility_ui.rs`: `appearance-accessibility`)**、**可编排侧栏模块与声明式胶囊 (`rail_modules_ui/`: `appearance-rail-modules`)**、**Fontconfig UI/等宽/Nerd Font 字体 + XDG 图标 + 光标主题大小**、外部应用主题状态、系统身份 / 主机名变更预览与撤销 / 按需核实校时服务、分别管理运行和开机状态、分别设置系统与栏上时区、审阅本人登录 Shell + 预览并发布登录界面公共背景，以及 **新增第 5 子标签「终端与外壳」(`terminal_studio/`: `appearance-terminal`，跨 Alacritty/Foot/Kitty/Ghostty/WezTerm 默认终端切换、实时微缩终端预览框、隔离覆写参数与登录 Shell/Starship 状态)**。
      - **Domain 2 (`Wallpapers`，4 分段子标签：壁纸画廊 / 画面与交互参数 / 播放列表与定时 / 多屏分配与智能策略)**：本地 SHA-256 去重 + Steam Workshop `431960` 画廊（96 缩略图 LRU）、动态场景 `project.json` 参数、播完 EOF/定时/防重复洗牌播放列表、**动态多屏逐显示器壁纸与填充覆盖 (`outputs.<connector>`)** 及全屏智能暂停静音。
      - **Domain 3 (`DisplayInput`，5 分段子标签：显示与画布 / 亮度与护眼 / 布局与动效 / 输入法与外设 / 默认应用与灯效)**：Cairo 多显示器空间画布（10s 自动回退）、DDC/CI 与内建背光/硬件夜览、Niri 平铺与动效、**置顶展开的 `Fcitx5` 输入法组件审阅与设置 (`fcitx5_studio/`: `input-fcitx5`，官方 Arch 拼音/Rime 套装 + 输入法排序/热键/候选框/主题/云拼音/Wayland Electron IME) + `/proc/bus/input/devices` 输入硬件检测器**、4 核心 + 5 扩展 XDG MIME 默认应用、灯效预览和已核实的 Razer 鼠标控制。
      - **Domain 4 (`AudioCapture`，4 分段子标签：设备与配置文件 / 混音与防爆音护盾 / 截图与硬件录屏 / 识字与取色历史)**：PipeWire 路由与 `150%` 增益、**声卡模式与已公布的蓝牙配置审阅、切换和撤销**，核实可见的采集活动、摄像头加载规则及动态共享范围、**隔离 PipeWire WebRTC 回声消除/降噪 (`52-niridesk-echo-cancel.conf`) 与 `EasyEffects` 检测**、单独审阅时钟覆盖值、USB 余量和 Pulse 缓冲下限、混音器、原生截图/录屏、离线 OCR 与 24 色取色板。
@@ -29,7 +29,7 @@
      - **Domain 7 (`StorageServices`，4 分段子标签：磁盘与内存优化 / 内核引导与快照 / 系统服务与定时任务 / 实时系统日志)**：磁盘/NVMe/UDisks2 + **物理盘 SMART/NVMe 健康与只读 `/etc/fstab` 检验** + 可视化 ZRAM 隔离 drop-in (`/etc/systemd/zram-generator.conf.d/50-niridesk.conf`) 与 内存回收与定期整理的运行和开机状态 + 缓存清理；GRUB 生成菜单与可撤销的 `systemd-boot` 默认项 + Snapper 快照创建、差异预览、受管文件恢复与个人转储检查；User+System Polkit Systemd 管理 + **User+System `.timer` 定时任务管理与立即触发** + `systemd-analyze` 启动分析；`journalctl` 实时日志。
      - **Domain 8 (`PackagesSecurity`)**。五个子页分别管理商店、软件仓库与更新、已装软件与登录自启、防火墙与端口、容器与虚拟化。桌面应用的启动、硬件偏好、自启开关和所属包操作共用一个入口，Flatpak 沙箱权限和容器生命周期由各自的后端处理。软件变更的安全边界见第 7 节，应用、网络和容器的操作范围见第 14 节。
      - **Domain 9 (`NotificationsKeybinds`，3 分段子标签：通知规则与历史 / 快捷键管理与矩阵 / 应用窗口规则)**：单应用通知正则/紧急度规则 CRUD、**SQLite 通知历史与实时测试通知发送**、可视化自定义 Niri 快捷键管理器（冲突检测后隔离写回 `conf/custom-binds.kdl`）、可搜索全局快捷键矩阵、**可视化 Niri 应用窗口规则构建器（校验后隔离写入 `conf/custom-window-rules.kdl`）**。
-     - **Domain 10 (`ConfigsAudit`，4 分段子标签：内核与模块调优 / 全系统配置编辑 / 健康体检与 Pacnew / 备份与出厂重置)**：虚拟内存和透明大页分开管理当前值与启动策略，软件包选项和镜像分开审阅 + 零子进程 `/proc/modules` 浏览器与隔离 `modules-load.d`/`modprobe.d` 黑名单治理 + **隔离用户会话环境变量编辑器 (`~/.config/environment.d/61-niridesk-user-env.conf`)**；全 OS 三分类配置编辑器（全面纳管 Wave 1–6 隔离 drop-in，含 Polkit 编辑 `/etc`、统一 Diff、校验、备份与撤销）；深化 Layer 6/7 的 7 层健康体检 + Arch `.pacnew`/`.pacsave` 元数据统计、按需比较和受管增补；KDL 快照、两步出厂恢复、本地 `.bak` 归档浏览清理与 [跨机迁移](#36-跨机迁移)。
+     - **Domain 10 (`ConfigsAudit`，4 分段子标签：内核与模块调优 / 全系统配置编辑 / 健康体检与 Pacnew / 备份与出厂重置)**：虚拟内存和透明大页分开管理当前值与启动策略，软件包选项和镜像分开审阅 + 零子进程 `/proc/modules` 浏览器与隔离 `modules-load.d`/`modprobe.d` 黑名单治理 + **隔离用户会话环境变量编辑器 (`~/.config/environment.d/61-niridesk-user-env.conf`)**；全 OS 三分类配置编辑器（全面纳管 Wave 1–6 隔离 drop-in，含 Polkit 编辑 `/etc`、统一 Diff、校验、备份与撤销）；深化 Layer 6/7 的 7 层健康体检 + Arch `.pacnew`/`.pacsave` 元数据统计、按需比较和受管增补；[KDL 本机快照](#39-niri-配置与本机快照)、两步出厂恢复、本地 `.bak` 归档浏览清理与 [跨机迁移](#36-跨机迁移)。
      - 后台异步探测统一经由 `DomainCoordinator::spawn_scoped` 执行代际防陈旧与弱引用自动取消；`Ctrl+K` 全局搜索、Omni-Ray `>` 与 `niridesk-ctl studio <tab> --card <id>` 统一通过 `register_card_in_subtab` 与单实例激活自动切换目标子标签后再滚动并高亮目标卡片。
    - **瞬时交互与状态浮层 (`Omni-Ray` / `Notifications` / `Toast` / `Micro-OSD` / `Power` / `Polkit`)**：
      - 所有快捷键唤起的交互浮层统一使用 `KeyboardMode::Exclusive` 请求键盘并设置初始焦点。关闭时释放为 `KeyboardMode::None`。同一批切换先释放后获取，已映射面板在合并后的模式变动时请求一帧完成双缓冲提交。只有非 Layer-Shell 回退路径调用 `present()`；`QuickDeck`、`AiDrawer` 与 `Notifications` 抽屉外层 `GtkRevealer` 统一采用 `Crossfade` 过渡以避免动画期 Wayland dmabuf 重分配抖动。
@@ -150,6 +150,7 @@ Stage 直接使用协议与文件库。Wayland 的剪贴板和空闲工作线程
 3. 每个动作先登记逆操作。只有收到明确的应用回执并连续两次读到预期状态才显示确认框。保存须在看护的 10 秒期限内明确同意。超时、关闭、退出或通道中断均尝试逆序还原。设备被替换后跳过该接口并报告未完成的恢复。
 4. 确认后重新验证文件与当前布局，先写私有撤销记录，再原子发布配置。若文件内容发生变化，须先消费事件流中的历史状态，再等新加载成功，最后复查真实输出和文件。加载事件不带来源路径，无法单独作为成功凭据。[Niri 事件定义](https://github.com/niri-wm/niri/blob/v26.04/niri-ipc/src/lib.rs#L1619-L1626)。
 5. 文件改写保留手动字段、其他屏幕与注释。首个匹配规则会覆盖整段兜底配置，因此首次接管会复制入口或其直接引用的 `monitor.kdl` 中对应的输出声明，再修改目标字段。手工兜底文件始终只读，修改它会使旧预览和撤销失效。保存失败时仅在版本一致的条件下还原文件以及上一份撤销记录。撤销也要走同一预览，第一次创建的文件撤销后恢复为不存在。主动拔线、合成器退出或看护本身被终止时无法承诺恢复，重新检测后以实际状态为准。
+6. 显示撤销记录按安装目录的设备与 inode 分开保存。重建入口链接、替换父目录或文件后拒绝沿用旧版次。回放必须先从旧内容和受限字段重建本次结果，再逐字节核对，校验和只用于发现损坏。保留缺少这些证据的旧记录。
 
 ## 9. 进程控制与授权
 
@@ -396,3 +397,17 @@ USB 余量、PulseAudio 缓冲下限与回声消除各自持有版本化文件�
 [内核平台档位接口](https://docs.kernel.org/userspace-api/sysfs-platform_profile.html)允许多控制器并存。Studio 只对独立、身份明确的控制器提供可逆预设。旧汇总节点、未知或自定义档位、隐藏选项、混淆的设备归属均只读。档位会影响散热和功耗，实际性能和跨重启保留与否由设备决定。
 
 `profile-v1` 将单个控制器、启动与休眠状态、当前档位、选项和电源管理者绑定到同一次审阅。通过不激活服务的本机总线查询已知管理器及排队任务，遇到 [TLP](https://github.com/linrunner/TLP/blob/main/func.d/10-tlp-func-cpu)、[TuneD](https://github.com/redhat-performance/tuned/blob/master/tuned/plugins/plugin_acpi.py) 等接管或查询失败时不直接改写。前后端独立复核，回读通过才产生有效回执。内核节点无法与外部写入者互斥。其他操作可能立即改值，撤销前还要重新检查。
+
+## 39 Niri 配置与本机快照
+
+- 以 `config.kdl` 为入口，安装目录可以是当前用户的一层链接。核对入口与实际目录的身份，拒绝子链接、跨挂载引用和越界路径。受管编辑要求当前引用图中有对应叶文件或预留的可选文件。原文编辑器仍可用于修复未启用的文件。写入与读回都会检查安装入口和相关文件的版本。显示看护、受管编辑、主题文件和快照恢复共用对应的目录锁，避免在显示确认期间触发另一笔配置写入。
+- 手动备份按需收集本机配置目录下的 KDL 原文，包括未引用的文件。忽略内部链接并报告数量。单文件上限 512 KiB，总量上限 8 MiB，最多 128 份。序列化后单份记录上限 20 MiB。私有目录与文件权限分别为 `0700` 和 `0600`。手动备份可能含凭据、启动参数和硬件信息，不适合分享。旧目录式备份只展示文件清单。
+- 恢复时从当前有效引用中识别可选项。仅展示和放行可逐字定位的视觉、布局、动效及输入参数。其他内容须原样保留。启动命令、环境、引用变化和无法证明安全的片段均不展示原文。生成主题和屏幕输出由各自的专用控件处理。确认只携带当前审阅中的选择，不能指定其他路径。
+- 恢复多份文件之前依次构造每一步完成后的完整配置，逐步运行 Niri 校验。持锁前后复核记录、目录和当前全部引用。写入前保存旧值或原本不存在的状态，逐文件原子发布并记录读回结果。中断时保留已核实的进度，不自动重试。撤销须再次审阅，目标已被替换或尚未核实的步骤不可自动覆盖。不会主动请求重新加载，Niri 的文件监听仍可能立即应用变更。
+- 将单份快照移入已删除区只改变记录状态，可以还原。永久删除要求该版本已经标记为已删除且再次确认，只移除这一份私有记录。
+
+## 40 工作区名称与外观设置
+
+- 会话改名绑定当前套接字和工作区 ID，提交时重读原名、位置与输出，拒绝重复名称。核对回执和实际结果，单凭动作已处理无法证明名称生效。移除名称后空工作区可能消失，此时不提供对其他编号的撤销。固定名称仅编辑受管工作区文件中的目标定义，与原文编辑器共用文件历史。
+- 字体与辅助功能卡先生成草稿，按目标展示当前值、拟写值和影响范围。NiriDesk 偏好、GTK 3、GTK 4、Niri 和当前用户桌面设置分别审阅。无障碍预设只填充草稿，旧的整组历史缺少来源证据，保留在原处。
+- 桌面设置子进程在 GTK 启动前只处理一个固定的模式和键。父子两侧在初始化 GIO 前排除自定义配置档和不支持的后端。核验用户会话总线、当前值、继承值、显式用户值、可写状态和类型范围。桌面设置接口无法与其他应用进行原子比较写入，因此只在最后复核后提交一次。写入后同步并由新进程独立读回。状态不明时保留现场，下一步由用户重新审阅。撤销会区分显式设置和恢复继承。

@@ -129,7 +129,6 @@ fn initialize_fast_invariants_and_send_daemon_ipc_respects_read_only_mode() {
     assert!(!init_clone.daemon_online);
     assert!(init_clone.daemon_pid.is_none());
     assert!(init_clone.primary_output_name.is_none());
-    assert!(init_clone.snapshots.is_empty());
     assert!(init_clone.color_swatches.is_empty());
     assert!(init_clone.notification_rules.is_empty());
     assert!(init_clone.desktop_apps.is_empty());
@@ -138,9 +137,20 @@ fn initialize_fast_invariants_and_send_daemon_ipc_respects_read_only_mode() {
 
     let scale = rt.theme_state.borrow().output_scale;
     assert!(scale.is_finite() && (0.5..=4.0).contains(&scale));
-    assert!(!init_clone.clock_timezone.is_empty());
+    if init_clone.available_timezones.is_empty() {
+        assert!(init_clone.clock_timezone.is_empty() && init_clone.clock_sync_system_tz);
+    } else {
+        assert!(
+            init_clone
+                .available_timezones
+                .contains(&init_clone.clock_timezone)
+        );
+    }
     assert_eq!(init_clone.clock_timezone, init_clone.clock_timezone.trim());
-    assert!(init_clone.available_timezones.iter().any(|tz| tz == "UTC"));
+    assert_eq!(
+        init_clone.available_timezones.iter().any(|tz| tz == "UTC"),
+        niridesk_sys::is_valid_iana_timezone("UTC")
+    );
     let unique_tz: HashSet<&str> = init_clone
         .available_timezones
         .iter()

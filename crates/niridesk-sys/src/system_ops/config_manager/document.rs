@@ -12,6 +12,7 @@ use crate::fs_safe::{
     transaction::{Directory, Snapshot},
 };
 use crate::net_advanced::environment_file::{Kind, Snapshot as Environment};
+use crate::niri::{includes::Tree, reviewed_leaf};
 use niridesk_config::{
     SystemTarget, bluez,
     history::{self, Receipt},
@@ -33,6 +34,7 @@ pub struct ConfigDocument(pub(super) Arc<Baseline>);
 pub(super) struct Baseline {
     pub entry: ConfigCatalogEntry,
     pub location: Location,
+    pub niri: Option<(Tree, PathBuf)>,
     pub backups_root: PathBuf,
     pub image: Option<Snapshot>,
     pub environment: Option<Environment>,
@@ -60,6 +62,15 @@ impl ConfigDocument {
             _ => Err(MirrorIssue::UnsafeFile),
         }
     }
+    /// Structured editors require an included leaf. A dormant, non-leaf
+    /// or malformed document can still be inspected in the raw editor.
+    pub(crate) fn niri_leaf(&self) -> Option<(&Tree, &Path)> {
+        self.0
+            .niri
+            .as_ref()
+            .map(|(tree, path)| (tree, path.as_path()))
+    }
+
     pub fn entry(&self) -> &ConfigCatalogEntry {
         &self.0.entry
     }
@@ -98,6 +109,7 @@ impl ConfigDocument {
         let now = &other.0;
         if old.entry != now.entry
             || old.location != now.location
+            || old.niri != now.niri
             || old.backups_root != now.backups_root
             || old.version != now.version
             || old.scope != now.scope
@@ -239,7 +251,17 @@ impl ConfigFilesManager {
         if text.contains('\0') {
             return Err(SystemOpsError::Validation("binary configuration".into()));
         }
-        let key = proof::scope_key(&entry.id, &location.path);
+        let niri = match reviewed_leaf::capture(
+            &self.niri_dir.join("config.kdl"),
+            &entry.id,
+            image.as_ref(),
+        ) {
+            Ok(leaf) => leaf,
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => return Err(changed()),
+            Err(_) => None,
+        };
+        location.verify_installation().map_err(|_| changed())?;
+        let key = location.key(&entry.id);
         let scope = location
             .target
             .map_or_else(|| key.clone(), |target| target.id().to_owned());
@@ -368,6 +390,7 @@ impl ConfigFilesManager {
         Ok(ConfigDocument(Arc::new(Baseline {
             entry,
             location,
+            niri,
             backups_root: self.backups_root.clone(),
             image,
             environment,

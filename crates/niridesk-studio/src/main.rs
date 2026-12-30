@@ -1,5 +1,5 @@
 //! Binary entrypoint for `niridesk-studio`, the All-in-One GTK4 OS configuration and runtime hub.
-//! Dispatches the isolated image decoder or display watchdog before GTK initialization.
+//! Dispatches single-setting GIO requests, the isolated decoder or display watchdog before GTK initialization.
 //! Parses CLI options via `niridesk_studio::parse_studio_cli` and launches the GTK4 application
 //! via `niridesk_studio::run_studio`, mapping bad CLI arguments to exit code `2` and runtime errors to `1`.
 //! Does NOT own the 11 Studio UI domains (`domains/`), styling (`style/`), or `niridesk-sys` backends.
@@ -12,6 +12,9 @@ use std::process;
 use niridesk_studio::{parse_studio_cli, run_studio};
 
 fn main() {
+    if env::args_os().skip(1).eq([niridesk_studio::desktop_settings::ARG]) {
+        process::exit(niridesk_studio::desktop_settings::run());
+    }
     if env::args_os()
         .skip(1)
         .eq([niridesk_sys::greeter_wallpaper::decoder::ARG])

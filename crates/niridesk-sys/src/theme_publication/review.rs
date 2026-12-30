@@ -13,10 +13,19 @@ use niridesk_config::{
 use std::{ffi::OsStr, io::ErrorKind, path::Path};
 
 pub(super) const PALETTE: &str = "theme/theme.kdl";
+
+/// Only the closed GTK field editor may replace a file without a theme
+/// document. A recovery token never authorizes a new write.
+pub(super) enum Origin {
+    Recovery,
+    Palette(Box<AppearanceDocument>),
+    GtkField,
+}
+
 pub struct Review {
     pub(super) tree: Option<crate::niri::includes::Tree>,
     pub(super) selection: Selection,
-    pub(super) source: Option<AppearanceDocument>,
+    pub(super) source: Origin,
     pub(super) current: Resource,
     pub(super) tracked: bool,
     pub(super) receipt: Option<Receipt>,
@@ -132,7 +141,7 @@ impl Selection {
             })
         })();
         review.required = required;
-        review.source = Some(source.clone());
+        review.source = Origin::Palette(Box::new(source.clone()));
         review.proposed = proposed;
         review.scale = scale;
         Ok(review)
@@ -186,7 +195,7 @@ impl Selection {
         Ok(Review {
             tree,
             selection: self.clone(),
-            source: None,
+            source: Origin::Recovery,
             current,
             tracked,
             receipt,
@@ -281,10 +290,11 @@ impl Review {
     }
 
     pub(super) fn check_dependencies(&self) -> std::io::Result<()> {
-        self.source
-            .as_ref()
-            .ok_or(ErrorKind::InvalidData)?
-            .check_publication_source()?;
+        match &self.source {
+            Origin::Palette(doc) => doc.check_publication_source()?,
+            Origin::GtkField => return Ok(()),
+            Origin::Recovery => return Err(ErrorKind::InvalidData.into()),
+        }
         for (target, image) in &self.required {
             if self
                 .selection

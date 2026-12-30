@@ -1,18 +1,30 @@
-//! Validated Niri KDL rendering, atomic writes, and transactional snapshot rollback manager.
-//!
-//! Renders `display-settings.kdl`, validates candidate trees with `niri validate -c` inside an
-//! isolated temporary stage directory before replacing live files, and manages `NiriSnapshotManager` backups.
-//! Safety invariant: symlinked paths are rejected during staged copy and writes use atomic temp-rename.
+//! Shared display rendering and staging, plus the private snapshot module.
+//! Display trials retain their own compositor acknowledgement and rollback.
+//! Backup recovery uses a pinned installation and reviewed graph, never the
+//! generic single-file writer or a forced Niri reload.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::models::{ConfigSnapshotMeta, DisplayOutputConfig};
-use super::{NiriError, default_niri_config_path, is_bidi_or_format_char};
+use super::models::DisplayOutputConfig;
+use super::{NiriError, is_bidi_or_format_char};
 use crate::cmd_env::{SessionEnvScope, sanitized_tokio_command};
 use crate::system_ops::create_unique_stage_dir;
+
+mod archive;
+mod capture;
+mod manager;
+mod policy;
+mod restore;
+mod stage;
+#[cfg(test)]
+mod tests;
+
+pub use manager::{
+    KdlBackup, KdlBackupDraft, KdlBackupIndex, KdlFileReview, KdlFileStatus, KdlRestoreReview,
+    NiriSnapshotManager,
+};
 
 /// Escape a value for safe placement inside a double-quoted KDL literal `"..."`.
 /// Escapes `\`, `"`, `\n`, `\r`, `\t`, and strips all ASCII/Unicode control characters plus
@@ -249,175 +261,4 @@ pub(super) fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> std::io::Result
         .map(|m| m.permissions().mode() & 0o777)
         .unwrap_or(0o644);
     crate::fs_safe::atomic_write_bytes_strict(&effective_target, bytes, mode, false)
-}
-
-/// Maximum single `.kdl` file size accepted when creating or restoring config snapshots.
-const MAX_SNAPSHOT_KDL_BYTES: usize = 512 * 1024;
-
-/// Transactional Niri KDL configuration snapshot manager (`recovery-snapshots/`).
-#[derive(Debug, Clone)]
-pub struct NiriSnapshotManager {
-    niri_dir: PathBuf,
-    snapshots_root: PathBuf,
-}
-
-impl NiriSnapshotManager {
-    pub fn new(niri_dir: impl Into<PathBuf>, snapshots_root: impl Into<PathBuf>) -> Self {
-        Self {
-            niri_dir: niri_dir.into(),
-            snapshots_root: snapshots_root.into(),
-        }
-    }
-
-    pub fn from_default_paths() -> Self {
-        let root_cfg = default_niri_config_path();
-        let niri_dir = root_cfg
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .to_path_buf();
-        let snapshots_root = crate::db::state_root_dir().join("recovery-snapshots");
-        Self::new(niri_dir, snapshots_root)
-    }
-
-    /// Create a snapshot of all `.kdl` files under `niri_dir` (preserving relative directory tree).
-    pub fn create_snapshot(&self, label: &str) -> Result<ConfigSnapshotMeta, NiriError> {
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-        let slug: String = label
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-            .take(24)
-            .collect();
-        let clean_slug = slug.trim_matches('-');
-        let id = if clean_slug.is_empty() {
-            format!("snap-{now_ms}")
-        } else {
-            format!("snap-{now_ms}-{clean_slug}")
-        };
-
-        let snap_dir = self.snapshots_root.join(&id);
-        let files_dir = snap_dir.join("files");
-        fs::create_dir_all(&files_dir)?;
-
-        let mut kdl_files = Vec::new();
-        collect_kdl_files(&self.niri_dir, &self.niri_dir, true, &mut kdl_files)?;
-        for rel in &kdl_files {
-            let src = self.niri_dir.join(rel);
-            let dst = files_dir.join(rel);
-            // Allow symlinked `.kdl` sources (Stow/chezmoi), enforce the same 512 KiB bound as
-            // `restore_snapshot`, and write private `0o600` snapshot copies without following
-            // destination symlinks.
-            let bytes =
-                crate::fs_safe::read_bytes_bounded_strict(&src, MAX_SNAPSHOT_KDL_BYTES, false)?;
-            crate::fs_safe::atomic_write_bytes_strict(&dst, &bytes, 0o600, true)?;
-        }
-
-        let meta = ConfigSnapshotMeta {
-            id,
-            label: label.to_string(),
-            created_at_ms: now_ms,
-            file_count: kdl_files.len(),
-            snapshot_dir: snap_dir.clone(),
-        };
-        let meta_json = serde_json::to_vec_pretty(&meta)?;
-        atomic_write_bytes(&snap_dir.join("metadata.json"), &meta_json)?;
-        Ok(meta)
-    }
-
-    /// List existing snapshots newest-first.
-    pub fn list_snapshots(&self) -> Result<Vec<ConfigSnapshotMeta>, NiriError> {
-        if !self.snapshots_root.exists() {
-            return Ok(Vec::new());
-        }
-        let mut out = Vec::new();
-        for entry in fs::read_dir(&self.snapshots_root)?.flatten() {
-            let meta_path = entry.path().join("metadata.json");
-            if let Ok(bytes) =
-                crate::fs_safe::read_bytes_bounded_strict(&meta_path, 64 * 1024, true)
-                && let Ok(meta) = serde_json::from_slice::<ConfigSnapshotMeta>(&bytes)
-            {
-                out.push(meta);
-            }
-        }
-        out.sort_by_key(|a| std::cmp::Reverse(a.created_at_ms));
-        Ok(out)
-    }
-
-    /// Validate a snapshot with `niri validate -c` and atomically restore its `.kdl` files.
-    pub async fn restore_snapshot(&self, snapshot_id: &str) -> Result<usize, NiriError> {
-        let is_single_normal = {
-            let mut comps = Path::new(snapshot_id).components();
-            matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
-        };
-        if snapshot_id.is_empty() || snapshot_id.contains(['/', '\\', '\0']) || !is_single_normal {
-            return Err(NiriError::SnapshotNotFound(snapshot_id.to_string()));
-        }
-
-        let snap_dir = self.snapshots_root.join(snapshot_id);
-        let files_dir = snap_dir.join("files");
-        let files_dir_check = files_dir.clone();
-        let snap_root_cfg = tokio::task::spawn_blocking(move || {
-            if !files_dir_check.is_dir() {
-                return None;
-            }
-            let cfg = files_dir_check.join("config.kdl");
-            Some(cfg.is_file().then_some(cfg))
-        })
-        .await
-        .map_err(|e| NiriError::Io(std::io::Error::other(e.to_string())))?
-        .ok_or_else(|| NiriError::SnapshotNotFound(snapshot_id.to_string()))?;
-
-        if let Some(root_cfg) = snap_root_cfg {
-            validate_niri_config(&root_cfg).await?;
-        }
-
-        let niri_dir = self.niri_dir.clone();
-        tokio::task::spawn_blocking(move || -> Result<usize, NiriError> {
-            let mut rel_files = Vec::new();
-            collect_kdl_files(&files_dir, &files_dir, false, &mut rel_files)?;
-            for rel in &rel_files {
-                let bytes = crate::fs_safe::read_bytes_bounded_strict(
-                    &files_dir.join(rel),
-                    MAX_SNAPSHOT_KDL_BYTES,
-                    true,
-                )?;
-                let dst = niri_dir.join(rel);
-                if let Some(parent) = dst.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                atomic_write_bytes(&dst, &bytes)?;
-            }
-            Ok(rel_files.len())
-        })
-        .await
-        .map_err(|e| NiriError::Io(std::io::Error::other(e.to_string())))?
-    }
-}
-
-fn collect_kdl_files(
-    base: &Path,
-    dir: &Path,
-    allow_file_symlinks: bool,
-    out: &mut Vec<PathBuf>,
-) -> std::io::Result<()> {
-    if !dir.is_dir() {
-        return Ok(());
-    }
-    for entry in fs::read_dir(dir)?.flatten() {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        let path = entry.path();
-        if ft.is_dir() {
-            collect_kdl_files(base, &path, allow_file_symlinks, out)?;
-        } else if (ft.is_file() || (allow_file_symlinks && ft.is_symlink()))
-            && path.extension().and_then(|e| e.to_str()) == Some("kdl")
-            && let Ok(rel) = path.strip_prefix(base)
-        {
-            out.push(rel.to_path_buf());
-        }
-    }
-    Ok(())
 }

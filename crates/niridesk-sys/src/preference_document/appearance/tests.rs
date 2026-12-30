@@ -147,3 +147,31 @@ fn solar_and_legacy_shortcuts_only_patch_reviewed_keys() {
         original.replace("\"dark\"", "\"light\"")
     );
 }
+
+#[test]
+fn field_undo_requires_all_and_only_the_reviewed_visual_keys() {
+    let dir = SocketWorkspace::new().unwrap();
+    let first = AppearanceDocument::open_in(&dir).unwrap();
+    let initial = first.values();
+    let mut next = initial.clone();
+    next.font = "Demo Sans".to_owned();
+    next.font_size = 17.0;
+    let saved = first.save_projection(initial, &next).unwrap();
+    assert_eq!(saved.undo_fields(&["font", "font_size"]), Some(initial));
+    for keys in [
+        &[][..],
+        &["font"],
+        &["icon_theme"],
+        &["audio_overamp", "font", "font_size"],
+        &["unknown", "font", "font_size"],
+    ] {
+        assert_eq!(saved.undo_fields(keys), None);
+    }
+    let mut mixed = next.clone();
+    mixed.font = "Other Sans".to_owned();
+    mixed.reduced_motion = !next.reduced_motion;
+    let saved = saved.save_projection(&next, &mixed).unwrap();
+    assert!(saved.undo_fields(&["font", "font_size"]).is_none());
+    assert!(saved.undo_fields(&["reduced_motion"]).is_none());
+    assert_eq!(saved.undo_preview(), Some(&next));
+}

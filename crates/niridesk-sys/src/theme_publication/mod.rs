@@ -8,6 +8,7 @@ mod commit;
 mod deployment;
 mod files;
 mod legacy;
+mod objects;
 mod patch;
 mod review;
 mod selection;
@@ -19,6 +20,7 @@ use crate::AppearanceDocument;
 use files::Roots;
 use std::{io, path::Path};
 
+pub use objects::{DesktopField, DesktopFile, FileReview};
 pub use review::Review;
 pub use selection::Selection;
 pub use targets::{App, Location, TARGETS, Target};

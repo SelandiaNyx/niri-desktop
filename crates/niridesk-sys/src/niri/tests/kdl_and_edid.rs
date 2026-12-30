@@ -71,8 +71,8 @@ async fn atomic_kdl_staged_validation_never_touches_live_file_and_snapshot_block
     fs::create_dir_all(tmp_dir.join("outside/files")).unwrap();
     fs::write(tmp_dir.join("outside/files/pwn.kdl"), "layout { }\n").unwrap();
     let mgr = NiriSnapshotManager::new(&niri_dir, &snaps_dir);
-    assert!(matches!(mgr.restore_snapshot("../outside").await, Err(NiriError::SnapshotNotFound(_))));
-    assert!(matches!(mgr.restore_snapshot("foo/bar").await, Err(NiriError::SnapshotNotFound(_))));
+    assert!(mgr.inspect_snapshot("../outside").is_err());
+    assert!(mgr.inspect_snapshot("foo/bar").is_err());
     let _ = fs::remove_dir_all(&tmp_dir);
 }
 
@@ -215,8 +215,9 @@ fn keybinds_block_traversal_and_snapshot_skips_symlink_dir_loop() {
     assert_eq!(binds[0].chord, "Mod+A");
 
     let _ = std::os::unix::fs::symlink(&niri_dir, niri_dir.join("loop"));
-    let meta = NiriSnapshotManager::new(&niri_dir, &snaps_dir).create_snapshot("safe").unwrap();
-    assert_eq!(meta.file_count, 1);
+    let meta = NiriSnapshotManager::new(&niri_dir, &snaps_dir).prepare_backup().unwrap().save("safe").unwrap();
+    assert_eq!(meta.meta().file_count, 1);
+    assert_eq!(meta.skipped_links(), 1);
     let _ = fs::remove_dir_all(&base);
 }
 
@@ -358,12 +359,13 @@ async fn kdl_comments_keybind_includes_render_modes_and_snapshot_guards() {
     fs::create_dir_all(&niri_dir).unwrap();
     fs::write(niri_dir.join("config.kdl"), "binds {}\n").unwrap();
     let mgr = NiriSnapshotManager::new(&niri_dir, &snaps_dir);
-    assert!(mgr.list_snapshots().unwrap().is_empty());
-    let meta = mgr.create_snapshot("!!!").unwrap();
+    assert!(mgr.backups().unwrap().entries.is_empty());
+    let row = mgr.prepare_backup().unwrap().save("!!!").unwrap();
+    let meta = row.meta();
     assert!(meta.id.starts_with("snap-") && !meta.id.ends_with('-'));
-    assert_eq!(mgr.list_snapshots().unwrap().len(), 1);
+    assert_eq!(mgr.backups().unwrap().entries.len(), 1);
     for bad_id in ["", "a\\b", "a\0b", ".", ".."] {
-        assert!(matches!(mgr.restore_snapshot(bad_id).await, Err(NiriError::SnapshotNotFound(_))));
+        assert!(mgr.inspect_snapshot(bad_id).is_err());
     }
     let _ = fs::remove_dir_all(&base);
 }

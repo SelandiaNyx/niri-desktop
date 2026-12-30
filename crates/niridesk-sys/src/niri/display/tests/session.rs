@@ -34,12 +34,9 @@ async fn save_and_undo_a_first_edit_then_restore_absence() {
         let record = state.read_dir().unwrap().next().unwrap().unwrap();
         assert_eq!(record.metadata().unwrap().mode() & 0o777, 0o600);
         assert_eq!(
-            run(
-                rig.paths.clone(),
-                &rig.client,
-                PreviewRequest::Undo,
-                || async { true }
-            )
+            run(rig.paths.clone(), &rig.client, rig.undo(), || async {
+                true
+            })
             .await,
             Ok(Undone)
         );
@@ -47,12 +44,9 @@ async fn save_and_undo_a_first_edit_then_restore_absence() {
         assert!(!rig.target.exists());
         assert!(!rig.context().can_undo);
         assert_eq!(
-            run(
-                rig.paths.clone(),
-                &rig.client,
-                PreviewRequest::Undo,
-                || async { true }
-            )
+            run(rig.paths.clone(), &rig.client, rig.undo(), || async {
+                true
+            })
             .await,
             Err(NoUndo)
         );
@@ -139,23 +133,17 @@ async fn undo_reinstates_exact_original_bytes_and_mode_and_honours_external_chan
         fs::write(&rig.target, "// edited\n").unwrap();
         assert!(!rig.context().can_undo);
         assert_eq!(
-            run(
-                rig.paths.clone(),
-                &rig.client,
-                PreviewRequest::Undo,
-                || async { true }
-            )
+            run(rig.paths.clone(), &rig.client, rig.undo(), || async {
+                true
+            })
             .await,
             Err(NoUndo)
         );
         fs::write(&rig.target, text.replace("1.25", "1.5")).unwrap();
         assert_eq!(
-            run(
-                rig.paths.clone(),
-                &rig.client,
-                PreviewRequest::Undo,
-                || async { true }
-            )
+            run(rig.paths.clone(), &rig.client, rig.undo(), || async {
+                true
+            })
             .await,
             Ok(Undone)
         );
@@ -311,12 +299,9 @@ async fn watcher_failure_during_undo_keeps_previous_undo_slot() {
         // observes the real on-disk revision instead of depending on a
         // polling task getting a timeslice during the short preview.
         rig.peer.borrow_mut().reset_on_publish = Some((rig.target.clone(), Some(text)));
-        let result = run(
-            rig.paths.clone(),
-            &rig.client,
-            PreviewRequest::Undo,
-            || async { true },
-        )
+        let result = run(rig.paths.clone(), &rig.client, rig.undo(), || async {
+            true
+        })
         .await;
         assert!(rig.peer.borrow().reset_on_publish.is_none());
         assert_eq!(result, Err(Unverified));
@@ -385,23 +370,17 @@ async fn first_override_preserves_fallback_and_never_edits_the_source() {
         fs::write(&path, fallback.replace("#123456", "#abcdef")).unwrap();
         assert!(!rig.context().can_undo);
         assert_eq!(
-            run(
-                rig.paths.clone(),
-                &rig.client,
-                PreviewRequest::Undo,
-                || async { true }
-            )
+            run(rig.paths.clone(), &rig.client, rig.undo(), || async {
+                true
+            })
             .await,
             Err(NoUndo)
         );
         fs::write(&path, fallback).unwrap();
         assert_eq!(
-            run(
-                rig.paths.clone(),
-                &rig.client,
-                PreviewRequest::Undo,
-                || async { true }
-            )
+            run(rig.paths.clone(), &rig.client, rig.undo(), || async {
+                true
+            })
             .await,
             Ok(Undone)
         );

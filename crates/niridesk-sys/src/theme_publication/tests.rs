@@ -20,7 +20,7 @@ use std::{
     path::PathBuf,
 };
 
-fn fixture() -> (SocketWorkspace, Roots, AppearanceDocument) {
+pub(super) fn fixture() -> (SocketWorkspace, Roots, AppearanceDocument) {
     let dir = SocketWorkspace::new().unwrap();
     let config = dir.join("nested config & a");
     let roots = Roots {
@@ -34,7 +34,7 @@ fn fixture() -> (SocketWorkspace, Roots, AppearanceDocument) {
     (dir, roots, doc)
 }
 
-fn file(name: &str) -> Target {
+pub(super) fn file(name: &str) -> Target {
     TARGETS
         .iter()
         .copied()
@@ -42,7 +42,7 @@ fn file(name: &str) -> Target {
         .unwrap()
 }
 
-fn inspect(roots: &Roots, doc: &AppearanceDocument, target: Target, text: &str) -> Review {
+pub(super) fn inspect(roots: &Roots, doc: &AppearanceDocument, target: Target, text: &str) -> Review {
     Selection::open_in(roots, target)
         .unwrap()
         .review(

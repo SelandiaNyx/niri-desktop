@@ -11,7 +11,6 @@
 //!   widgets without keeping GTK objects alive.
 
 use std::cell::{Cell, RefCell};
-use std::path::Path;
 use std::rc::Rc;
 
 use gtk4::prelude::*;
@@ -27,9 +26,9 @@ use crate::runtime::StudioRuntime;
 use super::super::helpers::{apply_pango_font_preview, populate_dropdown_with_selection};
 use super::assets_group::AssetsWidgets;
 use super::sanitize::{
-    MAX_DISPLAY_TEXT_CHARS, clamp_cursor_size_px, clamp_font_size_pt, effective_apply_sensitive,
-    format_cursor_badge_text, format_discovery_summary, format_font_badge_text,
-    format_icon_badge_text, format_icon_meta_text, format_nerd_badge_state, sanitize_display_text,
+    MAX_DISPLAY_TEXT_CHARS, clamp_cursor_size_f64, clamp_font_size_pt, effective_apply_sensitive,
+    format_discovery_summary, format_font_badge_text, format_icon_badge_text,
+    format_icon_meta_text, format_nerd_badge_state, sanitize_display_text,
 };
 use super::typography_group::TypographyWidgets;
 
@@ -137,42 +136,36 @@ pub(super) fn build_trigger_probe(
     let rt = runtime.clone();
     let coord_c = coord.clone();
     let ro = runtime.read_only_mode;
-    let epoch=Rc::new(Cell::new(0u64));
+    let epoch = Rc::new(Cell::new(0u64));
     Rc::new(move || {
-        let niri_dir = rt
-            .niri_root_config
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .to_path_buf();
-        let current=epoch.get().saturating_add(1);
+        let current = epoch.get().saturating_add(1);
         epoch.set(current);
-        let request=epoch.clone();
-        let editor=Rc::downgrade(&rt.appearance);
+        let request = epoch.clone();
+        let editor = Rc::downgrade(&rt.appearance);
         let targets_done = targets.clone();
         let caches_done = caches.clone();
-        coord_c.spawn_scoped(
-            &rt,
-            async move { probe_desktop_appearance_snapshot(&niri_dir).await },
-            move |mut snap| {
-                if request.get()!=current {return;}
-                // A delayed desktop probe must not overwrite the preference
-                // saved while fonts were being enumerated.
-                if let Some(document)=editor.upgrade().and_then(|e|e.reviewed()) {
-                    let values=document.values();
-                    snap.effective_ui_font_family.clone_from(&values.font);
-                    snap.effective_ui_font_size_pt=values.font_size.round() as u32;
-                    snap.effective_mono_font_family.clone_from(&values.mono_font);
-                    snap.effective_mono_font_size_pt=values.mono_size.round() as u32;
-                    if let Some(id)=&values.icon_theme {snap.effective_icon_theme.clone_from(id);}
-                }
-                apply_appearance_snapshot(&snap, &targets_done, &caches_done, loc, ro);
-            },
-        );
+        coord_c.spawn_scoped(&rt, probe_desktop_appearance_snapshot(), move |snap| {
+            if request.get() != current {
+                return;
+            }
+            // A delayed desktop probe must not overwrite the preference
+            // saved while fonts were being enumerated.
+            let document = editor.upgrade().and_then(|e| e.reviewed());
+            apply_appearance_snapshot(
+                &snap,
+                document.as_ref().map(|doc| doc.values()),
+                &targets_done,
+                &caches_done,
+                loc,
+                ro,
+            );
+        });
     })
 }
 
 fn apply_appearance_snapshot(
     snap: &DesktopAppearanceSnapshot,
+    preferences: Option<&niridesk_sys::AppearanceConfigFile>,
     targets: &WeakSnapshotTargets,
     caches: &SnapshotCaches,
     loc: UiLocale,
@@ -191,21 +184,26 @@ fn apply_appearance_snapshot(
         if !snap.fonts.fontconfig_available {
             nerd_badge.set_tooltip_text(Some(tr(
                 loc,
-                "未检测到 fc-list 命令，已保留现有配置文件字体设置。",
-                "fc-list is not installed; existing config font values are preserved.",
+                "无法读取字体目录。现有字体设置保持不变。",
+                "Font discovery is unavailable. Existing font preferences are unchanged.",
             )));
         } else {
             nerd_badge.set_tooltip_text(None);
         }
     }
 
+    let ui = preferences.map_or("", |v| v.font.as_str());
+    let mono = preferences.map_or("", |v| v.mono_font.as_str());
+    let icon = preferences
+        .and_then(|v| v.icon_theme.as_deref())
+        .unwrap_or_default();
     // UI Font
-    let ui_size = clamp_font_size_pt(snap.effective_ui_font_size_pt);
+    let ui_size = clamp_font_size_pt(preferences.map_or(11, |v| v.font_size.round() as u32));
     let ui_count = if let Some(ui_dd) = targets.ui_dd.upgrade() {
         let items = populate_dropdown_with_selection(
             &ui_dd,
             &snap.fonts.ui_fonts,
-            &snap.effective_ui_font_family,
+            ui,
             tr(loc, "未检测到可用字体", "No fonts detected"),
         );
         let len = items.len();
@@ -218,23 +216,31 @@ fn apply_appearance_snapshot(
         spin.set_value(f64::from(ui_size));
     }
     if let Some(badge) = targets.ui_active_badge.upgrade() {
-        badge.set_text(&format_font_badge_text(&snap.effective_ui_font_family, ui_size, loc));
+        badge.set_text(&format_font_badge_text(ui, ui_size, loc));
     }
     if let Some(spec) = targets.ui_specimen.upgrade() {
-        let clean_fam = sanitize_display_text(&snap.effective_ui_font_family, MAX_DISPLAY_TEXT_CHARS);
+        // A missing local preference stays in the badge. The specimen
+        // must match the draft selected in the dropdown.
+        let items = caches.ui_font_list.borrow();
+        let selected = targets
+            .ui_dd
+            .upgrade()
+            .and_then(|dd| items.get(dd.selected() as usize))
+            .map_or("", String::as_str);
+        let clean_fam = sanitize_display_text(selected, MAX_DISPLAY_TEXT_CHARS);
         apply_pango_font_preview(&spec, &clean_fam, ui_size);
     }
     if let Some(btn) = targets.apply_ui_btn.upgrade() {
-        btn.set_sensitive(effective_apply_sensitive(read_only_mode, ui_count));
+        update_review(&btn, read_only_mode, ui_count, loc);
     }
 
     // Monospace Font
-    let mono_size = clamp_font_size_pt(snap.effective_mono_font_size_pt);
+    let mono_size = clamp_font_size_pt(preferences.map_or(12, |v| v.mono_size.round() as u32));
     let mono_count = if let Some(mono_dd) = targets.mono_dd.upgrade() {
         let items = populate_dropdown_with_selection(
             &mono_dd,
             &snap.fonts.mono_fonts,
-            &snap.effective_mono_font_family,
+            mono,
             tr(loc, "未检测到等宽字体", "No monospace fonts"),
         );
         let len = items.len();
@@ -247,19 +253,26 @@ fn apply_appearance_snapshot(
         spin.set_value(f64::from(mono_size));
     }
     if let Some(badge) = targets.mono_active_badge.upgrade() {
-        badge.set_text(&format_font_badge_text(&snap.effective_mono_font_family, mono_size, loc));
+        badge.set_text(&format_font_badge_text(mono, mono_size, loc));
     }
     if let Some(spec) = targets.mono_specimen.upgrade() {
-        let clean_fam = sanitize_display_text(&snap.effective_mono_font_family, MAX_DISPLAY_TEXT_CHARS);
+        // A missing local preference stays in the badge. The specimen
+        // must match the draft selected in the dropdown.
+        let items = caches.mono_font_list.borrow();
+        let selected = targets
+            .mono_dd
+            .upgrade()
+            .and_then(|dd| items.get(dd.selected() as usize))
+            .map_or("", String::as_str);
+        let clean_fam = sanitize_display_text(selected, MAX_DISPLAY_TEXT_CHARS);
         apply_pango_font_preview(&spec, &clean_fam, mono_size);
     }
     if let Some(btn) = targets.apply_mono_btn.upgrade() {
-        btn.set_sensitive(effective_apply_sensitive(read_only_mode, mono_count));
+        update_review(&btn, read_only_mode, mono_count, loc);
     }
 
     // XDG Icon Themes
-    let active_icon =
-        (!snap.effective_icon_theme.is_empty()).then_some(snap.effective_icon_theme.as_str());
+    let active_icon = (!icon.is_empty()).then_some(icon);
     let visible_icons = visible_icon_themes(&snap.icon_themes, active_icon);
     let icon_ids: Vec<String> = visible_icons.iter().map(|t| t.id.clone()).collect();
     let icon_metas: Vec<(String, String)> = visible_icons
@@ -272,7 +285,8 @@ fn apply_appearance_snapshot(
         .collect();
     let sel_icon_meta = icon_metas
         .iter()
-        .find(|(id, _)| id == &snap.effective_icon_theme)
+        .find(|(id, _)| id == icon)
+        .or_else(|| icon_metas.first())
         .map(|(_, d)| d.as_str())
         .unwrap_or("XDG")
         .to_string();
@@ -282,7 +296,7 @@ fn apply_appearance_snapshot(
         let populated = populate_dropdown_with_selection(
             &icon_dd,
             &icon_ids,
-            &snap.effective_icon_theme,
+            icon,
             tr(loc, "未检测到图标主题", "No icon themes"),
         );
         let len = populated.len();
@@ -292,23 +306,28 @@ fn apply_appearance_snapshot(
         caches.icon_id_list.borrow().len()
     };
     if let Some(badge) = targets.icon_active_badge.upgrade() {
-        badge.set_text(&format_icon_badge_text(&snap.effective_icon_theme, loc));
+        badge.set_text(&format_icon_badge_text(icon, loc));
     }
     if let Some(meta_lbl) = targets.icon_meta_lbl.upgrade() {
         meta_lbl.set_text(&sel_icon_meta);
     }
     if let Some(btn) = targets.apply_icon_btn.upgrade() {
-        btn.set_sensitive(effective_apply_sensitive(read_only_mode, icon_count));
+        update_review(&btn, read_only_mode, icon_count, loc);
     }
 
     // XCursor Theme & Size
-    let cursor_size = clamp_cursor_size_px(snap.effective_cursor_size);
+    // Pointer targets may disagree. Never label the spin's draft as a
+    // value read from an application, portal or compositor.
+    let cursor_size = targets
+        .cursor_size_spin
+        .upgrade()
+        .map_or(24, |spin| clamp_cursor_size_f64(spin.value(), 24));
     let cursor_ids: Vec<String> = snap.cursor_themes.iter().map(|t| t.id.clone()).collect();
     let cursor_count = if let Some(cursor_dd) = targets.cursor_dd.upgrade() {
         let populated = populate_dropdown_with_selection(
             &cursor_dd,
             &cursor_ids,
-            &snap.effective_cursor_theme,
+            "",
             tr(loc, "未检测到指针主题", "No cursor themes"),
         );
         let len = populated.len();
@@ -326,10 +345,10 @@ fn apply_appearance_snapshot(
         }
     }
     if let Some(badge) = targets.cursor_active_badge.upgrade() {
-        badge.set_text(&format_cursor_badge_text(&snap.effective_cursor_theme, cursor_size));
+        badge.set_text(tr(loc, "按目标查看", "Review by destination"));
     }
     if let Some(btn) = targets.apply_cursor_btn.upgrade() {
-        btn.set_sensitive(effective_apply_sensitive(read_only_mode, cursor_count));
+        update_review(&btn, read_only_mode, cursor_count, loc);
     }
 
     if let Some(status_lbl) = targets.status_lbl.upgrade() {
@@ -340,5 +359,18 @@ fn apply_appearance_snapshot(
             snap.cursor_themes.len(),
             loc,
         ));
+    }
+}
+
+fn update_review(btn: &gtk4::Button, read_only: bool, count: usize, loc: UiLocale) {
+    btn.set_sensitive(!read_only);
+    if !read_only {
+        btn.set_tooltip_text((!effective_apply_sensitive(read_only, count)).then(|| {
+            tr(
+                loc,
+                "未找到可应用的资源，仍可预览撤销或恢复默认值。",
+                "No resource to apply. Review undo or reset instead.",
+            )
+        }));
     }
 }

@@ -123,30 +123,32 @@ use tokio::net::UnixStream;
         assert_eq!(outcome.info_messages, vec!["Authenticating sample-user"]);
     }
 
+    // Never rely on (or activate) a developer's real services. The gate
+    // starts a service-free bus and uses an absent system socket. Positive
+    // power-profile and peripheral paths have independent owner fixtures.
     #[tokio::test]
-    async fn queries_live_system_and_session_dbus_services_readonly() {
-        if let Ok(nm) = NetworkManagerClient::connect_system().await
-            && let Ok(st) = nm.status().await
-        {
-            assert!(st.nm_state > 0);
-        }
-
-        if let Ok(bz) = BluezClient::connect_system().await {
-            let _ = bz.snapshot().await;
-        }
-
-        if let Ok(ppd) = PowerProfilesClient::connect_system().await
-            && let Ok(active) = ppd.active_profile().await
-        {
-            assert!(
-                matches!(active.as_str(), "power-saver" | "balanced" | "performance"),
-                "unexpected PPD profile: {active}"
-            );
-        }
-
-        if let Ok(mpris) = MprisController::connect_session().await {
-            let _ = mpris.list_tracks().await;
-        }
+    #[ignore = "run by tools/check-private-bus.sh on the private session bus"]
+    async fn absent_services_do_not_report_invented_states() {
+        assert_eq!(
+            std::env::var("NIRIDESK_PRIVATE_PERIPHERAL_TEST").as_deref(),
+            Ok("1")
+        );
+        let base = std::env::var("XDG_RUNTIME_DIR").unwrap();
+        assert!(base.starts_with("/proc/") && base.contains("/fd/"));
+        assert_eq!(
+            std::env::var("DBUS_SYSTEM_BUS_ADDRESS").unwrap(),
+            format!("unix:path={base}/no-system")
+        );
+        let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap();
+        assert_eq!(
+            address.split(',').next().unwrap(),
+            format!("unix:path={base}/session/bus")
+        );
+        let bus = zbus::Connection::session().await.unwrap();
+        assert!(NetworkManagerClient::new(bus.clone()).status().await.is_err());
+        assert!(BluezClient::new(bus.clone()).snapshot().await.is_err());
+        assert!(PowerProfilesClient::connect_system().await.is_err());
+        assert!(MprisController::new(bus).list_tracks().await.unwrap().is_empty());
     }
 
     #[tokio::test]

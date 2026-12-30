@@ -66,6 +66,7 @@ EOF_BUS
     grep -Fq "test result: ok. $# passed; 0 failed; 0 ignored;" "$target/results"
 }
 wire_tests session \
+    dbus_services::tests::absent_services_do_not_report_invented_states \
     dbus_services::passive::tests::private_peripheral_owner_is_pinned_across_replacement \
     system_ops::config_manager::bluez_experimental::manager::tests::private_bluez_manager_getunit_and_exact_execstart_wire \
     system_ops::config_manager::login_power::runtime::tests::private_login_power_properties_require_the_expected_owner

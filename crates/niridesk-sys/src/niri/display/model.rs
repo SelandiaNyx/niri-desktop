@@ -76,7 +76,11 @@ pub enum PreviewRequest {
         edits: Vec<DisplayEdit>,
         revision: [u8; 32],
     },
-    Undo,
+    // This private message is exchanged only with the current executable.
+    // Like Apply it carries the exact revision loaded by the visible form.
+    Undo {
+        revision: [u8; 32],
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

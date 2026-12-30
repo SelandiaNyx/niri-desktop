@@ -14,7 +14,7 @@ use super::{CastIssue, NiriClient};
 use crate::fs_safe::effective_uid;
 use crate::niri::is_valid_niri_socket_path;
 
-pub(super) struct Socket {
+pub(in crate::niri) struct Socket {
     path: PathBuf,
     pinned: File,
     id: (u64, u64),
@@ -42,7 +42,7 @@ fn open(path: &Path) -> Option<(File, (u64, u64))> {
 }
 
 impl Socket {
-    pub(super) async fn pin(path: PathBuf) -> Result<Arc<Self>, CastIssue> {
+    pub(in crate::niri) async fn pin(path: PathBuf) -> Result<Arc<Self>, CastIssue> {
         tokio::task::spawn_blocking(move || {
             let (pinned, id) = open(&path)?;
             // Missing procfs must not break the ordinary event subscription.
@@ -59,7 +59,7 @@ impl Socket {
         .ok_or(CastIssue::Unavailable)
     }
 
-    pub(super) async fn check(self: &Arc<Self>) -> Result<(), CastIssue> {
+    pub(in crate::niri) async fn check(self: &Arc<Self>) -> Result<(), CastIssue> {
         let socket = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
             open(&socket.path).is_some_and(|(_, id)| id == socket.id)
@@ -72,7 +72,7 @@ impl Socket {
 
     // Keep the socket alive across every await. The descriptor path pins
     // the inode even if an unrelated compositor is started on the old path.
-    pub(super) fn client(&self) -> NiriClient {
+    pub(in crate::niri) fn client(&self) -> NiriClient {
         NiriClient::new(format!("/proc/self/fd/{}", self.pinned.as_raw_fd()))
     }
 }

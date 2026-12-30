@@ -58,6 +58,12 @@ fn confirmed_palette_validates_the_actual_graph_and_an_undo_stops_following() {
     .unwrap();
     let first = plan(&roots, &doc, palette, old, new).unwrap();
     assert_eq!(first.linked_path(), Some(path.as_path()));
+    {
+        use crate::managed_file::{DirectoryLock, open_dir};
+        let _trial = DirectoryLock::acquire(open_dir(&dir).unwrap()).unwrap();
+        assert!(first.apply(true).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), old);
+    }
     let extra = dir.join("extra.kdl");
     fs::write(&extra, "// new include\n").unwrap();
     assert_eq!(first.apply(true), Err(Issue::Changed));

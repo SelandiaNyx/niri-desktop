@@ -5,7 +5,7 @@
 //!   and validated rendering/atomic saving (`render.rs`).
 //! - **Explicitly does NOT own**: `conf/desktop-settings.kdl` (`desktop_kdl.rs`), monitor output
 //!   geometry (`conf/display-settings.kdl`), or surgical cursor-only patching
-//!   (`desktop_appearance::patch_input_kdl_cursor`).
+//!   (`theme_publication::FileReview`).
 //! - **Safety invariant**: Every write runs `atomic_write_kdl_validated` (`niri validate -c`),
 //!   and omitted cursor fields fall back to safe defaults (`Adwaita`, `24`, `3000 ms`).
 

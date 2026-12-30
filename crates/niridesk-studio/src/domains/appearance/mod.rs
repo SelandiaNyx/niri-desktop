@@ -29,6 +29,7 @@ pub mod theme_packs_schedule;
 pub mod themes_presets;
 pub mod users_biometrics_ui;
 
+mod object_review;
 mod subtabs;
 mod sync_hooks;
 #[cfg(test)]

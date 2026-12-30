@@ -152,9 +152,9 @@ pub(super) const ENTRIES_HOME_AND_APPEARANCE: &[StudioSettingEntry] = &[
         icon_name: "font-x-generic-symbolic",
         title_zh: "系统字体、图标与指针主题",
         title_en: "System Fonts, Icons & Cursor Theme",
-        subtitle_zh: "管理 Fontconfig 界面与等宽字体、XDG 图标包与鼠标指针主题大小",
-        subtitle_en: "Configure Fontconfig UI/mono fonts, XDG icon themes, and cursor size",
-        keywords: "appearance-fonts-themes fonts sans monospace nerd fontconfig icon cursor 字体 等宽 图标 指针 光标",
+        subtitle_zh: "预览界面和等宽字体、图标与指针，分别保存和撤销",
+        subtitle_en: "Review interface and monospace fonts, icons and cursor settings. Save or undo individual changes.",
+        keywords: "appearance-fonts-themes fonts sans monospace nerd fontconfig icon cursor 字体 等宽 图标 指针 光标 GSettings GTK Niri review reset undo 预览 重置 撤销",
     },
     StudioSettingEntry {
         tab: StudioTab::Appearance,

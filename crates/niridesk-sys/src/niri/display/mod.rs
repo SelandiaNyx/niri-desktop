@@ -10,7 +10,7 @@ mod live;
 mod model;
 mod patch;
 mod plan;
-mod reload;
+pub(super) mod reload;
 mod session;
 mod transform;
 

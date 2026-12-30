@@ -1,4 +1,5 @@
-//! One inspected file per transaction. Lock order is selection, history,
+//! One inspected file per transaction. Lock order is Niri root when applicable,
+//! selection, history,
 //! then destination directory. Publish the bookmark and undo receipt inside
 //! the verified target exchange. Any failed nested commit requests rollback.
 //! Unknown outcomes are never retried by this operation.
@@ -7,7 +8,10 @@ use super::{
     Issue, Review, Selection,
     selection::{Mode, Record},
 };
-use crate::fs_safe::{effective_uid, transaction::Snapshot};
+use crate::fs_safe::{
+    effective_uid,
+    transaction::{Directory, Snapshot},
+};
 use niridesk_config::{
     history::History,
     proof::{self, Operation},
@@ -82,6 +86,14 @@ impl Review {
             tree.validate_worker(super::review::PALETTE, next)
                 .map_err(|_| Issue::InvalidTheme)?;
         }
+        // Palette reloads and display trials share the compositor. Do
+        // not take its root lock for unrelated GTK or terminal files.
+        let niri = self
+            .tree
+            .as_ref()
+            .map(|tree| Directory::open(tree.canonical(), effective_uid()))
+            .transpose()?;
+        let _root_lock = niri.as_ref().map(Directory::lock).transpose()?;
         let records = choice
             .roots
             .records(target, true)?

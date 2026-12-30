@@ -16,7 +16,7 @@ use crate::niri::socket_io::{BoundedLineStatus, MAX_NIRI_EVENT_LINE_BYTES, read_
 const CONNECT: Duration = Duration::from_millis(1500);
 const RELOAD: Duration = Duration::from_secs(3);
 
-pub(super) struct Reload(Option<BufReader<UnixStream>>);
+pub(in crate::niri) struct Reload(Option<BufReader<UnixStream>>);
 
 impl Reload {
     /// Publishing identical bytes produces no filesystem notification.

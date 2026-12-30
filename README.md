@@ -34,7 +34,7 @@
 | 空闲调度、唤醒抑制与硬件色温夜览 | `niridesk-wayland` | `ext-idle-notify-v1` v2、`zwp-idle-inhibit-v1`、`zwlr-gamma-control-v1` (`2500K–6500K`) |
 | 原生会话锁与 `greetd` 登录界面 | `niridesk-lock` & `niridesk-greeter` | `ext-session-lock-v1`、`wp-fractional-scale-v1`、三缓冲 SHM、零 GTK 共享库 `niridesk-backdrop` 三角抖动磨砂玻璃、`libpam` 与 `PR_SET_DUMPABLE=0`；**双端 0 `libgtk-4`/`libgdk-4`/`libadwaita` 链接**；锁屏内置 MPRIS 正在播放/多电池/Caps-Lock-XKB (`media_status/`)，登录器内置动态多电池徽章 (`power_badge/`) |
 | 灯效预览与鼠标控制 | `niridesk-rgb` | 按需检查设备，支持已核实的 Razer HyperSpeed 鼠标。无法确定型号或恢复方法的灯控器只提供预览。 |
-| All-in-One 全系统控制中枢 (`Super+I`) | `niridesk-studio` | `libadwaita >= 1.5`、`opt-level = "s"` 体积优化、`<60ms` 瞬时呈现、柔和粉彩圆底图标分组侧栏、`Home` 总览与 **新手 5 项就绪引导条 (`onboarding_strip/`)** + [桌面场景预览和恢复](docs/ARCHITECTURE.md#35-桌面场景)、10 大控制域分段子标签（含 EDID 三态防串屏选择器、总览与手势、双轨命名工作区、Niri 26.04 动态投屏控制卡、Domain 1「桌面 + 锁屏」双联预览 +「终端与外壳」、Domain 3 置顶 **Fcitx5 输入法中心**、Domain 8 **AUR 助手引导/迁移助手**、19 套 WCAG AAA 预设含暮岚星蓝）、`Ctrl+K` 及 `niridesk-ctl studio <tab> --card <id>` 深跳转（`109` 唯一卡片 / `111` 跳转锚点，含 4 步可跳过 OOBE 欢迎向导 `--welcome`/`--oobe`） |
+| All-in-One 全系统控制中枢 (`Super+I`) | `niridesk-studio` | `libadwaita >= 1.5`、`opt-level = "s"` 体积优化、`<60ms` 瞬时呈现、柔和粉彩圆底图标分组侧栏、`Home` 总览与 **新手 5 项就绪引导条 (`onboarding_strip/`)** + [桌面场景预览和恢复](docs/ARCHITECTURE.md#35-桌面场景)、10 大控制域分段子标签（含 EDID 三态防串屏选择器、总览与手势、[会话和固定工作区](docs/ARCHITECTURE.md#40-工作区名称与外观设置)、[本机配置快照](docs/ARCHITECTURE.md#39-niri-配置与本机快照)、Niri 26.04 动态投屏控制卡、Domain 1「桌面 + 锁屏」双联预览 +「终端与外壳」、Domain 3 置顶 **Fcitx5 输入法中心**、Domain 8 **AUR 助手引导/迁移助手**、19 套 WCAG AAA 预设含暮岚星蓝）、`Ctrl+K` 及 `niridesk-ctl studio <tab> --card <id>` 深跳转（`109` 唯一卡片 / `111` 跳转锚点，含 4 步可跳过 OOBE 欢迎向导 `--welcome`/`--oobe`） |
 | `<0.5ms` IPC 控制器、补全与 5 阶段混沌压测 | `niridesk-ctl` | 8 字节帧头 `Bincode`/`Json` Unix Socket RPC、直达子命令（`windows`/`commands`/`theme-toggle`/`night-light-toggle`/`mode`/`rail-reload`/`island`/`doctor --bundle`）、原生 **`bash`/`fish`/`zsh` 补全生成 (`completions/`，由 `control.sh` 与 Arch/AUR PKGBUILD 自动安装)**、模块化 `src/monkey/`（10 子模块，含 Wave 2–5 探针）及 Wayland 虚拟键鼠门禁 |
 
 ---
@@ -78,7 +78,7 @@ NiriDesk/
 │   │       ├── resource_io/      # 零子进程 /proc/net/dev & /proc/diskstats 吞吐/IOPS 采样与单进程 FD/Socket/I/O 检视器
 │   │       ├── arch_maintenance/ # .pacnew/.pacsave 元数据检查、对比与可撤销增补、/proc/modules 浏览、modules-load.d/modprobe.d 与备份历史
 │   │       ├── audio_profiles/   # 原生 libpulse FFI 声卡与蓝牙配置切换与 WebRTC 回声消除模板
-│   │       ├── desktop_appearance/ # Fontconfig 字体/Nerd Font、XDG 图标/光标主题枚举与 GTK/input.kdl/gsettings 同步
+│   │       ├── desktop_appearance/ # 字体、图标与指针资源发现，GTK 和 Niri 字段校验
 │   │       ├── input_devices/    # /proc/bus/input/devices 硬件检视、Fcitx5 只读诊断与扩展 XDG MIME 默认应用
 │   │       ├── net_advanced/     # NM 已保存配置、WireGuard 隧道探测、隔离 60-niridesk-proxy.conf 与 /etc/hosts 隔离区块
 │   │       ├── timers_smart/     # User+System systemd .timer 管理、SMART/NVMe 健康与严格只读 /etc/fstab 检验

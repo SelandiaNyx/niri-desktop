@@ -31,30 +31,16 @@ fn media_privacy_v4l2_alsa_and_camera_block_conf() {
 }
 
 #[test]
-fn accessibility_presets_state_baseline_and_gtk_ini_patching() {
-    let td = TempDirGuard::new("a11y");
-    let state_path = td.0.join("accessibility.json");
-    let niri_dir = td.0.join("niri");
-    let gtk3 = td.0.join("gtk3/settings.ini");
-    let gtk4 = td.0.join("gtk4/settings.ini");
-    fs::create_dir_all(niri_dir.join("conf")).unwrap();
-    fs::create_dir_all(gtk3.parent().unwrap()).unwrap();
-    fs::create_dir_all(gtk4.parent().unwrap()).unwrap();
-    fs::write(&gtk4, "[Settings]\ngtk-enable-animations=1\n").unwrap();
-    fs::write(niri_dir.join("conf/input.kdl"), "cursor {\n    xcursor-theme \"Adwaita\"\n    xcursor-size 24\n}\n").unwrap();
-
-    let init = probe_accessibility_state_in(&state_path, &niri_dir, Some(&gtk4));
-    assert_eq!(init.cursor_size, 24);
-    assert!(!init.gtk_animations_disabled && !init.has_baseline);
-
-    let hc = AccessibilityPreset::HighContrastLarge.to_state();
-    assert!(hc.high_contrast && hc.cursor_size == 48 && hc.reduced_motion);
-    let applied = apply_accessibility_state_in(&state_path, &niri_dir, Some(&gtk3), Some(&gtk4), &hc, false).unwrap();
-    assert!(applied.has_baseline);
-    assert_eq!(applied.matching_preset(), Some(AccessibilityPreset::HighContrastLarge));
-    let g4_after = fs::read_to_string(&gtk4).unwrap();
-    assert!(g4_after.contains("gtk-enable-animations=0") && g4_after.contains("gtk-cursor-theme-size=48"));
-    assert!(fs::read_to_string(niri_dir.join("conf/input.kdl")).unwrap().contains("xcursor-size 48"));
+fn accessibility_presets_are_drafts_and_do_not_claim_a_clamped_match() {
+    for preset in AccessibilityPreset::ALL {
+        let draft=preset.to_state();
+        assert_eq!(draft.matching_preset(),Some(preset));
+        assert_eq!(draft.sanitized(),draft);
+    }
+    let mut hc=AccessibilityPreset::HighContrastLarge.to_state();
+    assert!(hc.high_contrast && hc.cursor_size==48 && hc.reduced_motion);
+    hc.cursor_size=96;
+    assert_eq!(hc.matching_preset(),None);
 }
 
 #[test]
@@ -200,7 +186,7 @@ fn os_conv_security_bidi_utf8_nonfinite_and_traversal_guards() {
 }
 
 #[test]
-fn os_conv_rem2_rail_and_a11y_security_guards() {
+fn os_conv_rem2_rail_security_guards() {
     let td = TempDirGuard::new("rem2");
     let raw_cfg = RailLayoutConfig {
         capsules: vec![DeclarativeStatusCapsule {
@@ -227,12 +213,4 @@ fn os_conv_rem2_rail_and_a11y_security_guards() {
     );
     assert!(!ovf.active && !crate::passkey::has_control_or_bidi(&ovf.tooltip));
 
-    let niri = td.0.join("niri");
-    fs::create_dir_all(niri.join("conf")).unwrap();
-    let g4 = td.0.join("gtk4.ini");
-    fs::write(&g4, "[Settings]\ngtk-enable-animations-extra=0\n").unwrap();
-    let state_p = td.0.join("a11y.json");
-    assert!(!probe_accessibility_state_in(&state_p, &niri, Some(&g4)).gtk_animations_disabled);
-    fs::write(niri.join("conf/input.kdl"), vec![b' '; 600 * 1024]).unwrap();
-    assert!(apply_accessibility_state_in(&state_p, &niri, None, Some(&g4), &AccessibilityPreset::Standard.to_state(), false).is_err());
 }

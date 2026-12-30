@@ -15,6 +15,7 @@ mod gestures_overview_kdl;
 mod input_kdl;
 mod kdl_helpers;
 mod prefs_and_tz;
+pub(crate) mod reviewed;
 
 #[cfg(test)]
 mod tests;

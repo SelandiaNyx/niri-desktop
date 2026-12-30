@@ -3,10 +3,11 @@
 //! link and bind the document to its destination. Reject every other
 //! symlink, including descendants and leaves. No privileged path arguments.
 
+use crate::niri::includes::Installation;
 use std::ffi::OsStr;
+#[cfg(test)]
 use std::fs;
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use super::backups::{has_parent_dir_traversal, is_sensitive_etc_path};
@@ -74,13 +75,58 @@ pub(super) struct Location {
     pub target: Option<SystemTarget>,
     owner: u32,
     parent: Option<(u64, u64)>,
+    // Bind the source, link and real root even if the same files reappear
+    // through a newly created symlink with byte-for-byte identical text.
+    niri: Option<Installation>,
 }
 
 impl Location {
+    pub fn key(&self, id: &str) -> String {
+        use niridesk_config::proof::scope_key;
+        match &self.niri {
+            Some(installation) => installation.key(id, &self.path),
+            None => scope_key(id, &self.path),
+        }
+    }
+
+    pub fn verify_installation(&self) -> io::Result<()> {
+        if let Some(root) = &self.niri {
+            root.verify()?;
+        }
+        Ok(())
+    }
+
+    /// Nested writes can trigger Niri's root watcher. Coordinate with a
+    /// display trial even if the target is a different leaf. For config.kdl
+    /// itself the destination lock already covers this exact directory.
+    pub fn niri_parent(&self) -> io::Result<Option<Directory>> {
+        let Some(root) = self.niri.as_ref() else {
+            return Ok(None);
+        };
+        root.verify()?;
+        if self.path.parent() == Some(root.root()) {
+            return Ok(None);
+        }
+        Directory::open(root.root(), self.owner).map(Some)
+    }
+
+    pub fn verify_member(&self, expected: Option<&Snapshot>) -> io::Result<()> {
+        if let Some(root) = &self.niri
+            && root
+                .member(&self.path, super::MAX_CONFIG_FILE_BYTES)?
+                .as_ref()
+                != expected
+        {
+            return Err(ErrorKind::AlreadyExists.into());
+        }
+        Ok(())
+    }
+
     pub fn leaf(&self) -> Result<&OsStr, SystemOpsError> {
         self.path.file_name().ok_or_else(denied)
     }
     pub fn directory(&self, create: bool) -> Result<Option<Directory>, SystemOpsError> {
+        self.verify_installation().map_err(access)?;
         // A client never makes a system directory, even if launched by root.
         if self.target.is_some() && create {
             return Err(denied());
@@ -98,6 +144,11 @@ impl Location {
         let Some(dir) = self.directory(false)? else {
             return Ok(None);
         };
+        if let Some(root) = &self.niri {
+            let member = root.member(&self.path, limit).map_err(access)?;
+            dir.verify().map_err(access)?;
+            return Ok(member);
+        }
         dir.read(self.leaf()?, limit).map_err(access)
     }
 }
@@ -125,6 +176,7 @@ impl ConfigFilesManager {
         }
         let mut path = entry.path.clone();
         let mut target = None;
+        let mut niri = None;
         let mut owner = effective_uid();
         if entry.category == ConfigCategory::ReadOnlySystemEtc {
             if self.etc_dir == Path::new("/etc") {
@@ -139,13 +191,11 @@ impl ConfigFilesManager {
             }
         } else if entry.requires_polkit {
             return Err(denied());
-        } else if entry.category == ConfigCategory::NiriModules && root.is_symlink() {
-            if fs::symlink_metadata(root)?.uid() != owner {
-                return Err(denied());
-            }
-            let resolved = fs::canonicalize(root)?;
-            Directory::open(&resolved, owner).map_err(access)?;
-            path = resolved.join(relative);
+        } else if entry.category == ConfigCategory::NiriModules {
+            let config = root.join("config.kdl");
+            let installation = Installation::open(&config).map_err(access)?;
+            path = installation.root().join(relative);
+            niri = Some(installation);
             if is_sensitive_etc_path(&path) {
                 return Err(denied());
             }
@@ -163,6 +213,7 @@ impl ConfigFilesManager {
             owner,
             target,
             parent,
+            niri,
         })
     }
 }

@@ -276,7 +276,7 @@ pub(crate) fn sanitized_system_command(
 /// Execute this exact image again, even during a rolling package upgrade.
 /// The kernel's self link stays bound to the running binary. Resolving it
 /// to a pathname first could instead launch a different helper protocol.
-pub(crate) fn sanitized_tokio_reexec() -> TokioCommand {
+pub fn sanitized_tokio_reexec() -> TokioCommand {
     sanitized_tokio_program(PathBuf::from("/proc/self/exe"), SessionEnvScope::Minimal)
 }
 
