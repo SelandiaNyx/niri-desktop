@@ -89,7 +89,7 @@ impl Drop for SecondarySlot {
 /// Send `wl_output::release` only when the compositor bound protocol version `>= 3`.
 ///
 /// Callers must ensure no other active surface or `state.outputs` entry still owns this proxy.
-pub(super) fn release_wl_output_if_supported(output: &wl_output::WlOutput) {
+pub(in crate::wayland_host) fn release_wl_output_if_supported(output: &wl_output::WlOutput) {
     if should_release_wl_output(output.version()) {
         output.release();
     }
@@ -140,12 +140,9 @@ pub(super) fn create_secondary_bg_slot(
         wl_surface,
         destroyed: false,
     };
-    let (pw, ph) = state
-        .output_manager
-        .get(reg)
-        .map_or((1920, 1080), |o| {
-            safe_phys_size(o.logical_w, o.logical_h, o.fractional_scale_120)
-        });
+    let (pw, ph) = state.output_manager.get(reg).map_or((1, 1), |o| {
+        safe_phys_size(o.logical_w, o.logical_h, o.fractional_scale_120)
+    });
     // SAFETY: `wl_surface` outlives `egl_surface` inside `SecondarySlot`, and on error
     // `destroy_wayland()` releases all Wayland proxies before returning.
     match unsafe { egl.create_window_surface(slot.wl_surface.id().as_ptr().cast(), pw, ph) } {

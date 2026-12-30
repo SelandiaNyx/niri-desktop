@@ -13,7 +13,7 @@
 //! - Does NOT create Wayland surfaces or EGL contexts (handled by `wayland_host::multi_output`).
 //! - Does NOT hardcode connector names, refresh rates, or monitor counts (`AGENTS.md` Rule 1).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use niridesk_protocol::stage::{StageOutputInfo, StageRailOutputPolicy};
 
@@ -95,9 +95,11 @@ impl OutputDescriptor {
             registry_name,
             connector_name: None,
             description: None,
-            logical_w: 1920,
-            logical_h: 1080,
-            refresh_mhz: 60_000,
+            // Unknown until mode/configure. A descriptor must not advertise
+            // an arbitrary laptop resolution or refresh rate over IPC.
+            logical_w: 0,
+            logical_h: 0,
+            refresh_mhz: 0,
             integer_scale: 1,
             fractional_scale_120: 120,
             done: false,
@@ -110,7 +112,10 @@ impl OutputDescriptor {
     pub fn phys_size(&self, logical_w: i32, logical_h: i32) -> (i32, i32) {
         let lw = logical_w.clamp(1, MAX_LOGICAL_DIM);
         let lh = logical_h.clamp(1, MAX_LOGICAL_DIM);
-        let scale = f64::from(self.fractional_scale_120.clamp(MIN_SCALE_120, MAX_SCALE_120)) / 120.0;
+        let scale = f64::from(
+            self.fractional_scale_120
+                .clamp(MIN_SCALE_120, MAX_SCALE_120),
+        ) / 120.0;
         if !scale.is_finite() || scale <= 0.0 {
             return (lw, lh);
         }
@@ -159,6 +164,12 @@ impl OutputReconcilePlan {
 #[derive(Debug, Clone, Default)]
 pub struct OutputManager {
     outputs: BTreeMap<u32, OutputDescriptor>,
+    /// A layer may close before the matching registry removal. Never spawn
+    /// replacement layers repeatedly on the same refused connector.
+    closed: BTreeSet<u32>,
+    /// Mode dimensions are physical. A full background configure or XDG
+    /// logical_size gives the compositor's rotated, scaled coordinate space.
+    measured: BTreeSet<u32>,
     policy: StageRailOutputPolicy,
     primary_output_name: Option<String>,
     focused_output_name: Option<String>,
@@ -176,6 +187,8 @@ impl OutputManager {
     }
 
     pub fn remove_output(&mut self, registry_name: u32) -> bool {
+        self.closed.remove(&registry_name);
+        self.measured.remove(&registry_name);
         self.outputs.remove(&registry_name).is_some()
     }
 
@@ -200,10 +213,10 @@ impl OutputManager {
             .outputs
             .entry(registry_name)
             .or_insert_with(|| OutputDescriptor::new(registry_name));
-        if width > 0 {
+        if width > 0 && !self.measured.contains(&registry_name) {
             entry.logical_w = width.min(MAX_LOGICAL_DIM);
         }
-        if height > 0 {
+        if height > 0 && !self.measured.contains(&registry_name) {
             entry.logical_h = height.min(MAX_LOGICAL_DIM);
         }
         if refresh_mhz > 0 {
@@ -211,7 +224,12 @@ impl OutputManager {
         }
     }
 
-    pub fn update_integer_scale(&mut self, registry_name: u32, factor: i32, has_fractional_mgr: bool) {
+    pub fn update_integer_scale(
+        &mut self,
+        registry_name: u32,
+        factor: i32,
+        has_fractional_mgr: bool,
+    ) {
         let entry = self
             .outputs
             .entry(registry_name)
@@ -239,7 +257,25 @@ impl OutputManager {
         true
     }
 
+    pub(crate) fn configure_background(&mut self, registry_name: u32, w: i32, h: i32) {
+        if w > 0
+            && h > 0
+            && let Some(output) = self.outputs.get_mut(&registry_name)
+        {
+            output.logical_w = w.min(MAX_LOGICAL_DIM);
+            output.logical_h = h.min(MAX_LOGICAL_DIM);
+            self.measured.insert(registry_name);
+        }
+    }
+
+    pub(crate) fn layer_closed(&mut self, registry_name: u32) {
+        if self.outputs.contains_key(&registry_name) {
+            self.closed.insert(registry_name);
+        }
+    }
+
     pub fn mark_done(&mut self, registry_name: u32) {
+        self.closed.remove(&registry_name);
         if let Some(entry) = self.outputs.get_mut(&registry_name) {
             entry.done = true;
         }
@@ -278,9 +314,10 @@ impl OutputManager {
         self.outputs
             .values()
             .find(|o| {
-                o.connector_name
-                    .as_deref()
-                    .is_some_and(|name| name.eq_ignore_ascii_case(connector))
+                !self.closed.contains(&o.registry_name)
+                    && o.connector_name
+                        .as_deref()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(connector))
             })
             .map(|o| o.registry_name)
     }
@@ -292,7 +329,25 @@ impl OutputManager {
         {
             return Some(reg);
         }
-        self.outputs.keys().next().copied()
+        self.outputs
+            .keys()
+            .find(|id| !self.closed.contains(id))
+            .copied()
+    }
+
+    /// The interactive surface must itself follow focus. Merely adding a
+    /// secondary beside a still-visible primary would draw two rails. All
+    /// outputs use a stable first binding so focus changes are allocation-free.
+    pub(crate) fn anchor(&self) -> Option<u32> {
+        if self.policy == StageRailOutputPolicy::Focused
+            && let Some(id) = self
+                .focused_output_name
+                .as_deref()
+                .and_then(|s| self.find_by_connector(s))
+        {
+            return Some(id);
+        }
+        self.primary_registry_name()
     }
 
     /// Resolve which output registry ID(s) should host an optical rail under the active policy.
@@ -301,16 +356,15 @@ impl OutputManager {
             return Vec::new();
         }
         match self.policy {
-            StageRailOutputPolicy::Primary => self.primary_registry_name().into_iter().collect(),
-            StageRailOutputPolicy::Focused => {
-                let target = self
-                    .focused_output_name
-                    .as_deref()
-                    .and_then(|name| self.find_by_connector(name))
-                    .or_else(|| self.primary_registry_name());
-                target.into_iter().collect()
+            StageRailOutputPolicy::Primary | StageRailOutputPolicy::Focused => {
+                self.anchor().into_iter().collect()
             }
-            StageRailOutputPolicy::All => self.outputs.keys().copied().collect(),
+            StageRailOutputPolicy::All => self
+                .outputs
+                .keys()
+                .filter(|id| !self.closed.contains(id))
+                .copied()
+                .collect(),
         }
     }
 
@@ -337,7 +391,7 @@ impl OutputManager {
             .outputs
             .keys()
             .copied()
-            .filter(|reg| Some(*reg) != eff_primary)
+            .filter(|reg| Some(*reg) != eff_primary && !self.closed.contains(reg))
             .collect();
         let desired_rail: Vec<u32> = self
             .resolve_rail_target_outputs()
@@ -375,122 +429,12 @@ impl OutputManager {
     }
 
     pub fn snapshot_infos(&self) -> Vec<StageOutputInfo> {
-        self.outputs.values().map(OutputDescriptor::to_ipc_info).collect()
+        self.outputs
+            .values()
+            .map(OutputDescriptor::to_ipc_info)
+            .collect()
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn seed_dual_heterogeneous(mgr: &mut OutputManager) {
-        mgr.register_output(10);
-        mgr.update_name(10, "OUT-A".to_string());
-        mgr.update_mode(10, 3840, 2160, 160_000);
-        mgr.update_fractional_scale(10, 150); // 1.25x
-        mgr.mark_done(10);
-
-        mgr.register_output(20);
-        mgr.update_name(20, "OUT-B".to_string());
-        mgr.update_mode(20, 2560, 1440, 60_000);
-        mgr.update_fractional_scale(20, 120); // 1.0x
-        mgr.mark_done(20);
-    }
-
-    #[test]
-    fn single_output_allocates_zero_secondary_surfaces() {
-        let mut mgr = OutputManager::new();
-        mgr.register_output(1);
-        mgr.update_name(1, "OUT-SINGLE".to_string());
-        mgr.set_policy(StageRailOutputPolicy::All, None, None);
-
-        assert_eq!(mgr.resolve_rail_target_outputs(), vec![1]);
-        let plan = mgr.reconcile_secondary_surfaces(Some(1), &[], &[]);
-        assert!(plan.is_empty());
-        assert_eq!(mgr.snapshot_infos().len(), 1);
-    }
-
-    #[test]
-    fn primary_focused_and_all_policies_reconcile_and_fail_over_cleanly() {
-        let mut mgr = OutputManager::new();
-        seed_dual_heterogeneous(&mut mgr);
-        mgr.register_output(30);
-        mgr.update_name(30, "OUT-C".to_string());
-        mgr.update_mode(30, 1920, 1080, 240_000);
-        mgr.update_fractional_scale(30, 240); // 2.0x
-
-        mgr.set_policy(
-            StageRailOutputPolicy::Primary,
-            Some("OUT-A".to_string()),
-            Some("OUT-B".to_string()),
-        );
-        assert_eq!(mgr.primary_registry_name(), Some(10));
-        assert_eq!(mgr.resolve_rail_target_outputs(), vec![10]);
-        let p_primary = mgr.reconcile_secondary_surfaces(Some(10), &[], &[]);
-        assert_eq!(p_primary.bg_to_add, vec![20, 30]);
-        assert!(p_primary.rail_to_add.is_empty());
-
-        mgr.set_policy(
-            StageRailOutputPolicy::Focused,
-            Some("OUT-A".to_string()),
-            Some("OUT-B".to_string()),
-        );
-        assert_eq!(mgr.resolve_rail_target_outputs(), vec![20]);
-        let p_focused = mgr.reconcile_secondary_surfaces(Some(10), &[20, 30], &[]);
-        assert!(p_focused.bg_to_add.is_empty());
-        assert_eq!(p_focused.rail_to_add, vec![20]);
-
-        mgr.set_policy(
-            StageRailOutputPolicy::All,
-            Some("OUT-A".to_string()),
-            Some("OUT-B".to_string()),
-        );
-        assert_eq!(mgr.resolve_rail_target_outputs(), vec![10, 20, 30]);
-        let p_all = mgr.reconcile_secondary_surfaces(Some(10), &[20, 30], &[20]);
-        assert_eq!(p_all.rail_to_add, vec![30]);
-        assert!(p_all.rail_to_remove.is_empty());
-
-        // Hotplug removal of OUT-A fails primary over to OUT-B and cleans up stale secondaries.
-        assert!(mgr.remove_output(10));
-        assert_eq!(mgr.primary_registry_name(), Some(20));
-        assert_eq!(mgr.get(30).unwrap().phys_size(100, 50), (200, 100));
-        assert_eq!(mgr.get(20).unwrap().phys_size(100, 50), (100, 50));
-        let p_after_unplug = mgr.reconcile_secondary_surfaces(Some(20), &[20, 30], &[20, 30]);
-        assert_eq!(p_after_unplug.bg_to_remove, vec![20]);
-        assert_eq!(p_after_unplug.rail_to_remove, vec![20]);
-    }
-
-    #[test]
-    fn sanitizes_bidi_bounds_strings_and_clamps_extreme_geometry() {
-        let mut mgr = OutputManager::new();
-        mgr.register_output(1);
-        mgr.update_name(
-            1,
-            "  \u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}DP\u{0085}1\x07  ".to_string(),
-        );
-        mgr.update_description(1, "A".repeat(400));
-        mgr.update_mode(1, i32::MAX, i32::MAX, i32::MAX);
-        assert!(mgr.update_fractional_scale(1, u32::MAX));
-        assert!(!mgr.update_fractional_scale(1, 0));
-        let desc = mgr.get(1).unwrap();
-        assert_eq!(desc.connector_name.as_deref(), Some("DP 1"));
-        assert_eq!(desc.description.as_deref().map(|s| s.chars().count()), Some(MAX_DESCRIPTION_CHARS));
-        assert_eq!(desc.logical_w, MAX_LOGICAL_DIM);
-        assert_eq!(desc.logical_h, MAX_LOGICAL_DIM);
-        assert_eq!(desc.refresh_mhz, MAX_REFRESH_MHZ);
-        assert_eq!(desc.fractional_scale_120, MAX_SCALE_120);
-        assert_eq!(desc.phys_size(i32::MAX, -50), (MAX_PHYS_DIM, 4));
-        mgr.set_policy(
-            StageRailOutputPolicy::Focused,
-            Some("\u{202E}\u{FEFF}\t\u{000B}\u{000C}\u{0085}".to_string()),
-            Some("dp 1\u{2066}".to_string()),
-        );
-        assert_eq!(mgr.resolve_rail_target_outputs(), vec![1]);
-        mgr.update_name(1, "A\x0BB".to_string());
-        assert_eq!(mgr.get(1).unwrap().connector_name.as_deref(), Some("A B"));
-        mgr.update_name(1, "A\x0CB".to_string());
-        assert_eq!(mgr.get(1).unwrap().connector_name.as_deref(), Some("A B"));
-        mgr.update_description(1, "Panel\x0B\x0CPro\u{0085}2".to_string());
-        assert_eq!(mgr.get(1).unwrap().description.as_deref(), Some("Panel Pro 2"));
-    }
-}
+mod tests;

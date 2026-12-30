@@ -12,7 +12,9 @@ use niridesk_wayland::official::wp_presentation::{
     wp_presentation::{self, WpPresentation},
     wp_presentation_feedback::{self, WpPresentationFeedback},
 };
-use niridesk_wayland::official::wp_viewporter::{wp_viewport::WpViewport, wp_viewporter::WpViewporter};
+use niridesk_wayland::official::wp_viewporter::{
+    wp_viewport::WpViewport, wp_viewporter::WpViewporter,
+};
 use niridesk_wayland::official::zwp_linux_dmabuf_v1::{
     zwp_linux_dmabuf_feedback_v1::{self, ZwpLinuxDmabufFeedbackV1},
     zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
@@ -43,6 +45,10 @@ impl Dispatch<wl_output::WlOutput, u32> for StageWaylandState {
         _: &QueueHandle<Self>,
     ) {
         let reg = *registry_name;
+        // Ignore protocol events already in flight when the global disappeared.
+        if !state.outputs.iter().any(|(id, _)| *id == reg) {
+            return;
+        }
         match event {
             wl_output::Event::Name { name } => {
                 state.output_manager.update_name(reg, name);
@@ -57,7 +63,10 @@ impl Dispatch<wl_output::WlOutput, u32> for StageWaylandState {
                 height,
                 refresh,
             } if mode_flags.contains(wl_output::Mode::Current) && width > 0 && height > 0 => {
-                state.output_manager.update_mode(reg, width, height, refresh);
+                state.logical_outputs.modes.insert(reg, (width, height));
+                state
+                    .output_manager
+                    .update_mode(reg, width, height, refresh);
                 state.outputs_changed = true;
             }
             wl_output::Event::Scale { factor } => {
@@ -66,9 +75,7 @@ impl Dispatch<wl_output::WlOutput, u32> for StageWaylandState {
                     .output_manager
                     .update_integer_scale(reg, factor, has_frac);
                 let clamped = factor.clamp(1, 4);
-                if state.output_manager.primary_registry_name() == Some(reg)
-                    && state.integer_output_scale != clamped
-                {
+                if state.bound_output == Some(reg) && state.integer_output_scale != clamped {
                     state.integer_output_scale = clamped;
                     if !has_frac {
                         let s120 = (clamped as u32) * 120;
@@ -83,6 +90,7 @@ impl Dispatch<wl_output::WlOutput, u32> for StageWaylandState {
             }
             wl_output::Event::Done => {
                 state.output_manager.mark_done(reg);
+                state.outputs_changed = true;
             }
             _ => {}
         }
@@ -129,8 +137,16 @@ impl Dispatch<wl_registry::WlRegistry, ()> for StageWaylandState {
                 "wl_seat" if state.seat.is_none() => {
                     state.seat = Some(registry.bind(name, version.min(7), qh, ()));
                 }
+                "zxdg_output_manager_v1" if state.logical_outputs.manager.is_none() => {
+                    state.logical_outputs.manager =
+                        Some((name, registry.bind(name, version.min(3), qh, ())));
+                    for (id, output) in &state.outputs {
+                        state.logical_outputs.attach(*id, output, qh);
+                    }
+                }
                 "wl_output" => {
                     let out = registry.bind(name, version.min(4), qh, name);
+                    state.logical_outputs.attach(name, &out, qh);
                     state.outputs.push((name, out));
                     state.output_manager.register_output(name);
                     state.outputs_changed = true;
@@ -140,20 +156,20 @@ impl Dispatch<wl_registry::WlRegistry, ()> for StageWaylandState {
                 _ => {}
             },
             wl_registry::Event::GlobalRemove { name } => {
-                let before = state.outputs.len();
-                state.outputs.retain(|(n, _)| *n != name);
+                state.logical_outputs.remove(name);
+                let Some(index) = state.outputs.iter().position(|(id, _)| *id == name) else {
+                    return;
+                };
+                let (_, handle) = state.outputs.remove(index);
+                state.retired_outputs.push(handle);
                 state.output_manager.remove_output(name);
                 state.secondary_bg_sizes.remove(&name);
-                state.secondary_rail_sizes.remove(&name);
                 state.secondary_bg_configured.remove(&name);
-                state.secondary_rail_configured.remove(&name);
                 state.secondary_bg_closed.remove(&name);
                 state.secondary_rail_closed.remove(&name);
-                if state.outputs.len() != before {
-                    state.outputs_changed = true;
-                    state.bg_needs_redraw = true;
-                    state.needs_redraw = true;
-                }
+                state.outputs_changed = true;
+                state.bg_needs_redraw = true;
+                state.needs_redraw = true;
             }
             _ => {}
         }

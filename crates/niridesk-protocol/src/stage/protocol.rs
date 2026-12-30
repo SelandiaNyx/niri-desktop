@@ -27,6 +27,14 @@ pub enum StageRequest {
     /// Hide/clear the `Layer::Background` wallpaper surface so `niridesk-wallpaperd` can present
     /// live video without terminating a `StageRole::Full` daemon hosting the optical rail.
     ClearWallpaper,
+    /// Give a ready renderer the initial Full Stage background. Re-evaluate
+    /// ownership on the dispatcher, even if a client already checked Ping.
+    RetireDefaultWallpaper,
+    /// Give up a particular image only while that exact source is still
+    /// visible. Explicit ClearWallpaper remains available to older clients.
+    RetireWallpaperImage {
+        path: String,
+    },
     SetDisplayPrefs {
         display: StageDisplayPrefs,
     },

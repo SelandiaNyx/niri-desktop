@@ -62,6 +62,14 @@ impl StageRailController {
         self.last_scene.as_ref()
     }
 
+    /// A scene and its hover coordinates refer to a particular wl_surface.
+    /// Invalidate them before accepting pointer input after an output change.
+    pub(crate) fn reset_view(&mut self) {
+        self.last_scene = None;
+        self.input = RailInputState::new();
+        self.mark_dirty();
+    }
+
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
     }
@@ -143,7 +151,12 @@ impl StageRailController {
 
     /// Strict **Idle 0 FPS** predicate: returns `true` ONLY when state/input mutated, springs are
     /// settling, or live non-silent PipeWire audio FFT is animating (and not `reduced_motion`).
-    pub fn needs_frame(&self, extra_animating: bool, audio_active: bool, reduced_motion: bool) -> bool {
+    pub fn needs_frame(
+        &self,
+        extra_animating: bool,
+        audio_active: bool,
+        reduced_motion: bool,
+    ) -> bool {
         if !self.state.rail_visible {
             return self.dirty;
         }
@@ -163,19 +176,49 @@ impl StageRailController {
         margin_px: i32,
         shadow_pad_px: i32,
     ) -> &RailSceneLayout {
-        let scene = build_rail_scene_layout(
+        let scene = self.scene_for(
+            theme,
+            edge,
+            (output_logical_w, output_logical_h),
+            margin_px,
+            shadow_pad_px,
+            true,
+        );
+        self.mark_presented();
+        self.last_scene.insert(scene)
+    }
+
+    /// Layout in this output's logical coordinate space. The caller owns the
+    /// snapshot and installs it for input only after EGL accepts the frame.
+    /// Only the output under the pointer receives a hover highlight.
+    pub(crate) fn scene_for(
+        &self,
+        theme: &ResolvedTheme,
+        edge: StageEdge,
+        logical_size: (i32, i32),
+        margin_px: i32,
+        shadow_pad_px: i32,
+        hovered: bool,
+    ) -> RailSceneLayout {
+        build_rail_scene_layout(
             &self.state,
             theme,
             edge,
-            output_logical_w,
-            output_logical_h,
+            logical_size.0,
+            logical_size.1,
             margin_px,
             shadow_pad_px,
-            self.input.hovered.as_ref(),
+            if hovered {
+                self.input.hovered.as_ref()
+            } else {
+                None
+            },
             self.ws_slide_spring.position(),
-        );
+        )
+    }
+
+    pub(crate) fn mark_presented(&mut self) {
         self.dirty = false;
-        self.last_scene.insert(scene)
     }
 }
 

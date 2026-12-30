@@ -25,8 +25,8 @@ mod tests;
 use std::collections::HashMap;
 
 use niridesk_design::ResolvedTheme;
-use wayland_client::QueueHandle;
 use wayland_client::protocol::{wl_compositor, wl_output};
+use wayland_client::{Proxy, QueueHandle};
 
 use crate::cli::StageEdge;
 use crate::egl_device::StageEglContext;
@@ -35,23 +35,23 @@ use crate::gpu_pipeline::StageGpuPipeline;
 use crate::rail::StageRailController;
 
 use super::dispatch::StageWaylandState;
+use crate::wayland_host::daemon_events::FrameTick;
 use geometry::{MAX_SECONDARY_OUTPUTS, cap_target_additions, format_output_log_label};
 use render::{render_secondary_backgrounds, render_secondary_rails};
-use slots::{
-    SecondarySlot, create_secondary_bg_slot, create_secondary_rail_slot,
-    release_wl_output_if_supported,
-};
+pub(super) use slots::release_wl_output_if_supported;
+use slots::{SecondarySlot, create_secondary_bg_slot, create_secondary_rail_slot};
 
+pub(in crate::wayland_host) use geometry::{
+    clamp_scale_120, resolve_rail_logical_size, safe_phys_size, safe_u32_size,
+};
 #[cfg(test)]
 use geometry::{initial_secondary_rail_phys_size, should_render_secondary_surface};
-pub(in crate::wayland_host) use geometry::{clamp_scale_120, safe_phys_size, safe_u32_size};
 
 /// Manages secondary per-output `Layer::Background` and `Layer::Top` surfaces beyond primary.
 #[derive(Default)]
 pub(super) struct SecondaryOutputHost {
     bgs: HashMap<u32, SecondarySlot>,
     rails: HashMap<u32, SecondarySlot>,
-    output_handles: HashMap<u32, wl_output::WlOutput>,
 }
 
 impl SecondaryOutputHost {
@@ -76,6 +76,7 @@ impl SecondaryOutputHost {
         egl: &StageEglContext,
         edge: StageEdge,
         enable_rails: bool,
+        enable_backgrounds: bool,
         rail_width_px: i32,
         margin_px: i32,
     ) -> bool {
@@ -91,22 +92,30 @@ impl SecondaryOutputHost {
             state.secondary_bg_configured.remove(&reg);
             state.secondary_bg_sizes.remove(&reg);
         }
-        for reg in state.secondary_rail_closed.drain() {
+        for reg in std::mem::take(&mut state.secondary_rail_closed) {
             if let Some(mut slot) = self.rails.remove(&reg) {
+                state.unbind_rail(reg, &slot.wl_surface.id());
                 slot.drop_egl();
                 slot.destroy_wayland();
                 changed = true;
             }
-            state.secondary_rail_configured.remove(&reg);
-            state.secondary_rail_sizes.remove(&reg);
         }
 
-        let primary_reg = state.output_manager.primary_registry_name();
+        let primary_reg = state.bound_output;
         let active_bg: Vec<u32> = self.bgs.keys().copied().collect();
         let active_rail: Vec<u32> = self.rails.keys().copied().collect();
-        let plan = state
-            .output_manager
-            .reconcile_secondary_surfaces(primary_reg, &active_bg, &active_rail);
+        let mut plan = state.output_manager.reconcile_secondary_surfaces(
+            primary_reg,
+            &active_bg,
+            &active_rail,
+        );
+
+        // Clearing static wallpaper yields all background layers to the
+        // external renderer. Keep the independently owned rails interactive.
+        if !enable_backgrounds {
+            plan.bg_to_add.clear();
+            plan.bg_to_remove = active_bg;
+        }
 
         for reg in plan.bg_to_remove {
             if let Some(mut slot) = self.bgs.remove(&reg) {
@@ -119,24 +128,26 @@ impl SecondaryOutputHost {
         }
         for reg in plan.rail_to_remove {
             if let Some(mut slot) = self.rails.remove(&reg) {
+                state.unbind_rail(reg, &slot.wl_surface.id());
                 slot.drop_egl();
                 slot.destroy_wayland();
                 changed = true;
             }
-            state.secondary_rail_configured.remove(&reg);
-            state.secondary_rail_sizes.remove(&reg);
         }
         if !enable_rails && !self.rails.is_empty() {
             for (reg, mut slot) in self.rails.drain() {
+                state.unbind_rail(reg, &slot.wl_surface.id());
                 slot.drop_egl();
                 slot.destroy_wayland();
-                state.secondary_rail_configured.remove(&reg);
-                state.secondary_rail_sizes.remove(&reg);
                 changed = true;
             }
         }
 
-        self.release_orphaned_outputs(state);
+        // All paired EGL windows and layer roles now have a new owner or
+        // have been dropped. The original registry handle is released once.
+        for handle in state.retired_outputs.drain(..) {
+            release_wl_output_if_supported(&handle);
+        }
 
         let Some(layer_shell) = state.layer_shell.clone() else {
             return changed;
@@ -166,7 +177,7 @@ impl SecondaryOutputHost {
             match create_secondary_bg_slot(state, compositor, &layer_shell, qh, &wl_out, reg, egl) {
                 Ok(slot) => {
                     state.secondary_bg_configured.insert(reg, false);
-                    self.output_handles.entry(reg).or_insert(wl_out);
+
                     self.bgs.insert(reg, slot);
                     changed = true;
                 }
@@ -211,8 +222,7 @@ impl SecondaryOutputHost {
                     egl,
                 ) {
                     Ok(slot) => {
-                        state.secondary_rail_configured.insert(reg, false);
-                        self.output_handles.entry(reg).or_insert(wl_out);
+                        state.bind_rail(reg, slot.wl_surface.id());
                         self.rails.insert(reg, slot);
                         changed = true;
                     }
@@ -233,9 +243,8 @@ impl SecondaryOutputHost {
         egl: &StageEglContext,
         pipeline: &StageGpuPipeline,
         theme: &ResolvedTheme,
-        wallpaper_visible: bool,
     ) {
-        render_secondary_backgrounds(&mut self.bgs, state, egl, pipeline, theme, wallpaper_visible);
+        render_secondary_backgrounds(&mut self.bgs, state, egl, pipeline, theme);
     }
 
     /// Re-render active secondary optical rail surfaces using each output's own scale & dimensions.
@@ -243,17 +252,17 @@ impl SecondaryOutputHost {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_rails(
         &mut self,
-        state: &StageWaylandState,
+        state: &mut StageWaylandState,
         compositor: &wl_compositor::WlCompositor,
         qh: &QueueHandle<StageWaylandState>,
         egl: &StageEglContext,
         pipeline: &mut StageGpuPipeline,
         rail_ctrl: &mut StageRailController,
-        text_atlas: &mut TextAtlas,
+        text_atlas: Option<&mut TextAtlas>,
         theme: &ResolvedTheme,
         edge: StageEdge,
         adaptive_fade: f32,
-        fft32: &[f32; 32],
+        tick: &FrameTick,
     ) {
         render_secondary_rails(
             &mut self.rails,
@@ -267,7 +276,7 @@ impl SecondaryOutputHost {
             theme,
             edge,
             adaptive_fade,
-            fft32,
+            tick,
         );
     }
 
@@ -288,26 +297,6 @@ impl SecondaryOutputHost {
         }
         for (_, slot) in self.bgs.drain() {
             slot.destroy_wayland();
-        }
-        // Do not call `wl_output::release` here; `destroy_session_objects` owns shutdown teardown.
-        self.output_handles.clear();
-    }
-
-    /// Release `wl_output` proxies (once, when version >= 3) only after both secondary slots for
-    /// `reg` are gone AND `wl_registry::GlobalRemove` has already removed `reg` from `state.outputs`.
-    fn release_orphaned_outputs(&mut self, state: &StageWaylandState) {
-        let orphaned: Vec<u32> = self
-            .output_handles
-            .keys()
-            .copied()
-            .filter(|reg| !self.bgs.contains_key(reg) && !self.rails.contains_key(reg))
-            .collect();
-        for reg in orphaned {
-            if let Some(wl_out) = self.output_handles.remove(&reg)
-                && !state.outputs.iter().any(|(n, _)| *n == reg)
-            {
-                release_wl_output_if_supported(&wl_out);
-            }
         }
     }
 }

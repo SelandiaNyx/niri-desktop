@@ -16,6 +16,7 @@
 
 mod abi;
 mod dsp;
+mod inbox;
 mod monitor;
 
 #[cfg(test)]

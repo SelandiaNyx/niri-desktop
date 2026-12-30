@@ -12,6 +12,11 @@ NiriDesk 采用多层确定性验证门禁，所有检查均可在不干扰宿�
 
 ### 隔离环境与复验范围
 
+- 默认壁纸在私有显示环境运行 `cargo test --offline --locked -p niridesk-sys -p niridesk-shell --lib -- default_stage:: default_handoff:: backend::wallpaper:: default_backdrop:: --test-threads=1 --nocapture`。确认出现 `DEFAULT_BACKDROP_VERIFIED` 和 `WALLPAPER_REPLY_VERIFIED`。另在双屏隔离桌面检查空白账户首启的背景层数量、切换图片、播放视频和 Stage 退场。显式选择的媒体以各自的回退策略为准。 对照视频被拒且无预览、缓存文件移除、连续选择后旧回复迟到、渲染端断开的反馈。提前拒绝时核实原画面和已保存的选择。
+- 在私有 D-Bus、离线 Arch 双输出虚拟机里用 Niri 的输出和图层列表对照 Stage 的 `Ping`。先检查默认、跟随、全屏复制三种放置策略，再隐藏、旋转、改变分数缩放、依次断开两屏并接回。每次核对进程、连接器、逻辑尺寸、缩放、壁纸和侧栏数量。用虚拟鼠标核对不同屏幕上的时钟、启动器、滚轮和右键动作。让出背景时另测重复请求、过期图片路径及旧版显式清屏。
+- 同一环境下用 PipeWire 空输出接收校准噪声和静音样本。有效声音触发绘帧，持续静音、减少动态效果、隐藏侧栏均无额外绘帧。主屏、副屏、播放结束、隐藏、全断开及恢复后，分别等待稳定再取样。七段各 3 秒的样本中，`/proc/<pid>/stat` 用户态和内核态计时均无增加，Wayland 未新增帧回调。240 轮切换及边界检查共核对 993 个状态。以上为虚拟 KMS 和软件渲染实测，未覆盖物理多显卡、混合刷新率及显示器休眠。
+- 回调生命周期另用 `cargo test --locked --offline -p niridesk-stage retiring_and_replacing_a_view` 复验。用同一双屏负载在预热后和反复换屏后采集存活对象，核对客户端回调是否随轮数增加。驻留内存还包含分配器的空闲页与文件映射，单凭这个指标无法判断回调是否泄漏。
+
 - 全局搜索运行 `cargo test --offline --locked -p niridesk-studio --lib -- search_jump:: window::ctrl_k_jump:: --test-threads=1 --nocapture`。双语控件测试仅在隔离的 Broadway 显示中执行，分别核对 `JUMP_GTK_VERIFIED ZhCn` 和 `JUMP_GTK_VERIFIED EnUs`。另在无网 Wayland 测试窗口重放快速输入后回车、方向键、鼠标选择和退出，核对旧行失效、焦点、软件分栏和主题预设未误触。
 
 Shell 守护进程的独立集成测试用 `gtk4-broadwayd` 建立本地 Unix 图形连接和单独的无激活总线，检查两种编码、服务注册、托盘、通知和退出清理。即使没有继承显示也运行这些测试。Wayland 图层和虚拟输入另按第 2 节验证。
@@ -188,4 +193,4 @@ cargo build --offline --locked --release -p niridesk-ctl --example monkey-proper
   - `niridesk-stage --role full`（`niridesk-wallpaper` + `niridesk-stage-rail`，含 48 槽 HiDPI 应用/Symbolic/SNI 图标与 Niri `ext_background_effect_v1` 真实时毛玻璃）：`PSS = 32.84 MiB`、`Private_Dirty = 24.30 MiB`、`DMA-BUF = 3 (36.00 MiB)`（4K 壁纸 `32 MiB` + 单边光学 Rail `2×2 MiB`）、仅 `/dev/dri/renderD129`（0 副卡 FD）、**5 秒静置 `0` CPU ticks (`0.00%`)**。
   - **全系统合并总账**：**`PSS = 98.31 MiB`**（较 M2 `119.13 MiB` `-17.5%`）、**`Private_Dirty = 69.58 MiB`**（较 M2 `89.14 MiB` `-21.9%`）、**`DMA-BUF = 3 FDs (36.00 MiB)`**（较 M2 `8 FDs` `-62.5%`）。
 - **⚠️ 未验证 / 搁置项说明（Deferred — Pending Multi-Monitor Hardware）**：
-  - 当前参考校准机仅有单台物理显示器（`DP-6` 4K@160Hz），因此 **`niridesk-stage` 真正的多显示器 Per-Output `OutputManager`（逐屏独立壁纸/分数 DPI/帧回调/Rail `Primary|Focused|All` 策略）与物理异构刷新率双屏冒烟（如 `160Hz + 60Hz`）目前均标记为「搁置待硬件验证 (Deferred / Unverified)」**，待具备第二台物理显示器后再推进并补充实机验证数据。
+  - 参考校准机仅有单台物理显示器。输出策略和帧回调已在[双输出虚拟机](#隔离环境与复验范围)复验。物理双屏的混合刷新率、独立显卡组合和显示器休眠行为仍待验证。

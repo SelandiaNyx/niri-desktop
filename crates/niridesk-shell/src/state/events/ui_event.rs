@@ -295,6 +295,13 @@ pub enum UiEvent {
         /// Explicit upstream scene-cut signal emitted by `niridesk-wallpaperd` or first static load.
         scene_cut: bool,
     },
+    /// Only a confirmed video load can publish the playing media path.
+    WallpaperVideoPlaying(String),
+    /// A failed request must never displace a newer selection.
+    WallpaperRequestFinished {
+        request: u64,
+        success: bool,
+    },
     WallpaperReloadDisplay,
     WallpaperDisplayUpdated(WallpaperDisplayPrefs),
     DesktopAppsUpdated(Vec<DesktopAppEntry>),
@@ -302,6 +309,8 @@ pub enum UiEvent {
 
     // Phase 2 M3: `niridesk-stage --role full` Optical Rail & UI Residence Policy
     StageRailStateChanged { active: bool },
+    /// A positive, same-peer reply for an unselected initial background.
+    StageDefaultBackdropReady,
     StageRailAction(niridesk_ipc::stage::StageRailAction),
     StageNeedTrayIcon { item_id: String, icon_hash: u64, target_px: u16 },
     StageTooltipPush(Option<niridesk_ipc::stage::StageTooltipState>),

@@ -36,6 +36,8 @@ mod dispatch;
 mod ipc_dispatch;
 mod multi_output;
 mod overlays;
+mod placement;
+mod primary;
 mod signal_and_poll;
 mod smoke;
 mod surfaces;
@@ -59,12 +61,7 @@ pub(super) const SQUIRCLE_P: f32 = 4.0;
 pub(super) const RAIL_NAMESPACE: &str = "niridesk-stage-rail";
 pub(super) const WALLPAPER_NAMESPACE: &str = "niridesk-wallpaper";
 
-/// Run the long-lived zero-GTK `niridesk-stage` optical daemon until `SIGINT`/`SIGTERM` or
-/// `StageRequest::Shutdown`.
-///
-/// Uses a single `libc::poll()` loop watching the Wayland display FD, non-blocking NDJSON IPC
-/// socket + client FDs, and signal self-pipe with ZERO `tokio` runtime threads. Blocks with
-/// timeout `-1` when settled (`~0.00%` idle CPU, `0` stray `wl_surface::frame` callbacks).
+/// Guarantee the same resource teardown on an error or unwind as on clean shutdown.
 struct RuntimeGuard(Option<DaemonRuntime>);
 
 impl Drop for RuntimeGuard {
@@ -75,6 +72,12 @@ impl Drop for RuntimeGuard {
     }
 }
 
+/// Run the long-lived zero-GTK `niridesk-stage` optical daemon until `SIGINT`/`SIGTERM` or
+/// `StageRequest::Shutdown`.
+///
+/// Uses a single `libc::poll()` loop watching the Wayland display FD, non-blocking NDJSON IPC
+/// socket + client FDs, PipeWire eventfd and signal self-pipe with ZERO `tokio` runtime threads. Blocks with
+/// timeout `-1` when settled (`~0.00%` idle CPU, `0` stray `wl_surface::frame` callbacks).
 pub fn run_daemon(opts: &StageDaemonOptions) -> Result<(), String> {
     let mut guard = RuntimeGuard(Some(DaemonRuntime::init(opts)?));
     let loop_res = match guard.0.as_mut() {
@@ -90,7 +93,7 @@ fn run_daemon_loop(rt: &mut DaemonRuntime) -> Result<(), String> {
         if rt.dispatch_pending_ipc()? {
             break;
         }
-        let tick = rt.process_events_and_animations();
+        let tick = rt.process_events_and_animations()?;
         rt.render_dirty_surfaces(&tick)?;
         rt.poll_once(tick.rail_needs_continuous)?;
     }

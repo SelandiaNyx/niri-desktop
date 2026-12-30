@@ -10,12 +10,11 @@
 
 use niridesk_protocol::stage::{StageRailOutputPolicy, StageResponse, StageRole};
 
-use crate::rail::{rail_cross_thickness_px, rail_edge_margin_px};
-
 use super::DaemonIpcCtx;
 
 /// Reply with daemon diagnostics including `main_device_matches`, scale, and output policy.
 pub(super) fn handle_ping(ctx: &mut DaemonIpcCtx<'_>, client_id: usize) {
+    let (output_scale_120, outputs) = ctx.session.state.describe_outputs();
     ctx.ipc_server.send_response(
         client_id,
         &StageResponse::Pong {
@@ -31,11 +30,11 @@ pub(super) fn handle_ping(ctx: &mut DaemonIpcCtx<'_>, client_id: usize) {
             rail_visible: ctx.role == StageRole::Full && ctx.rail_ctrl.rail_visible(),
             rail_style: ctx.rail_ctrl.rail_style().to_string(),
             dock_edge: ctx.active_edge.as_str().to_string(),
-            output_scale_120: ctx.session.state.fractional_scale_120,
+            output_scale_120,
             osd_visible: ctx.overlay_host.is_osd_visible(),
             tooltip_visible: ctx.overlay_host.is_tooltip_visible(),
             output_policy: ctx.session.state.output_manager.policy(),
-            outputs: ctx.session.state.output_manager.snapshot_infos(),
+            outputs,
         },
     );
 }
@@ -55,23 +54,17 @@ pub(super) fn handle_set_output_policy(
     primary_output: Option<String>,
     focused_output: Option<String>,
 ) {
-    ctx.session
-        .state
+    // Coalesce a focus burst and any queued hotplug event into one placement
+    // pass. Never allocate a second surface on the old, still-bound output.
+    let state = &mut ctx.session.state;
+    let old_policy = state.output_manager.policy();
+    let old_target = state.output_manager.anchor();
+    state
         .output_manager
         .set_policy(policy, primary_output, focused_output);
-    let rail_w = rail_cross_thickness_px(ctx.theme, *ctx.active_edge);
-    let margin = rail_edge_margin_px(ctx.theme);
-    let _ = ctx.multi_output.reconcile(
-        &mut ctx.session.state,
-        &ctx.session.compositor,
-        &ctx.session.qh,
-        ctx.egl,
-        *ctx.active_edge,
-        ctx.role == StageRole::Full,
-        rail_w,
-        margin,
-    );
-    *ctx.outputs_dirty = true;
+    if old_policy != policy || old_target != state.output_manager.anchor() {
+        state.outputs_changed = true;
+    }
     ctx.ipc_server.send_response(
         client_id,
         &StageResponse::Ok {

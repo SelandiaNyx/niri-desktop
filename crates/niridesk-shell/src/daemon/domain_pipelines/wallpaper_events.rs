@@ -2,7 +2,7 @@
 //!
 //! - **What this file owns**: [`handle_wallpaper_ui_event`].
 //! - **Explicitly does NOT own**: Color extraction/scrim CSS math (`wallpaper_color.rs`).
-//! - **Concurrency invariant**: Verifies both `wallpaper_external_active` and the monotonic
+//! - **Concurrency invariant**: Verifies both the renderer owner and the monotonic
 //!   `niridesk-wallpaper` unmap sequence before suspending static textures after `650ms`.
 
 use std::cell::RefCell;
@@ -38,62 +38,66 @@ pub(in crate::daemon) fn cancel_wallpaper_hide_timer() {
 pub(in crate::daemon) fn handle_wallpaper_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
     match ev {
         UiEvent::CycleWallpaper => {
-            cancel_wallpaper_hide_timer();
             let mut guard = rc_coord.borrow_mut();
-            bump_wallpaper_seq(&mut guard);
-            if !guard.model.wallpaper_catalog.is_empty() {
-                guard.wallpaper_external_active = false;
-                guard.model.wallpaper_idx =
-                    (guard.model.wallpaper_idx + 1) % guard.model.wallpaper_catalog.len();
-                let next_path = guard.model.wallpaper_catalog[guard.model.wallpaper_idx]
-                    .display()
-                    .to_string();
-                guard.model.snapshot.wallpaper_path = Some(next_path.clone());
-                let theme_clone = guard.model.theme.clone();
-                guard.wallpaper.window.set_opacity(1.0);
-                if !guard.wallpaper.window.is_visible() {
-                    guard.wallpaper.window.set_visible(true);
-                }
-                guard
-                    .wallpaper
-                    .apply_wallpaper(Some(&next_path), &theme_clone, true);
-                guard.schedule_static_wallpaper_color_extraction(&next_path);
-                guard.present_osd(&OsdPayload::WallpaperChanged {
-                    path: next_path.clone(),
-                });
+            let request = guard.wallpaper.begin_request(true);
+            if guard.model.wallpaper_catalog.is_empty() {
                 if !guard.model.ephemeral {
-                    guard
-                        .backend
-                        .send(BackendCommand::WallpaperApplyPath(next_path));
+                    guard.backend.send(BackendCommand::WallpaperCycleNext);
                 }
-            } else if !guard.model.ephemeral {
-                guard.backend.send(BackendCommand::WallpaperCycleNext);
+                return;
             }
+            guard.model.wallpaper_idx =
+                (guard.model.wallpaper_idx + 1) % guard.model.wallpaper_catalog.len();
+            let path = guard.model.wallpaper_catalog[guard.model.wallpaper_idx]
+                .display()
+                .to_string();
+            if !guard.model.ephemeral {
+                guard
+                    .backend
+                    .send(BackendCommand::WallpaperApplyPath { path, request, reply: None });
+                return;
+            }
+            cancel_wallpaper_hide_timer();
+            bump_wallpaper_seq(&mut guard);
+            guard.wallpaper.set_renderer_active(false);
+            guard.model.snapshot.wallpaper_path = Some(path.clone());
+            let theme = guard.model.theme.clone();
+            guard.wallpaper.window.set_opacity(1.0);
+            guard.wallpaper.window.set_visible(true);
+            guard.wallpaper.apply_wallpaper(Some(&path), &theme, true);
+            guard.schedule_static_wallpaper_color_extraction(&path);
+            guard.present_osd(&OsdPayload::WallpaperChanged { path });
         }
         UiEvent::SetWallpaper(path) => {
-            cancel_wallpaper_hide_timer();
             let mut guard = rc_coord.borrow_mut();
+            let request = guard.wallpaper.begin_request(false);
+            if !guard.model.ephemeral {
+                // Keep the incumbent renderer, timer, color sample and public
+                // path until the worker accepts the new selection. All path
+                // checks and display preference reads belong to the worker.
+                guard
+                    .backend
+                    .send(BackendCommand::WallpaperApplyPath { path, request, reply: None });
+                return;
+            }
+
+            // Ephemeral previews have no renderer worker. The bounded
+            // asynchronous decoder handles a missing or malformed image.
+            cancel_wallpaper_hide_timer();
             bump_wallpaper_seq(&mut guard);
             guard.model.snapshot.wallpaper_path = Some(path.clone());
-            let p = Path::new(&path);
-            let is_raster = p.is_file()
-                && p.extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| e.to_ascii_lowercase())
-                    .is_some_and(|e| {
-                        matches!(
-                            e.as_str(),
-                            "png" | "jpg" | "jpeg" | "webp" | "bmp" | "svg" | "gif"
-                        )
-                    });
+            let is_raster = Path::new(&path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .is_some_and(|e| {
+                    matches!(
+                        e.as_str(),
+                        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "svg" | "gif"
+                    )
+                });
             if is_raster {
-                guard.wallpaper_external_active = false;
-                if !guard.model.ephemeral {
-                    let st = niridesk_sys::WallpaperStateFile::load_default();
-                    let eff = st.effective_display_for(Some(&path));
-                    guard.model.wallpaper_display = eff.clone();
-                    guard.wallpaper.apply_display_prefs(eff);
-                }
+                guard.wallpaper.set_renderer_active(false);
                 let theme_clone = guard.model.theme.clone();
                 guard.wallpaper.window.set_opacity(1.0);
                 guard.wallpaper.window.set_visible(true);
@@ -102,27 +106,40 @@ pub(in crate::daemon) fn handle_wallpaper_ui_event(rc_coord: &Rc<RefCell<ShellCo
                     .apply_wallpaper(Some(&path), &theme_clone, true);
                 guard.schedule_static_wallpaper_color_extraction(&path);
             } else {
-                // External/video wallpaper incoming: bump generation so any in-flight static worker
-                // is invalidated and only `niridesk-wallpaperd` first-frame results for `path` apply.
                 guard.wallpaper_color_gen = guard.wallpaper_color_gen.wrapping_add(1);
-                guard.expected_wallpaper_color_path = Some(path.clone());
+                guard.expected_wallpaper_color_path = Some(path);
             }
-            if !guard.model.ephemeral {
-                guard.backend.send(BackendCommand::WallpaperApplyPath(path));
+        }
+        UiEvent::WallpaperVideoPlaying(path) => {
+            let mut guard = rc_coord.borrow_mut();
+            if !guard.model.ephemeral && guard.wallpaper.media_active() {
+                guard.model.snapshot.wallpaper_path = Some(path.clone());
+                guard.expected_wallpaper_color_path = Some(path);
+            }
+        }
+        UiEvent::WallpaperRequestFinished { request, success } => {
+            let mut guard = rc_coord.borrow_mut();
+            let Some(announce) = guard.wallpaper.finish_request(request) else {
+                return;
+            };
+            if !success {
+                let label = niridesk_design::tr(
+                    guard.model.locale(),
+                    "无法载入所选壁纸。已保留原背景。",
+                    "Could not load the selected wallpaper. Your background is unchanged.",
+                );
+                guard.present_osd(&OsdPayload::Custom {
+                    icon: crate::surfaces::wallpaper_icon_name().to_string(),
+                    label: label.to_string(),
+                    progress: None,
+                });
+            } else if announce && let Some(path) = guard.model.snapshot.wallpaper_path.clone() {
+                guard.present_osd(&OsdPayload::WallpaperChanged { path });
             }
         }
         UiEvent::WallpaperReloadDisplay => {
-            let mut guard = rc_coord.borrow_mut();
+            let guard = rc_coord.borrow();
             if !guard.model.ephemeral {
-                let st = niridesk_sys::WallpaperStateFile::load_default();
-                let key = st
-                    .selection
-                    .as_ref()
-                    .map(|s| s.path.as_str())
-                    .or(guard.model.snapshot.wallpaper_path.as_deref());
-                let eff = st.effective_display_for(key);
-                guard.model.wallpaper_display = eff.clone();
-                guard.wallpaper.apply_display_prefs(eff);
                 guard.backend.send(BackendCommand::WallpaperReloadDisplay);
             }
         }
@@ -139,7 +156,7 @@ pub(in crate::daemon) fn handle_wallpaper_ui_event(rc_coord: &Rc<RefCell<ShellCo
             cancel_wallpaper_hide_timer();
             let hide_seq = {
                 let mut guard = rc_coord.borrow_mut();
-                guard.wallpaper_external_active = external_active;
+                guard.wallpaper.set_renderer_active(external_active);
                 let seq = bump_wallpaper_seq(&mut guard);
 
                 if let Some((zh, en)) = fallback_notice {
@@ -218,7 +235,7 @@ pub(in crate::daemon) fn handle_wallpaper_ui_event(rc_coord: &Rc<RefCell<ShellCo
                     };
                     let should_suspend = {
                         let guard = strong.borrow();
-                        guard.wallpaper_external_active
+                        guard.wallpaper.renderer_active()
                             && guard
                                 .surface_unmap_seq
                                 .get("niridesk-wallpaper")

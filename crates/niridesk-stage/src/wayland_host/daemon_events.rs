@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use niridesk_protocol::stage::{StageEvent, StageRailAction, StageRole};
 
-use crate::rail::{RailHitTarget, rail_cross_thickness_px, rail_edge_margin_px};
+use crate::rail::RailHitTarget;
 
 use super::daemon_init::DaemonRuntime;
 use super::ipc_dispatch::{DaemonIpcCtx, dispatch_ipc_request};
@@ -58,7 +58,6 @@ impl DaemonRuntime {
                 active_wallpaper: &mut self.active_wallpaper,
                 pending_color_field_path: &mut self.pending_color_field_path,
                 wallpaper_visible: &mut self.wallpaper_visible,
-                rail_hidden_committed: &mut self.rail_hidden_committed,
                 window_adjacent: &mut self.window_adjacent,
                 adaptive_ctrl: &mut self.adaptive_ctrl,
                 fade_settling: &mut self.fade_settling,
@@ -81,23 +80,27 @@ impl DaemonRuntime {
     }
 
     /// Process Wayland events, pointer input, overlay expiry, and analytical animations.
-    pub(super) fn process_events_and_animations(&mut self) -> FrameTick {
+    pub(super) fn process_events_and_animations(&mut self) -> Result<FrameTick, String> {
         let now = Instant::now();
         let _ = self.overlay_host.expire_if_due(now);
         let elapsed = now.duration_since(self.last_tick);
         self.last_tick = now;
         let dt = clamp_frame_dt(elapsed);
 
+        self.handle_outputs_changed()?;
         self.handle_scale_changed();
-        self.handle_outputs_changed();
         self.handle_bg_needs_redraw();
         self.handle_pointer_actions(now);
         self.step_adaptive_fade(dt);
 
-        let fft32 = self
-            .fft_monitor
-            .as_mut()
-            .map_or([0.0_f32; 32], |mon| mon.poll_fft32(elapsed));
+        let show_audio = self.role == StageRole::Full
+            && self.session.state.bound_output.is_some()
+            && self.rail_ctrl.rail_visible()
+            && !self.theme.reduced_motion;
+        let fft32 = self.fft_monitor.as_mut().map_or([0.0_f32; 32], |mon| {
+            mon.set_visualization_enabled(show_audio);
+            mon.poll_fft32(elapsed)
+        });
         let audio_active = is_audio_active(&fft32);
 
         self.handle_pointer_hover();
@@ -108,21 +111,23 @@ impl DaemonRuntime {
             0.0
         };
         let ws_animating = if self.role == StageRole::Full {
-            self.rail_ctrl.step_animations(dt, self.theme.reduced_motion)
+            self.rail_ctrl
+                .step_animations(dt, self.theme.reduced_motion)
         } else {
             false
         };
-        let rail_needs_continuous = self.role == StageRole::Full
+        let rail_needs_continuous = self.session.state.bound_output.is_some()
+            && self.role == StageRole::Full
             && self.rail_ctrl.rail_visible()
             && (!self.morph_spring.is_settled()
                 || self.fade_settling
                 || ws_animating
                 || (audio_active && !self.theme.reduced_motion));
 
-        FrameTick {
+        Ok(FrameTick {
             fft32,
             rail_needs_continuous,
-        }
+        })
     }
 
     fn handle_scale_changed(&mut self) {
@@ -152,30 +157,6 @@ impl DaemonRuntime {
         }
     }
 
-    fn handle_outputs_changed(&mut self) {
-        if !self.session.state.outputs_changed {
-            return;
-        }
-        self.session.state.outputs_changed = false;
-        let rail_w = rail_cross_thickness_px(&self.theme, self.active_edge);
-        let margin = rail_edge_margin_px(&self.theme);
-        let _ = self.multi_output.reconcile(
-            &mut self.session.state,
-            &self.session.compositor,
-            &self.session.qh,
-            &self.egl,
-            self.active_edge,
-            self.role == StageRole::Full,
-            rail_w,
-            margin,
-        );
-        self.outputs_dirty = true;
-        if self.role == StageRole::Full {
-            self.rail_ctrl.mark_dirty();
-            self.rail_dirty = true;
-        }
-    }
-
     fn handle_bg_needs_redraw(&mut self) {
         if !self.session.state.bg_needs_redraw {
             return;
@@ -199,7 +180,12 @@ impl DaemonRuntime {
         }
         let pending_btns = std::mem::take(&mut self.session.state.pending_pointer_buttons);
         let pending_scrolls = std::mem::take(&mut self.session.state.pending_pointer_scrolls);
-        let Some(scene) = self.rail_ctrl.last_scene().cloned() else {
+        let target = self.session.state.queued_output.take();
+        if (pending_btns.is_empty() && pending_scrolls.is_empty()) || !self.rail_ctrl.rail_visible()
+        {
+            return;
+        }
+        let Some(scene) = self.session.state.rail_scene(target) else {
             return;
         };
         if !pending_btns.is_empty() {
@@ -212,7 +198,7 @@ impl DaemonRuntime {
             });
         }
         for (btn, px, py) in pending_btns {
-            if let Some(action) = self.rail_ctrl.input.handle_button_press(&scene, btn, px, py) {
+            if let Some(action) = self.rail_ctrl.input.handle_button_press(scene, btn, px, py) {
                 self.ipc_server
                     .broadcast_event(&StageEvent::RailAction { action });
                 self.rail_dirty = true;
@@ -222,7 +208,7 @@ impl DaemonRuntime {
             if let Some(action) = self
                 .rail_ctrl
                 .input
-                .handle_wheel_scroll(&scene, dy, px, py, now)
+                .handle_wheel_scroll(scene, dy, px, py, now)
             {
                 self.ipc_server
                     .broadcast_event(&StageEvent::RailAction { action });
@@ -238,9 +224,6 @@ impl DaemonRuntime {
         let _ = self.adaptive_ctrl.step(dt, self.theme.reduced_motion);
         if self.role == StageRole::Full {
             self.rail_dirty = true;
-        }
-        if self.multi_output.has_secondary_surfaces() {
-            self.outputs_dirty = true;
         }
         if self.adaptive_ctrl.is_settled() {
             self.fade_settling = false;
@@ -262,31 +245,31 @@ impl DaemonRuntime {
             Some(RailHitTarget::MediaCapsule)
         );
         let mut hover_anchor: Option<(String, i32, i32)> = None;
-        let hover_changed = if self.session.state.pointer_on_rail {
-            if let Some(scene) = self.rail_ctrl.last_scene().cloned() {
-                let changed = self.rail_ctrl.input.update_hover(
-                    &scene,
-                    self.session.state.cursor_x,
-                    self.session.state.cursor_y,
-                );
-                if changed
-                    && let Some(hb) =
-                        scene.hit_box_at(self.session.state.cursor_x, self.session.state.cursor_y)
-                {
-                    hover_anchor = Some((
-                        hb.target.tooltip_key(),
-                        hb.rect.x + hb.rect.width / 2,
-                        hb.rect.y + hb.rect.height / 2,
-                    ));
-                }
-                changed
-            } else {
-                true
+        let pointer = self.session.state.pointer_output;
+        let changed_output = std::mem::take(&mut self.session.state.pointer_changed);
+        // Equal hit targets on different outputs still require a new anchor.
+        let left_target = changed_output && self.rail_ctrl.input.clear_hover();
+        let hover_changed = if let Some(scene) = self.session.state.rail_scene(pointer) {
+            let changed = self.rail_ctrl.input.update_hover(
+                scene,
+                self.session.state.cursor_x,
+                self.session.state.cursor_y,
+            );
+            if changed
+                && let Some(hb) =
+                    scene.hit_box_at(self.session.state.cursor_x, self.session.state.cursor_y)
+            {
+                hover_anchor = Some((
+                    hb.target.tooltip_key(),
+                    hb.rect.x + hb.rect.width / 2,
+                    hb.rect.y + hb.rect.height / 2,
+                ));
             }
+            changed
         } else {
             self.rail_ctrl.input.clear_hover()
         };
-        if hover_changed {
+        if hover_changed || left_target {
             let (target, anchor_x, anchor_y) = match hover_anchor {
                 Some((k, ax, ay)) => (Some(k), ax, ay),
                 None => (None, 0, 0),
@@ -311,14 +294,14 @@ impl DaemonRuntime {
             });
         }
         self.morph_spring
-            .set_target(if self.session.state.pointer_on_rail {
-                0.08
-            } else {
-                0.0
-            });
+            .set_target(if pointer.is_some() { 0.08 } else { 0.0 });
         // Only dirty the rail when pointer entered/left, hovered item changed, or Fresnel cursor moved on rail.
-        if hover_changed || self.session.state.pointer_on_rail || !self.morph_spring.is_settled() {
+        if changed_output {
             self.rail_dirty = true;
+        } else if let Some(view) =
+            pointer.and_then(|reg| self.session.state.rail_views.get_mut(&reg))
+        {
+            view.dirty = true;
         }
     }
 }

@@ -9,9 +9,31 @@
 //! - Playlist rotation, late-mount retries, or library scanning (`mod.rs`).
 //! - Disk wallpaper resolution or `wallpaper.json` mtime reloading (`helpers.rs`).
 
+use std::time::Duration;
+
+use niridesk_sys::{StageClient, WallpaperStateFile};
+
 use crate::state::UiEvent;
 
 use super::WallpaperWorker;
+
+// Until Niri publishes the output map, an override for any connector can
+// be the actual user selection. Even an unavailable volume or a missing
+// fallback is an intent to load media, not a default-background request.
+fn unselected(state: &WallpaperStateFile) -> bool {
+    state
+        .selection
+        .iter()
+        .chain(
+            state
+                .outputs
+                .values()
+                .filter_map(|output| output.selection.as_ref()),
+        )
+        .all(|choice| {
+            choice.path.is_empty() && choice.fallback.as_deref().is_none_or(str::is_empty)
+        })
+}
 
 impl WallpaperWorker {
     /// Forward `niridesk-wallpaperd` first-frame / static `ColorFieldUpdated` event to the GTK loop.
@@ -91,7 +113,10 @@ impl WallpaperWorker {
             return;
         }
         if let Err(err) = self.controller.send_stage_request(req).await {
-            tracing::debug!(?err, "failed to send overlay/policy request to niridesk-stage");
+            tracing::debug!(
+                ?err,
+                "failed to send overlay/policy request to niridesk-stage"
+            );
         }
     }
 
@@ -104,10 +129,28 @@ impl WallpaperWorker {
         }
         match self.controller.ensure_stage_rail_started(edge).await {
             Ok(pid) => {
-                tracing::info!(pid, edge, "niridesk-stage --role full attached for optical rail");
+                tracing::info!(
+                    pid,
+                    edge,
+                    "niridesk-stage --role full attached for optical rail"
+                );
                 let _ = self
                     .ui_tx
                     .send(UiEvent::StageRailStateChanged { active: true });
+                // The regular static and video handoffs use their own load
+                // acknowledgments. A fresh installation never sends either.
+                // Stage answers Ping only after its first background swap.
+                if self.controller.is_stage_rail_active()
+                    && !self.controller.has_external_renderer()
+                    && unselected(self.controller.state())
+                    && StageClient::new(self.controller.stage_socket_path())
+                        .with_timeout(Duration::from_millis(350))
+                        .confirms_default_backdrop(pid)
+                        .await
+                        .unwrap_or(false)
+                {
+                    let _ = self.ui_tx.send(UiEvent::StageDefaultBackdropReady);
+                }
             }
             Err(err) => {
                 tracing::info!(
@@ -173,6 +216,33 @@ impl WallpaperWorker {
                 icon_hash,
                 "failed to upload HiDPI tray icon to niridesk-stage"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_empty_global_and_output_choices_can_use_stage_default() {
+        let state = |value| serde_json::from_value::<WallpaperStateFile>(value).unwrap();
+        assert!(unselected(&WallpaperStateFile::default()));
+        assert!(unselected(&state(serde_json::json!({
+            "selection": {"path": ""},
+            "outputs": {"sample": {"fit_mode": "cover"}}
+        }))));
+        for choice in [
+            serde_json::json!({"path": "pending.png"}),
+            serde_json::json!({"path": "movie", "mode": "live"}),
+            serde_json::json!({"fallback": "offline.png"}),
+        ] {
+            assert!(!unselected(&state(
+                serde_json::json!({"selection": choice})
+            )));
+            assert!(!unselected(&state(serde_json::json!({
+                "outputs": {"sample": {"selection": choice}}
+            }))));
         }
     }
 }

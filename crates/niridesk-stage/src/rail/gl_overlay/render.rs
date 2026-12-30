@@ -11,17 +11,14 @@
 //! - Guards against `tex == 0`, `vao == 0`, `prog == 0`, invalid viewport dimensions, and non-finite
 //!   floats (rects, UV, alpha, radii, scale).
 
-use std::ffi::c_void;
-
 use crate::ffi::gles::*;
-use crate::ffi::text_atlas::{ATLAS_HEIGHT, ATLAS_WIDTH, TextAtlas};
-use crate::rail::{RailMeterAxis, RailSceneLayout, RailTextAlign, TrayIconCache};
+use crate::ffi::text_atlas::TextAtlas;
+use crate::rail::{RailMeterAxis, RailSceneLayout, TrayIconCache};
 
 use super::RailUiOverlayPass;
 use super::validate::{
-    checked_atlas_alloc_bytes, checked_viewport_dims, is_valid_atlas_upload_rect,
-    is_valid_icon_rgba_buffer, premultiply_rgba8, sanitize_alpha, sanitize_meter_fraction,
-    sanitize_resolution, sanitize_scale_factor, sanitize_uv_rect,
+    checked_viewport_dims, is_valid_icon_rgba_buffer, premultiply_rgba8, sanitize_alpha,
+    sanitize_meter_fraction, sanitize_resolution, sanitize_scale_factor,
 };
 
 /// Subtle neutral placeholder dot RGBA for tray icons whose HiDPI upload is in-flight.
@@ -53,73 +50,7 @@ impl RailUiOverlayPass {
             sanitize_resolution(scene.geometry.surface_width, scene.geometry.surface_height);
         let scale = sanitize_scale_factor(text_atlas.scale_120());
 
-        // 1. Ensure all text entries for this frame exist in the LRU atlas (0 work when cached!).
-        let mut resolved_texts = Vec::with_capacity(scene.texts.len());
-        for t in &scene.texts {
-            if let Some(entry) =
-                text_atlas.get_or_rasterize(&t.text, t.logical_px, t.bold, t.mono, t.color_rgba)
-            {
-                resolved_texts.push((t.rect, t.align, entry));
-            }
-        }
-
-        // 2. Upload incremental text atlas deltas (0 GL uploads on steady-state frames).
-        let clear_atlas = text_atlas.take_full_clear_pending();
-        let uploads = text_atlas.drain_uploads();
-        if self.text_atlas_tex != 0 && (clear_atlas || !uploads.is_empty()) {
-            let clear_bytes = if clear_atlas {
-                checked_atlas_alloc_bytes()
-            } else {
-                None
-            };
-            // SAFETY: Valid current GLES context and non-zero `text_atlas_tex`; each sub-rect
-            // upload is bounds- and length-checked by `is_valid_atlas_upload_rect` before passing
-            // `rect.rgba.as_ptr()`, and `ATLAS_WIDTH`/`ATLAS_HEIGHT` fit `GLsizei`.
-            unsafe {
-                glBindTexture(GL_TEXTURE_2D, self.text_atlas_tex);
-                glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-                if let Some(byte_len) = clear_bytes
-                    && let Ok(atlas_w) = GLsizei::try_from(ATLAS_WIDTH)
-                    && let Ok(atlas_h) = GLsizei::try_from(ATLAS_HEIGHT)
-                {
-                    let zeros = vec![0_u8; byte_len];
-                    glTexSubImage2D(
-                        GL_TEXTURE_2D,
-                        0,
-                        0,
-                        0,
-                        atlas_w,
-                        atlas_h,
-                        GL_RGBA,
-                        GL_UNSIGNED_BYTE,
-                        zeros.as_ptr().cast::<c_void>(),
-                    );
-                }
-                for rect in &uploads {
-                    if is_valid_atlas_upload_rect(
-                        rect.x,
-                        rect.y,
-                        rect.width,
-                        rect.height,
-                        rect.rgba.len(),
-                    ) {
-                        glTexSubImage2D(
-                            GL_TEXTURE_2D,
-                            0,
-                            rect.x as GLint,
-                            rect.y as GLint,
-                            rect.width as GLsizei,
-                            rect.height as GLsizei,
-                            GL_RGBA,
-                            GL_UNSIGNED_BYTE,
-                            rect.rgba.as_ptr().cast::<c_void>(),
-                        );
-                    }
-                }
-            }
-        }
-
-        // 3. Upload newly arrived HiDPI tray icon textures (hash-incremental; 0 work on cache hit).
+        // Upload newly arrived HiDPI tray icon textures (hash-incremental; 0 work on cache hit).
         for (icon_hash, w, h, mut rgba) in tray_icons.drain_gpu_dirty() {
             if !is_valid_icon_rgba_buffer(w, h, rgba.len()) {
                 continue;
@@ -132,7 +63,7 @@ impl RailUiOverlayPass {
             }
         }
 
-        // 4. Draw rounded fills, axis-aware level gauges, HiDPI tray icons, and crisp text labels.
+        // Draw rounded fills, axis-aware level gauges, HiDPI tray icons, and crisp text labels.
         // SAFETY: Caller has the rail EGL surface current and `vao`, `fill_prog`, `sprite_prog`
         // were verified non-zero above. All textures are checked non-zero before binding, all
         // uniform locations are checked `>= 0`, and all float uniforms are sanitized finite.
@@ -144,7 +75,7 @@ impl RailUiOverlayPass {
             glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
             glBindVertexArray(vao);
 
-            // 4a. Solid/translucent rounded UI rects + axis-aware level gauges.
+            // Solid/translucent rounded UI rects + axis-aware level gauges.
             glUseProgram(self.fill_prog);
             if self.fill_locs.u_resolution >= 0 {
                 glUniform2f(self.fill_locs.u_resolution, log_w, log_h);
@@ -183,7 +114,7 @@ impl RailUiOverlayPass {
                 }
             }
 
-            // 4b. HiDPI SNI tray icons (or subtle accent dot fallback while icon upload is in-flight).
+            // HiDPI SNI tray icons (or subtle accent dot fallback while icon upload is in-flight).
             glUseProgram(self.sprite_prog);
             if self.sprite_locs.u_resolution >= 0 {
                 glUniform2f(self.sprite_locs.u_resolution, log_w, log_h);
@@ -226,39 +157,9 @@ impl RailUiOverlayPass {
                 }
             }
 
-            // 4c. Aligned Pango/Cairo LRU text sprites from single `512×512` atlas bind.
-            if self.text_atlas_tex != 0 {
-                glBindTexture(GL_TEXTURE_2D, self.text_atlas_tex);
-                for (slot_rect, align, entry) in resolved_texts {
-                    let Some(uv) = sanitize_uv_rect(entry.u0, entry.v0, entry.u1, entry.v1) else {
-                        continue;
-                    };
-                    let slot_w = slot_rect.width as f32;
-                    let slot_h = slot_rect.height as f32;
-                    let draw_w = (entry.width as f32 / scale).min(slot_w);
-                    let draw_h = (entry.height as f32 / scale).min(slot_h);
-                    if !draw_w.is_finite() || !draw_h.is_finite() || draw_w <= 0.0 || draw_h <= 0.0
-                    {
-                        continue;
-                    }
-                    let dx = match align {
-                        RailTextAlign::Left => slot_rect.x as f32,
-                        RailTextAlign::Center => slot_rect.x as f32 + (slot_w - draw_w) * 0.5,
-                        RailTextAlign::Right => slot_rect.x as f32 + (slot_w - draw_w),
-                    };
-                    let dy = slot_rect.y as f32 + (slot_h - draw_h) * 0.5;
-                    if !dx.is_finite() || !dy.is_finite() {
-                        continue;
-                    }
-                    if self.sprite_locs.u_rect >= 0 {
-                        glUniform4f(self.sprite_locs.u_rect, dx, dy, draw_w, draw_h);
-                    }
-                    if self.sprite_locs.u_uv_rect >= 0 {
-                        glUniform4f(self.sprite_locs.u_uv_rect, uv[0], uv[1], uv[2], uv[3]);
-                    }
-                    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-                }
-            }
+            // Submit text after icons in the same order as layout. The
+            // sprite program, VAO and texture unit zero are still current.
+            self.draw_text_pages(text_atlas, &scene.texts, scale);
 
             // Draw subtle placeholder dot for any icon whose HiDPI upload is briefly in-flight.
             if !missing_icon_rects.is_empty() {

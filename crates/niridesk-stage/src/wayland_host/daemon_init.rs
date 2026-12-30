@@ -77,7 +77,6 @@ pub(super) struct DaemonRuntime {
     pub(super) morph_spring: AnalyticalSpring,
     pub(super) rail_ctrl: StageRailController,
     pub(super) wallpaper_visible: bool,
-    pub(super) rail_hidden_committed: bool,
     pub(super) last_tick: Instant,
     pub(super) bg_dirty: bool,
     pub(super) rail_dirty: bool,
@@ -157,13 +156,14 @@ impl DaemonRuntime {
         // SAFETY: `bg_wl_surface` lives in `session` and outlives `bg_surface`.
         let bg_surface = unsafe {
             egl.create_window_surface(
-                session.bg_wl_surface.id().as_ptr().cast(),
+                session.primary.bg.surface.id().as_ptr().cast(),
                 bg_phys_w,
                 bg_phys_h,
             )?
         };
 
-        let rail_surface = if let Some(rail_wl) = session.rail_wl_surface.as_ref() {
+        let rail_surface = if let Some(rail_wl) = session.primary.rail.as_ref().map(|r| &r.surface)
+        {
             let (rail_phys_w, rail_phys_h) = session
                 .state
                 .phys_size(layout.surface_width, layout.surface_height);
@@ -192,20 +192,29 @@ impl DaemonRuntime {
         // `Layer::Background`: occluded wallpapers never receive `frame.done`, which would wedge redraws
         // and keep `pending_color_field_enqueue` spinning at 250 Hz!).
         egl.make_current(&bg_surface)?;
-        if let Some(vp) = session.bg_viewport.as_ref() {
+        if let Some(vp) = session.primary.bg.viewport.as_ref() {
             vp.set_destination(session.state.bg_logical_w, session.state.bg_logical_h);
         } else if session.state.fractional_mgr.is_none() {
             session
-                .bg_wl_surface
+                .primary
+                .bg
+                .surface
                 .set_buffer_scale(session.state.integer_output_scale);
         }
         pipeline.render_background_surface(bg_phys_w, bg_phys_h, &theme);
         egl.swap_buffers(&bg_surface)?;
 
-        if let (Some(rs), Some(rail_wl)) = (rail_surface.as_ref(), session.rail_wl_surface.as_ref())
-        {
+        if let (Some(rs), Some(rail_wl)) = (
+            rail_surface.as_ref(),
+            session.primary.rail.as_ref().map(|r| &r.surface),
+        ) {
             egl.make_current(rs)?;
-            if let Some(vp) = session.rail_viewport.as_ref() {
+            if let Some(vp) = session
+                .primary
+                .rail
+                .as_ref()
+                .and_then(|r| r.viewport.as_ref())
+            {
                 vp.set_destination(layout.surface_width, layout.surface_height);
             }
             apply_rail_regions(
@@ -213,7 +222,7 @@ impl DaemonRuntime {
                 &session.compositor,
                 &session.qh,
                 rail_wl,
-                session.rail_blur_effect.as_ref(),
+                session.primary.rail.as_ref().and_then(|r| r.blur.as_ref()),
                 &layout,
             );
         }
@@ -271,7 +280,6 @@ impl DaemonRuntime {
             morph_spring: AnalyticalSpring::new(0.0, SpringParams::SPATIAL_GLASS),
             text_atlas,
             wallpaper_visible: true,
-            rail_hidden_committed: false,
             overlay_host: StageOverlayHost::new(),
             multi_output: SecondaryOutputHost::new(),
             last_tick: Instant::now(),
@@ -284,10 +292,7 @@ impl DaemonRuntime {
 
     /// Return whether the daemon loop should keep running.
     pub(super) fn should_continue(&self) -> bool {
-        !shutdown_requested()
-            && !self.shutdown_via_ipc
-            && !self.session.state.bg_closed
-            && !(self.role == StageRole::Full && self.session.state.rail_closed)
+        !shutdown_requested() && !self.shutdown_via_ipc
     }
 
     /// Destroy all daemon resources in strict reverse-dependency order.
@@ -295,6 +300,11 @@ impl DaemonRuntime {
         // Strict teardown order: PipeWire -> overlay/secondary EGL -> GL pipeline -> primary EGL ->
         // EGL context -> overlay/secondary Wayland -> primary Wayland -> IPC -> pipe.
         drop(self.fft_monitor);
+        // The last submitted frame may belong to any window. If the
+        // context still works, pin it to the last surviving EGL surface.
+        if let Err(error) = self.egl.make_current(&self.bg_surface) {
+            tracing::warn!(%error,"unable to restore current context on shutdown");
+        }
         self.overlay_host.destroy_egl_surfaces();
         self.multi_output.destroy_egl_surfaces();
         drop(self.pipeline);

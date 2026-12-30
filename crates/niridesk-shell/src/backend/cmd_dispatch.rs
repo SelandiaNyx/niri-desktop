@@ -104,7 +104,11 @@ pub(super) async fn dispatch_backend_command(
                 .await;
         }
         BackendCommand::SampleHardwareOnce => rt.telemetry.sample_hardware_once(),
-        BackendCommand::PublishClipboard { mime_type, packet, intent } => {
+        BackendCommand::PublishClipboard {
+            mime_type,
+            packet,
+            intent,
+        } => {
             rt.telemetry.publish_clipboard(mime_type, packet, intent);
         }
         BackendCommand::ClearWaylandClipboard => rt.telemetry.clear_clipboard(),
@@ -152,11 +156,22 @@ pub(super) async fn dispatch_backend_command(
                 .wallpaper_env(rt.audio_disp.audio(), rt.audio_disp.latest_snap());
             rt.wallpaper.cycle_next(&env).await;
         }
-        BackendCommand::WallpaperApplyPath(path) => {
+        BackendCommand::WallpaperApplyPath {
+            path,
+            request,
+            reply,
+        } => {
+            // Expired RPCs still in the queue must not start a renderer.
+            if reply.as_ref().is_some_and(oneshot::Sender::is_closed) {
+                return None;
+            }
             let env = rt
                 .telemetry
                 .wallpaper_env(rt.audio_disp.audio(), rt.audio_disp.latest_snap());
-            rt.wallpaper.apply_path(&path, &env).await;
+            let accepted = rt.wallpaper.apply_path(&path, request, &env).await;
+            if let Some(tx) = reply {
+                let _ = tx.send(accepted);
+            }
         }
         BackendCommand::WallpaperReloadDisplay => {
             if !rt.ephemeral {
@@ -206,7 +221,14 @@ pub(super) async fn dispatch_backend_command(
             conversation_id,
             settings,
             messages,
-        } => start_ai_stream(cancel, request_id, conversation_id, settings, messages, &rt.ui_tx),
+        } => start_ai_stream(
+            cancel,
+            request_id,
+            conversation_id,
+            settings,
+            messages,
+            &rt.ui_tx,
+        ),
         BackendCommand::ExecutePower(kind) => rt.dbus.execute_power(kind, &rt.locker).await,
         BackendCommand::AuthenticatePolkit {
             username,

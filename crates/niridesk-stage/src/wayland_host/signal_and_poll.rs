@@ -1,4 +1,4 @@
-//! Non-blocking self-pipe POSIX signal handler and single-FD `libc::poll()` event loop wait
+//! Non-blocking self-pipe POSIX signal handler and multi-FD `libc::poll()` event loop wait
 //! for `niridesk-stage` (zero `tokio` runtime threads, zero GTK).
 //!
 //! ## Safety & Invariants
@@ -7,7 +7,7 @@
 //! - Every FD placed in `pollfd` outlives the `libc::poll()` call.
 
 use std::io;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use wayland_client::backend::WaylandError;
@@ -108,6 +108,7 @@ pub(super) fn poll_daemon_once(
     state: &mut StageWaylandState,
     signal_pipe: &SignalPipe,
     ipc_server: &mut StageIpcServer,
+    audio: Option<BorrowedFd<'_>>,
     timeout_ms: i32,
 ) -> Result<(), String> {
     conn.flush()
@@ -122,7 +123,7 @@ pub(super) fn poll_daemon_once(
     };
 
     let client_fds = ipc_server.client_poll_fds();
-    let mut pfds = Vec::with_capacity(3 + client_fds.len());
+    let mut pfds = Vec::with_capacity(4 + client_fds.len());
     pfds.push(libc::pollfd {
         fd: guard.connection_fd().as_raw_fd(),
         events: libc::POLLIN,
@@ -138,6 +139,15 @@ pub(super) fn poll_daemon_once(
         events: libc::POLLIN,
         revents: 0,
     });
+    // PipeWire publishes samples before signaling. Dispatch consumes the
+    // ring next iteration and re-arms the counter just before sleeping.
+    if let Some(fd) = audio {
+        pfds.push(libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+    }
     for &(cfd, events) in &client_fds {
         pfds.push(libc::pollfd {
             fd: cfd,
@@ -147,8 +157,14 @@ pub(super) fn poll_daemon_once(
     }
 
     // SAFETY: Every FD in `pfds` is valid for the duration of this call (`guard`, `signal_pipe`,
-    // and `ipc_server` all outlive `libc::poll`).
+    // `audio` and `ipc_server` all outlive `libc::poll`).
     let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(format!("stage poll failed: {err}"));
+        }
+    }
     if rc > 0 && (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
         match guard.read() {
             Ok(_) => {}

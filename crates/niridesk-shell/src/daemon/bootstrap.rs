@@ -245,7 +245,6 @@ impl ShellCoordinator {
             island_hover_close_timer: None,
             island_rail_progress_timer: None,
             procedural_wallpaper_dirty: false,
-            wallpaper_external_active: false,
             wallpaper_color_gen: 0,
             expected_wallpaper_color_path: None,
             color_damper: ColorFieldDamper::new(ColorFieldDampingConfig::default()),

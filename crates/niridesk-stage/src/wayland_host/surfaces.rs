@@ -11,24 +11,19 @@ use std::time::Duration;
 
 use niridesk_protocol::stage::StageRole;
 use niridesk_wayland::idle_and_effects::{BlurRegionRect, SurfaceBlurEffect};
-use niridesk_wayland::official::wp_fractional_scale_v1::wp_fractional_scale_v1::WpFractionalScaleV1;
-use niridesk_wayland::official::wp_viewporter::wp_viewport::WpViewport;
-use niridesk_wayland::official::zwp_linux_dmabuf_v1::zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1;
-use niridesk_wayland::wlr::zwlr_layer_shell_v1::{
-    zwlr_layer_shell_v1::Layer,
-    zwlr_layer_surface_v1::{Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1},
-};
-use wayland_client::backend::WaylandError;
+use niridesk_wayland::wlr::zwlr_layer_shell_v1::zwlr_layer_surface_v1::Anchor;
 use wayland_client::Proxy;
+use wayland_client::backend::WaylandError;
 use wayland_client::protocol::{wl_compositor, wl_surface};
 use wayland_client::{Connection, EventQueue, QueueHandle};
 
 use crate::cli::StageEdge;
 use crate::layout::{StageSurfaceGeometry, compute_rail_layout};
 
-use super::dispatch::{FeedbackSource, ScaleTarget, StageWaylandState, SurfaceKind};
+use super::SQUIRCLE_P;
+use super::dispatch::{FeedbackSource, StageWaylandState};
 use super::multi_output::safe_u32_size;
-use super::{RAIL_NAMESPACE, SQUIRCLE_P, WALLPAPER_NAMESPACE};
+use super::primary::{PrimaryLayers, RailBinding};
 
 pub(super) fn edge_anchor(edge: StageEdge) -> Anchor {
     match edge {
@@ -109,21 +104,12 @@ pub(super) fn poll_wayland_once(
 }
 
 pub(super) struct StageSessionObjects {
+    pub(super) primary: PrimaryLayers,
     pub(super) conn: Connection,
     pub(super) eq: EventQueue<StageWaylandState>,
     pub(super) qh: QueueHandle<StageWaylandState>,
     pub(super) state: StageWaylandState,
     pub(super) compositor: wl_compositor::WlCompositor,
-    pub(super) bg_wl_surface: wl_surface::WlSurface,
-    pub(super) bg_layer_surface: ZwlrLayerSurfaceV1,
-    pub(super) bg_viewport: Option<WpViewport>,
-    pub(super) bg_frac_scale: Option<WpFractionalScaleV1>,
-    pub(super) rail_wl_surface: Option<wl_surface::WlSurface>,
-    pub(super) rail_layer_surface: Option<ZwlrLayerSurfaceV1>,
-    pub(super) rail_viewport: Option<WpViewport>,
-    pub(super) rail_blur_effect: Option<SurfaceBlurEffect>,
-    pub(super) rail_frac_scale: Option<WpFractionalScaleV1>,
-    pub(super) dmabuf_feedback: Option<ZwpLinuxDmabufFeedbackV1>,
 }
 
 pub(super) fn setup_stage_session(
@@ -150,118 +136,38 @@ pub(super) fn setup_stage_session(
         .compositor
         .clone()
         .ok_or_else(|| "compositor missing required wl_compositor".to_string())?;
-    let layer_shell = state
-        .layer_shell
-        .clone()
-        .ok_or_else(|| "compositor missing required zwlr_layer_shell_v1".to_string())?;
-
-    // 1. Static background wallpaper surface (empty 0×0 input region, exclusive_zone = -1).
-    let bg_wl_surface = compositor.create_surface(&qh, ());
-    let empty_region = compositor.create_region(&qh, ());
-    bg_wl_surface.set_input_region(Some(&empty_region));
-    empty_region.destroy();
-
-    let bg_layer_surface = layer_shell.get_layer_surface(
-        &bg_wl_surface,
-        None,
-        Layer::Background,
-        WALLPAPER_NAMESPACE.to_string(),
+    let registry = state
+        .output_manager
+        .primary_registry_name()
+        .ok_or_else(|| "no Wayland outputs are available".to_string())?;
+    let mut primary = PrimaryLayers::bind(
+        &state,
+        &compositor,
         &qh,
-        SurfaceKind::Background,
+        registry,
+        true,
+        (role == StageRole::Full).then_some(RailBinding {
+            edge,
+            rail_width_px,
+            margin_px,
+            shadow_pad_px,
+            exclusive_zone_override,
+        }),
+    )?;
+    state.activate_primary(
+        Some(registry),
+        primary.rail.as_ref().map(|r| &r.surface).map(Proxy::id),
     );
-    bg_layer_surface.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
-    bg_layer_surface.set_exclusive_zone(-1);
-    bg_layer_surface.set_keyboard_interactivity(KeyboardInteractivity::None);
-    bg_layer_surface.set_size(0, 0);
-
-    let bg_viewport = state
-        .viewporter
-        .as_ref()
-        .map(|vp| vp.get_viewport(&bg_wl_surface, &qh, ()));
-    let bg_frac_scale = if role == StageRole::Wallpaper {
-        state
-            .fractional_mgr
-            .as_ref()
-            .map(|fm| fm.get_fractional_scale(&bg_wl_surface, &qh, ScaleTarget::Primary))
-    } else {
-        None
-    };
-
-    // 2. Optional single tight-edge optical Rail surface (`StageRole::Full` only).
-    let (
-        rail_wl_surface,
-        rail_layer_surface,
-        rail_viewport,
-        rail_frac_scale,
-        rail_blur_effect,
-        mut dmabuf_feedback,
-    ) = if role == StageRole::Full {
-        let initial_ez = exclusive_zone_override.unwrap_or(rail_width_px + margin_px);
-        let thickness = (rail_width_px + margin_px + shadow_pad_px).max(16);
-        let rail_wl_surface = compositor.create_surface(&qh, ());
-        state.rail_surface_id = Some(rail_wl_surface.id());
-
-        let rail_layer_surface = layer_shell.get_layer_surface(
-            &rail_wl_surface,
-            None,
-            Layer::Top,
-            RAIL_NAMESPACE.to_string(),
-            &qh,
-            SurfaceKind::Rail,
-        );
-        rail_layer_surface.set_anchor(edge_anchor(edge));
-        if edge.is_vertical() {
-            rail_layer_surface.set_size(safe_u32_size(thickness), 0);
-        } else {
-            rail_layer_surface.set_size(0, safe_u32_size(thickness));
-        }
-        rail_layer_surface.set_exclusive_zone(initial_ez);
-        rail_layer_surface.set_keyboard_interactivity(KeyboardInteractivity::None);
-
-        let rail_viewport = state
-            .viewporter
-            .as_ref()
-            .map(|vp| vp.get_viewport(&rail_wl_surface, &qh, ()));
-        let rail_frac_scale = state
-            .fractional_mgr
-            .as_ref()
-            .map(|fm| fm.get_fractional_scale(&rail_wl_surface, &qh, ScaleTarget::Primary));
-        let rail_blur_effect = state
-            .bg_effect_mgr
-            .as_ref()
-            .map(|mgr| SurfaceBlurEffect::bind(mgr, &rail_wl_surface, &qh));
-
-        // Request surface DMA-BUF feedback BEFORE EGL initialization (Edge Gate B).
-        let dmabuf_feedback = state
-            .dmabuf
-            .as_ref()
-            .map(|d| d.get_surface_feedback(&rail_wl_surface, &qh, FeedbackSource::Surface));
-
-        bg_wl_surface.commit();
-        rail_wl_surface.commit();
-        (
-            Some(rail_wl_surface),
-            Some(rail_layer_surface),
-            rail_viewport,
-            rail_frac_scale,
-            rail_blur_effect,
-            dmabuf_feedback,
-        )
-    } else {
-        // Wallpaper-only role: zero `niridesk-rail` surface created!
-        let dmabuf_feedback = state
-            .dmabuf
-            .as_ref()
-            .map(|d| d.get_surface_feedback(&bg_wl_surface, &qh, FeedbackSource::Surface));
-        bg_wl_surface.commit();
-        (None, None, None, None, None, dmabuf_feedback)
-    };
 
     // Roundtrip until active surfaces are configured and `main_device` feedback completes.
     for _ in 0..4 {
         eq.roundtrip(&mut state)
             .map_err(|err| format!("wayland configure roundtrip failed: {err}"))?;
-        let rail_ready = role == StageRole::Wallpaper || state.rail_configured;
+        let rail_ready = role == StageRole::Wallpaper
+            || state
+                .rail_views
+                .get(&registry)
+                .is_some_and(|view| view.configured.is_some());
         if state.bg_configured && rail_ready && state.dmabuf_feedback_done {
             break;
         }
@@ -271,11 +177,11 @@ pub(super) fn setup_stage_session(
     if state.main_device_dev_t.is_none()
         && let Some(dmabuf) = state.dmabuf.as_ref()
     {
-        if let Some(old) = dmabuf_feedback.take() {
+        if let Some(old) = primary.dmabuf_feedback.take() {
             old.destroy();
         }
         state.dmabuf_feedback_done = false;
-        dmabuf_feedback = Some(dmabuf.get_default_feedback(&qh, FeedbackSource::Default));
+        primary.dmabuf_feedback = Some(dmabuf.get_default_feedback(&qh, FeedbackSource::Default));
         for _ in 0..2 {
             eq.roundtrip(&mut state)
                 .map_err(|err| format!("wayland default feedback roundtrip failed: {err}"))?;
@@ -295,7 +201,7 @@ pub(super) fn setup_stage_session(
         0.0,
     );
     let effective_ez = exclusive_zone_override.unwrap_or(layout.exclusive_zone);
-    if let Some(rail_layer_surface) = rail_layer_surface.as_ref() {
+    if let Some(rail_layer_surface) = primary.rail.as_ref().and_then(|r| r.layer.as_ref()) {
         rail_layer_surface.set_exclusive_zone(effective_ez);
         if edge.is_vertical() {
             rail_layer_surface.set_size(safe_u32_size(layout.surface_width), 0);
@@ -311,48 +217,15 @@ pub(super) fn setup_stage_session(
         qh,
         state,
         compositor,
-        bg_wl_surface,
-        bg_layer_surface,
-        bg_viewport,
-        bg_frac_scale,
-        rail_wl_surface,
-        rail_layer_surface,
-        rail_viewport,
-        rail_blur_effect,
-        rail_frac_scale,
-        dmabuf_feedback,
+        primary,
     };
 
     Ok((session, layout, effective_ez))
 }
 
-
-pub(super) fn destroy_session_objects(session: StageSessionObjects) {
-    if let Some(fb) = session.dmabuf_feedback {
-        fb.destroy();
-    }
-    if let Some(fs) = session.rail_frac_scale {
-        fs.destroy();
-    }
-    drop(session.rail_blur_effect);
-    if let Some(vp) = session.rail_viewport {
-        vp.destroy();
-    }
-    if let Some(rail_layer) = session.rail_layer_surface {
-        rail_layer.destroy();
-    }
-    if let Some(rail_wl) = session.rail_wl_surface {
-        rail_wl.destroy();
-    }
-    if let Some(fs) = session.bg_frac_scale {
-        fs.destroy();
-    }
-    if let Some(vp) = session.bg_viewport {
-        vp.destroy();
-    }
-    session.bg_layer_surface.destroy();
-    session.bg_wl_surface.destroy();
-    let _ = session.compositor;
+pub(super) fn destroy_session_objects(mut session: StageSessionObjects) {
+    session.state.rail_views.clear();
+    drop(session.primary);
+    session.state.release_outputs();
     let _ = session.conn.flush();
 }
-

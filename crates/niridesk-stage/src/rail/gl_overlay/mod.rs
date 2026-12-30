@@ -23,6 +23,7 @@
 
 mod render;
 mod shader;
+mod text_pages;
 mod textures;
 mod validate;
 

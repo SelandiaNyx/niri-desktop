@@ -124,7 +124,7 @@ impl ShellCoordinator {
                 WidgetExt::unrealize(win);
             }
         }
-        if self.wallpaper_external_active
+        if self.wallpaper.renderer_active()
             && !self.wallpaper.window.is_visible()
             && !self.wallpaper.window.is_mapped()
             && self.wallpaper.window.is_realized()

@@ -90,7 +90,11 @@ pub(super) fn clamp_logical_size(logical_w: i32, logical_h: i32) -> (i32, i32) {
 /// Compute a saturating, clamped physical buffer size from logical dimensions and `scale_120`.
 ///
 /// Guards against non-finite floats, zero/negative dimensions, and `i32` overflow.
-pub(in crate::wayland_host) fn safe_phys_size(logical_w: i32, logical_h: i32, scale_120: u32) -> (i32, i32) {
+pub(in crate::wayland_host) fn safe_phys_size(
+    logical_w: i32,
+    logical_h: i32,
+    scale_120: u32,
+) -> (i32, i32) {
     let (lw, lh) = clamp_logical_size(logical_w, logical_h);
     let scale = f64::from(clamp_scale_120(scale_120)) / 120.0;
     if !scale.is_finite() || scale <= 0.0 {
@@ -125,8 +129,8 @@ pub(in crate::wayland_host) fn initial_secondary_rail_phys_size(
             t,
             o.fractional_scale_120,
         ),
-        None if edge.is_vertical() => (t, 1080),
-        None => (1920, t),
+        None if edge.is_vertical() => (t, MIN_RAIL_LOGICAL_H),
+        None => (MIN_RAIL_LOGICAL_W, t),
     }
 }
 
@@ -159,26 +163,28 @@ pub(super) fn resolve_bg_logical_size(state: &StageWaylandState, reg: u32) -> (i
                 .get(reg)
                 .map(|o| (o.logical_w, o.logical_h))
         })
-        .unwrap_or((1920, 1080));
+        .unwrap_or((MIN_LOGICAL_DIM, MIN_LOGICAL_DIM));
     clamp_logical_size(lw, lh)
 }
 
-/// Resolve clamped logical rail surface bounds for secondary output `reg`.
-pub(super) fn resolve_rail_logical_size(
+/// Respect the configured long axis for any mapped rail. Even without a
+/// wallpaper, its view tracks changes to the effective logical span.
+pub(in crate::wayland_host) fn resolve_rail_logical_size(
     state: &StageWaylandState,
     reg: u32,
     edge: StageEdge,
 ) -> (i32, i32) {
-    let (out_w, out_h) = state
-        .output_manager
-        .get(reg)
-        .map_or((1920, 1080), |o| {
-            (
-                o.logical_w.clamp(MIN_RAIL_LOGICAL_W, MAX_LOGICAL_DIM),
-                o.logical_h.clamp(MIN_RAIL_LOGICAL_H, MAX_LOGICAL_DIM),
-            )
-        });
-    match state.secondary_rail_sizes.get(&reg).copied() {
+    let (out_w, out_h) =
+        state
+            .output_manager
+            .get(reg)
+            .map_or((MIN_RAIL_LOGICAL_W, MIN_RAIL_LOGICAL_H), |o| {
+                (
+                    o.logical_w.clamp(MIN_RAIL_LOGICAL_W, MAX_LOGICAL_DIM),
+                    o.logical_h.clamp(MIN_RAIL_LOGICAL_H, MAX_LOGICAL_DIM),
+                )
+            });
+    match state.rail_views.get(&reg).and_then(|view| view.configured) {
         Some((_, rh)) if edge.is_vertical() && rh > 0 => {
             (out_w, rh.clamp(MIN_RAIL_LOGICAL_H, MAX_LOGICAL_DIM))
         }

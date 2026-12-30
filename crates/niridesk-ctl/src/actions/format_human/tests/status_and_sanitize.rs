@@ -4,7 +4,9 @@
 use std::time::Duration;
 
 use niridesk_design::validate_single_language_copy;
-use niridesk_ipc::{DaemonEvent, DaemonResponse, ErrorCode, PerfMode, ShellStateSnapshot, UiLocale};
+use niridesk_ipc::{
+    DaemonEvent, DaemonResponse, ErrorCode, PerfMode, ShellStateSnapshot, UiLocale,
+};
 
 use crate::monkey::StageReport;
 
@@ -388,16 +390,16 @@ fn human_formatters_strip_ansi_controls_and_canonical_17_bidi_chars() {
         "line1 line2"
     );
     // Non-whitespace control (\x1b) resets prev_ctrl_ws so flanking \r and \n each emit a space.
-    assert_eq!(
-        localize_ack_message("a\r\x1b\nb", UiLocale::EnUs),
-        "a  b"
-    );
+    assert_eq!(localize_ack_message("a\r\x1b\nb", UiLocale::EnUs), "a  b");
     assert_eq!(
         localize_ack_message("line1\r\n\x1b[31mline2", UiLocale::EnUs),
         "line1 [31mline2"
     );
     assert_eq!(
-        localize_ack_message("x\x1b]0;title\x07y\x1b]1;st\x1b\\z\u{009B}31m\u{009D}\0\x7f", UiLocale::EnUs),
+        localize_ack_message(
+            "x\x1b]0;title\x07y\x1b]1;st\x1b\\z\u{009B}31m\u{009D}\0\x7f",
+            UiLocale::EnUs
+        ),
         "x]0;titley]1;st\\z31m"
     );
     assert_eq!(
@@ -422,4 +424,28 @@ fn human_formatters_strip_ansi_controls_and_canonical_17_bidi_chars() {
         Duration::ZERO,
     );
     assert_eq!(err_zh, "守护进程返回错误（代码=内部错误): 已失败");
+}
+
+#[test]
+fn wallpaper_submission_distinguishes_acceptance_rejection_and_lost_reply() {
+    for (raw, zh, en) in [
+        (
+            "wallpaper_accepted",
+            "已接收壁纸选择",
+            "Wallpaper selection accepted",
+        ),
+        (
+            "wallpaper_rejected",
+            "无法载入所选壁纸",
+            "Could not load the selected wallpaper",
+        ),
+        (
+            "wallpaper_unconfirmed",
+            "无法确认壁纸是否切换",
+            "Could not confirm the wallpaper change",
+        ),
+    ] {
+        assert_eq!(localize_ack_message(raw, UiLocale::ZhCn), zh);
+        assert_eq!(localize_ack_message(raw, UiLocale::EnUs), en);
+    }
 }

@@ -3,6 +3,8 @@
 //! Spawns a local mock Unix-domain NDJSON `Stage` server inside a private temp directory so zero
 //! host GPU/Wayland/EGL resources or host `niridesk-stage` daemons are ever touched.
 
+mod default_handoff;
+
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -23,6 +25,7 @@ use super::super::state::{WallpaperDisplayPrefs, WallpaperStateFile};
 use super::{TempTestDir, make_test_item};
 
 struct MockStageServer {
+    backdrop: Arc<Mutex<default_handoff::Backdrop>>,
     recorded: Arc<Mutex<Vec<StageRequest>>>,
     events_tx: broadcast::Sender<StageEvent>,
     task: tokio::task::JoinHandle<()>,
@@ -42,6 +45,8 @@ impl MockStageServer {
         let recorded = Arc::new(Mutex::new(Vec::<StageRequest>::new()));
         let (events_tx, _) = broadcast::channel::<StageEvent>(16);
 
+        let backdrop = Arc::new(Mutex::new(default_handoff::Backdrop::default()));
+        let srv_backdrop = backdrop.clone();
         let rec_srv = Arc::clone(&recorded);
         let tx_srv = events_tx.clone();
         let sock_owned = sock_path.to_path_buf();
@@ -50,6 +55,7 @@ impl MockStageServer {
                 let Ok((stream, _)) = listener.accept().await else {
                     break;
                 };
+                let backdrop = srv_backdrop.clone();
                 let rec = Arc::clone(&rec_srv);
                 let tx = tx_srv.clone();
                 let mut rx = tx_srv.subscribe();
@@ -58,6 +64,7 @@ impl MockStageServer {
                     let (r, mut w) = stream.into_split();
                     let mut lines = BufReader::new(r).lines();
                     let mut subscribed = false;
+                    let mut ping_seen = false;
                     loop {
                         tokio::select! {
                             ev = rx.recv(), if subscribed => {
@@ -75,6 +82,8 @@ impl MockStageServer {
                                 };
                                 let req: StageRequest = serde_json::from_str(raw.trim()).unwrap();
                                 rec.lock().unwrap().push(req.clone());
+                                let (wallpaper_visible, active_wallpaper) =
+                                    backdrop.lock().unwrap().update(&req, &mut ping_seen);
                                 let resp = match req {
                                     StageRequest::Ping => StageResponse::Pong {
                                         pid: std::process::id(),
@@ -82,10 +91,10 @@ impl MockStageServer {
                                         bound_render_node: None,
                                         main_device_matches: true,
                                         swap_interval: 0,
-                                        active_wallpaper: None,
+                                        active_wallpaper,
                                         window_adjacent: false,
                                         adaptive_fade: 1.0,
-                                        wallpaper_visible: true,
+                                        wallpaper_visible,
                                         rail_visible: role == StageRole::Full,
                                         rail_style: "floating_islands".to_string(),
                                         dock_edge: "left".to_string(),
@@ -114,6 +123,8 @@ impl MockStageServer {
                                         }
                                     }
                                     StageRequest::ClearWallpaper
+                                    | StageRequest::RetireDefaultWallpaper
+                                    | StageRequest::RetireWallpaperImage{..}
                                     | StageRequest::SetDisplayPrefs { .. }
                                     | StageRequest::SetTheme { .. }
                                     | StageRequest::SetWindowAdjacent { .. }
@@ -152,6 +163,7 @@ impl MockStageServer {
         });
 
         Self {
+            backdrop,
             recorded,
             events_tx,
             task,
@@ -479,7 +491,7 @@ fn stage_full_role_keeps_rail_alive_across_clear_wallpaper_and_routes_rail_event
             target_px: 36,
         }));
 
-        // Load static PNG on Stage, then switch to unsupported SVG: must send ClearWallpaper
+        // Load static PNG on Stage, then switch to unsupported SVG: must retire the matching image
         // (NOT Shutdown) so `is_stage_rail_active()` remains true without flicker!
         let _ = ctrl
             .apply_wallpaper_for_output(&png_item, Some("OUT-1"), Some((1920, 1080)), None)
@@ -497,18 +509,18 @@ fn stage_full_role_keeps_rail_alive_across_clear_wallpaper_and_routes_rail_event
         assert!(!ctrl.is_using_stage());
         assert!(
             ctrl.is_stage_rail_active(),
-            "StageRole::Full rail must stay alive across ClearWallpaper transitions"
+            "StageRole::Full rail must stay alive across image transitions"
         );
         assert!(
             srv.requests()
                 .iter()
-                .any(|r| matches!(r, StageRequest::ClearWallpaper))
+                .any(|r| matches!(r, StageRequest::RetireWallpaperImage{path} if Path::new(path)==png))
         );
         assert!(
             !srv.requests()
                 .iter()
                 .any(|r| matches!(r, StageRequest::Shutdown)),
-            "ClearWallpaper transition must NOT shut down StageRole::Full"
+            "retiring a static image must keep the rail running"
         );
 
         // Even with wallpaper cleared, `set_stage_window_adjacent` & `set_stage_theme` still forward!

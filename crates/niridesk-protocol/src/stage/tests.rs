@@ -19,6 +19,10 @@ fn roundtrips_every_request_response_and_event_variant() {
             },
         },
         StageRequest::ClearWallpaper,
+        StageRequest::RetireDefaultWallpaper,
+        StageRequest::RetireWallpaperImage {
+            path: "/a.png".into(),
+        },
         StageRequest::SetDisplayPrefs {
             display: StageDisplayPrefs::default(),
         },
@@ -489,7 +493,12 @@ fn rail_state_sanitizes_control_order_and_custom_capsules() {
     );
     assert_eq!(clean.custom_capsules.len(), 3);
     assert!(clean.custom_capsules.iter().all(|c| c.id.len() <= 24));
-    assert!(clean.custom_capsules.iter().all(|c| c.text.chars().count() <= 16));
+    assert!(
+        clean
+            .custom_capsules
+            .iter()
+            .all(|c| c.text.chars().count() <= 16)
+    );
 }
 
 #[test]

@@ -18,10 +18,9 @@ use niridesk_protocol::stage::{StageDisplayPrefs, StageEvent, StageResponse, Sta
 use crate::ffi::image_io::load_static_image_rgba;
 use crate::rail::{rail_cross_thickness_px, rail_edge_margin_px};
 
-use super::super::RAIL_SHADOW_PAD_PX;
-use super::super::multi_output::safe_u32_size;
 use super::super::theme_resolve::resolve_stage_theme_request;
 use super::DaemonIpcCtx;
+use super::rail_and_overlays::update_rail_geometry;
 
 /// Grouped payload fields for `StageRequest::SetTheme`.
 pub(super) struct SetThemeParams {
@@ -63,6 +62,9 @@ pub(super) fn handle_load_wallpaper(
                 Ok(()) => {
                     *ctx.active_wallpaper = Some(path.clone());
                     *ctx.pending_color_field_path = Some(path.clone());
+                    if !*ctx.wallpaper_visible {
+                        ctx.session.state.outputs_changed = true;
+                    }
                     *ctx.wallpaper_visible = true;
                     *ctx.bg_dirty = true;
                     *ctx.rail_dirty = ctx.role == StageRole::Full;
@@ -96,15 +98,48 @@ pub(super) fn handle_load_wallpaper(
     Ok(())
 }
 
-/// Detach the `Layer::Background` buffer so an external video wallpaper daemon can take over.
+fn matches_background(
+    role: StageRole,
+    visible: bool,
+    source: Option<&str>,
+    expected: Option<&str>,
+) -> bool {
+    role == StageRole::Full
+        && visible
+        && source == expected
+        && expected.is_none_or(|path| !path.is_empty() && !path.contains('\0'))
+}
+
+/// Ping is a snapshot. A different client can load a picture on its own
+/// connection before this request arrives. Compare and retire in the same
+/// dispatch without polling or yielding, and never include a path in errors.
+pub(super) fn handle_retire(ctx: &mut DaemonIpcCtx<'_>, client_id: usize, expected: Option<&str>) {
+    if matches_background(
+        ctx.role,
+        *ctx.wallpaper_visible,
+        ctx.active_wallpaper.as_deref(),
+        expected,
+    ) {
+        handle_clear_wallpaper(ctx, client_id);
+    } else {
+        ctx.ipc_server.send_response(
+            client_id,
+            &StageResponse::Error {
+                message: "stage wallpaper ownership changed".into(),
+            },
+        );
+    }
+}
+
+/// Retire the background layers so an external renderer can take over.
 pub(super) fn handle_clear_wallpaper(ctx: &mut DaemonIpcCtx<'_>, client_id: usize) {
-    *ctx.wallpaper_visible = false;
+    if std::mem::take(ctx.wallpaper_visible) {
+        ctx.session.state.outputs_changed = true;
+    }
     *ctx.active_wallpaper = None;
     *ctx.pending_color_field_path = None;
     *ctx.bg_dirty = false;
-    ctx.session.bg_wl_surface.attach(None, 0, 0);
-    ctx.session.bg_wl_surface.commit();
-    *ctx.outputs_dirty = true;
+
     ctx.ipc_server.send_response(
         client_id,
         &StageResponse::Ok {
@@ -159,34 +194,12 @@ pub(super) fn handle_set_theme(
             if ctx.role == StageRole::Full {
                 let next_cross = rail_cross_thickness_px(ctx.theme, *ctx.active_edge);
                 let next_margin = rail_edge_margin_px(ctx.theme);
-                if (next_cross != prev_cross || next_margin != prev_margin)
-                    && let (Some(rail_layer), Some(rail_wl)) = (
-                        ctx.session.rail_layer_surface.as_ref(),
-                        ctx.session.rail_wl_surface.as_ref(),
-                    )
-                {
-                    let scene = ctx.rail_ctrl.rebuild_scene(
-                        ctx.theme,
-                        *ctx.active_edge,
-                        ctx.session.state.bg_logical_w,
-                        ctx.session.state.bg_logical_h,
-                        next_margin,
-                        RAIL_SHADOW_PAD_PX,
-                    );
-                    *ctx.layout = scene.geometry.clone();
-                    if ctx.active_edge.is_vertical() {
-                        rail_layer.set_size(safe_u32_size(ctx.layout.surface_width), 0);
-                    } else {
-                        rail_layer.set_size(0, safe_u32_size(ctx.layout.surface_height));
-                    }
-                    if ctx.rail_ctrl.rail_visible() {
-                        rail_layer.set_exclusive_zone(ctx.layout.exclusive_zone);
-                    }
-                    rail_wl.commit();
-                    ctx.session.state.layout = Some(ctx.layout.clone());
+                if next_cross != prev_cross || next_margin != prev_margin {
+                    update_rail_geometry(ctx);
+                } else {
+                    ctx.rail_ctrl.mark_dirty();
+                    *ctx.rail_dirty = true;
                 }
-                ctx.rail_ctrl.mark_dirty();
-                *ctx.rail_dirty = true;
             }
             if ctx.multi_output.has_secondary_surfaces() {
                 *ctx.outputs_dirty = true;
@@ -217,9 +230,6 @@ pub(super) fn handle_set_window_adjacent(
     *ctx.fade_settling = !ctx.adaptive_ctrl.is_settled();
     if ctx.role == StageRole::Full {
         *ctx.rail_dirty = true;
-        if ctx.multi_output.has_secondary_surfaces() {
-            *ctx.outputs_dirty = true;
-        }
     }
     ctx.ipc_server
         .send_response(client_id, &StageResponse::Ok { message: None });
@@ -228,4 +238,23 @@ pub(super) fn handle_set_window_adjacent(
             window_adjacent: *ctx.window_adjacent,
             adaptive_fade: ctx.adaptive_ctrl.fade_factor(),
         });
+}
+
+#[cfg(test)]
+mod handoff_tests {
+    use super::*;
+    #[test]
+    fn handoff_checks_current_source_in_the_dispatcher() {
+        let full = StageRole::Full;
+        let old = Some("/old.png");
+        let newer = Some("/new.png");
+        assert!(matches_background(full, true, None, None));
+        assert!(matches_background(full, true, old, old));
+        assert!(!matches_background(full, true, newer, None));
+        assert!(!matches_background(full, true, newer, old));
+        assert!(!matches_background(full, true, None, old));
+        assert!(!matches_background(full, false, None, None));
+        assert!(!matches_background(StageRole::Wallpaper, true, None, None));
+        assert!(!matches_background(full, true, Some(""), Some("")));
+    }
 }

@@ -192,7 +192,7 @@ pub(super) fn assert_toast_wallpaper_wireless_ipc_and_health(
             fallback_notice: None,
         },
     );
-    assert!(coord.borrow().wallpaper_external_active);
+    assert!(coord.borrow().wallpaper.renderer_active());
     coord.borrow_mut().wallpaper.suspend_for_external();
     assert!(!coord.borrow().wallpaper.window.is_visible());
     assert!(!coord.borrow().wallpaper.has_active_paintable());
@@ -211,7 +211,7 @@ pub(super) fn assert_toast_wallpaper_wireless_ipc_and_health(
             fallback_notice: None,
         },
     );
-    assert!(!coord.borrow().wallpaper_external_active);
+    assert!(!coord.borrow().wallpaper.renderer_active());
     assert!(coord.borrow().wallpaper.window.is_visible());
     assert!(coord.borrow().wallpaper.has_active_paintable());
     coord.borrow().wallpaper.window.set_visible(false);

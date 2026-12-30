@@ -5,6 +5,14 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Desktop background
+
+- On first sign-in the shell releases its fallback once Stage confirms that the default background is visible. If Stage exits, the shell restores its own background without interrupting a video wallpaper.
+- Switching from the default background to your first video or image now releases the old background layer while keeping the rail available.
+- Reject unavailable videos without losing the previous wallpaper when no preview exists. A wallpaper command waits for the worker to accept the selection and reports an unconfirmed result separately.
+- Pin the rail to a stable display by default. Each display now uses its own click targets, scale and frame callbacks. Reconnecting a monitor preserves the Stage session.
+- Keep a newer wallpaper when an earlier handoff arrives late. Silent audio no longer wakes the rail on a timer. Mixed-scale displays share cached labels without clearing the texture on each switch.
+
 ### Studio search
 
 - Find installed apps, login items, packages, services, processes and configuration files from Quick Jump in either language. Ctrl+F follows the active page.

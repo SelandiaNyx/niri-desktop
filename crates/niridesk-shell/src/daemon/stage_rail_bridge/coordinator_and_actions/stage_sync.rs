@@ -113,18 +113,14 @@ impl ShellCoordinator {
             .niri
             .focused_workspace()
             .and_then(|w| w.output.clone());
-        let primary = focused.clone().or_else(|| {
-            self.model
-                .niri
-                .workspaces
-                .iter()
-                .find_map(|w| w.output.clone())
-        });
         self.backend
             .send(BackendCommand::StageRequest(Box::new(
                 StageRequest::SetOutputPolicy {
                     policy: StageRailOutputPolicy::Primary,
-                    primary_output: primary,
+                    // Niri's focused workspace is not a primary-output
+                    // declaration. The default uses Stage's stable registry
+                    // selection until an explicit connector is selected.
+                    primary_output: None,
                     focused_output: focused,
                 },
             )));

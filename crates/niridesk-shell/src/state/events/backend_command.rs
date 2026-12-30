@@ -102,7 +102,11 @@ pub enum BackendCommand {
     },
 
     WallpaperCycleNext,
-    WallpaperApplyPath(String),
+    WallpaperApplyPath {
+        path: String,
+        request: u64,
+        reply: Option<tokio::sync::oneshot::Sender<bool>>,
+    },
     WallpaperReloadDisplay,
     StageSyncWindowAdjacent(bool),
     StageSyncTheme(Box<niridesk_ipc::stage::StageRequest>),

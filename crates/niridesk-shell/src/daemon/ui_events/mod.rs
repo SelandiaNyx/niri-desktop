@@ -157,6 +157,8 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
         | UiEvent::CycleWallpaper
         | UiEvent::SetWallpaper(_)
         | UiEvent::WallpaperReloadDisplay
+        | UiEvent::WallpaperVideoPlaying(_)
+        | UiEvent::WallpaperRequestFinished { .. }
         | UiEvent::WallpaperDisplayUpdated(_)
         | UiEvent::WallpaperBackdropUpdated { .. }
         | UiEvent::WallpaperColorFieldReady { .. }
@@ -236,6 +238,7 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
         | UiEvent::DesktopAppsUpdated(_)
         | UiEvent::MonitorsChanged
         | UiEvent::StageRailStateChanged { .. }
+        | UiEvent::StageDefaultBackdropReady
         | UiEvent::StageRailAction(_)
         | UiEvent::StageNeedTrayIcon { .. }
         | UiEvent::StageTooltipPush(_)

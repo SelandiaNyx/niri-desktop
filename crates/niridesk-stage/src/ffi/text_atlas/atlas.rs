@@ -155,6 +155,16 @@ impl TextAtlas {
         }
     }
 
+    /// A secondary output temporarily selects its own raster scale. Every
+    /// key already includes it. Sharing the bounded shelves avoids two
+    /// transparent 1 MiB uploads per draw on a mixed-DPI desktop. Keep
+    /// set_scale_120 for permanent, primary-display DPI changes.
+    pub(crate) fn with_draw_scale(&mut self, scale_120: u32, draw: impl FnOnce(&mut Self)) {
+        let previous = std::mem::replace(&mut self.scale_120, scale_120.max(60));
+        draw(self);
+        self.scale_120 = previous;
+    }
+
     /// Clear all packed shelf slots and queue a GPU texture clear on next upload.
     pub fn reset_storage(&mut self) {
         self.entries.clear();
@@ -186,6 +196,20 @@ impl TextAtlas {
         bold: bool,
         mono: bool,
         color_rgba: [u8; 4],
+    ) -> Option<TextAtlasEntry> {
+        self.resolve_label(text, logical_px, bold, mono, color_rgba, |_| {})
+    }
+
+    /// A full shelf invalidates all earlier UV coordinates. Renderers submit
+    /// queued sprites and pending uploads here, before storage is reused.
+    pub(crate) fn resolve_label(
+        &mut self,
+        text: &str,
+        logical_px: f32,
+        bold: bool,
+        mono: bool,
+        color_rgba: [u8; 4],
+        flush: impl FnOnce(&mut Self),
     ) -> Option<TextAtlasEntry> {
         let clean = sanitize_label_text(text);
         if clean.is_empty() {
@@ -224,7 +248,7 @@ impl TextAtlas {
         let (x, y) = match self.alloc_shelf(raster.width, raster.height) {
             Some(pos) => pos,
             None => {
-                // Atlas full: reset shelves cleanly and allocate fresh slot.
+                flush(self);
                 self.reset_storage();
                 self.alloc_shelf(raster.width, raster.height)?
             }

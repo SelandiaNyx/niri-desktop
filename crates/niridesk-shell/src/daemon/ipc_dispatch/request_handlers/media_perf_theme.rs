@@ -42,6 +42,10 @@ pub(super) fn handle_wallpaper_set(
             };
         }
     };
+    if !rc_coord.borrow().model.ephemeral {
+        // Production selection needs the correlated renderer reply.
+        return super::wallpaper::unconfirmed();
+    }
     handle_ui_event(rc_coord, UiEvent::SetWallpaper(clean_path));
     DaemonResponse::Ack {
         message: "wallpaper updated".to_string(),

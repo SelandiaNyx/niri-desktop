@@ -59,21 +59,27 @@ pub fn run_smoke_nested(opts: &SmokeNestedOptions) -> Result<StageSmokeReport, S
         .phys_size(layout.surface_width, layout.surface_height);
 
     let rail_wl_surface = session
-        .rail_wl_surface
-        .clone()
+        .primary
+        .rail
+        .as_ref()
+        .map(|r| r.surface.clone())
         .ok_or_else(|| "full stage session missing rail surface".to_string())?;
 
     // SAFETY: `bg_wl_surface` lives in `session` and outlives `bg_surface`.
     let bg_surface = unsafe {
         egl.create_window_surface(
-            session.bg_wl_surface.id().as_ptr().cast(),
+            session.primary.bg.surface.id().as_ptr().cast(),
             bg_phys_w,
             bg_phys_h,
         )?
     };
     // SAFETY: `rail_wl_surface` shares ownership with `session` and outlives `rail_surface`.
     let mut rail_surface = unsafe {
-        egl.create_window_surface(rail_wl_surface.id().as_ptr().cast(), rail_phys_w, rail_phys_h)?
+        egl.create_window_surface(
+            rail_wl_surface.id().as_ptr().cast(),
+            rail_phys_w,
+            rail_phys_h,
+        )?
     };
 
     egl.make_current(&rail_surface)?;
@@ -86,7 +92,7 @@ pub fn run_smoke_nested(opts: &SmokeNestedOptions) -> Result<StageSmokeReport, S
 
     // Render static background wallpaper surface once.
     egl.make_current(&bg_surface)?;
-    if let Some(vp) = session.bg_viewport.as_ref() {
+    if let Some(vp) = session.primary.bg.viewport.as_ref() {
         vp.set_destination(session.state.bg_logical_w, session.state.bg_logical_h);
     }
     pipeline.render_background_surface(bg_phys_w, bg_phys_h, &theme);
@@ -94,7 +100,12 @@ pub fn run_smoke_nested(opts: &SmokeNestedOptions) -> Result<StageSmokeReport, S
 
     // Switch back to the single tight-edge Rail surface (enforces `eglSwapInterval(0)`).
     egl.make_current(&rail_surface)?;
-    if let Some(vp) = session.rail_viewport.as_ref() {
+    if let Some(vp) = session
+        .primary
+        .rail
+        .as_ref()
+        .and_then(|r| r.viewport.as_ref())
+    {
         vp.set_destination(layout.surface_width, layout.surface_height);
     }
     let (mut blur_rect_count, mut input_rect_count) = apply_rail_regions(
@@ -102,7 +113,7 @@ pub fn run_smoke_nested(opts: &SmokeNestedOptions) -> Result<StageSmokeReport, S
         &session.compositor,
         &session.qh,
         &rail_wl_surface,
-        session.rail_blur_effect.as_ref(),
+        session.primary.rail.as_ref().and_then(|r| r.blur.as_ref()),
         &layout,
     );
 
@@ -149,7 +160,7 @@ pub fn run_smoke_nested(opts: &SmokeNestedOptions) -> Result<StageSmokeReport, S
                 &session.compositor,
                 &session.qh,
                 &rail_wl_surface,
-                session.rail_blur_effect.as_ref(),
+                session.primary.rail.as_ref().and_then(|r| r.blur.as_ref()),
                 &layout,
             );
             blur_rect_count = bc;
@@ -165,11 +176,16 @@ pub fn run_smoke_nested(opts: &SmokeNestedOptions) -> Result<StageSmokeReport, S
         if cur_rail_w != rail_surface.width() || cur_rail_h != rail_surface.height() {
             egl.resize_window_surface(&mut rail_surface, cur_rail_w, cur_rail_h);
         }
-        if let Some(vp) = session.rail_viewport.as_ref() {
+        if let Some(vp) = session
+            .primary
+            .rail
+            .as_ref()
+            .and_then(|r| r.viewport.as_ref())
+        {
             vp.set_destination(layout.surface_width, layout.surface_height);
         }
 
-        let cursor_xy = if session.state.pointer_on_rail {
+        let cursor_xy = if session.state.pointer_output.is_some() {
             [
                 if session.state.cursor_x.is_finite() {
                     session.state.cursor_x as f32
@@ -183,8 +199,8 @@ pub fn run_smoke_nested(opts: &SmokeNestedOptions) -> Result<StageSmokeReport, S
                 },
             ]
         } else {
-            let sweep = (frame_idx as f32 / opts.frames.max(1) as f32)
-                * layout.surface_height as f32;
+            let sweep =
+                (frame_idx as f32 / opts.frames.max(1) as f32) * layout.surface_height as f32;
             [layout.rail_width_px as f32 * 0.5, sweep]
         };
 
@@ -203,8 +219,16 @@ pub fn run_smoke_nested(opts: &SmokeNestedOptions) -> Result<StageSmokeReport, S
         // idle produces strictly 0 stray callbacks).
         let req_frame_cb = frame_idx + 1 < opts.frames;
         if req_frame_cb {
-            let _cb = rail_wl_surface.frame(&session.qh, SurfaceKind::Rail);
-            session.state.rail_frame_cb_pending = true;
+            let id = session
+                .state
+                .bound_output
+                .ok_or("smoke rail output was removed")?;
+            let view = session
+                .state
+                .rail_views
+                .get_mut(&id)
+                .ok_or("smoke rail was closed")?;
+            view.frame = Some(rail_wl_surface.frame(&session.qh, SurfaceKind::Rail).into());
             session.state.rail_frame_cb_ready = false;
         }
 
@@ -322,7 +346,7 @@ fn drain_pending_events(
     pipeline: &mut StageGpuPipeline,
 ) -> Result<(), String> {
     let drain_deadline = Instant::now() + Duration::from_millis(250);
-    while (session.state.presentation_pending > 0 || session.state.rail_frame_cb_pending)
+    while (session.state.presentation_pending > 0 || session.state.any_frame_pending())
         && Instant::now() < drain_deadline
     {
         pipeline.step_async_color_field(0.016, false);

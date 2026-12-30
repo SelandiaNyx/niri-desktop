@@ -26,13 +26,11 @@ impl WallpaperBackendController {
         let target_paused = self.screen_locked
             || self.state.manual_paused
             || !self.state.auto_pause_reasons.is_empty();
-        self.state.paused = target_paused;
         let finite_playback = self.state.playlist.is_finite_playback();
         let engine_prefs = self.state.engine.clone();
         let audio_prefs = self.state.audio.clone();
 
         let effective_mute = self.effective_muted_for_live_display();
-        self.effective_muted = effective_mute;
 
         let active_state = self
             .wallpaperd
@@ -52,7 +50,10 @@ impl WallpaperBackendController {
         let pid = active_state.pid;
 
         // Tear down any prior renderer ONLY AFTER `niridesk-wallpaperd` Load succeeds (zero black flash).
+        self.state.paused = target_paused;
+        self.effective_muted = effective_mute;
         self.wallpaperd.set_active(active_state);
+        self.stage.retire_default_for_replacement().await;
         self.stage.clear_wallpaper_or_shutdown(false).await;
         self.record_selection(item.canonical_key.clone(), "live", preview.as_deref());
 
@@ -126,7 +127,7 @@ impl WallpaperBackendController {
                         }
                     }
                 }
-                self.stop_external_renderer().await;
+                self.handoff_to_gtk().await;
                 self.record_selection(
                     item.media_path.to_string_lossy().into_owned(),
                     "preview",
@@ -178,23 +179,29 @@ impl WallpaperBackendController {
                 .await
             {
                 Ok(action) => return Ok(action),
-                Err(err) => {
-                    tracing::warn!(
-                        ?err,
-                        "niridesk-wallpaperd failed; falling back cleanly to static preview backdrop"
-                    );
+                Err(_) => {
+                    // Renderer errors may contain paths or protocol input.
+                    tracing::warn!("video load failed");
                 }
             }
         }
 
-        self.stop_external_renderer().await;
+        // Without an actual preview there is no successor. Leave the
+        // current layer and persisted selection alone, even if either
+        // service has changed owners during the failed request.
+        if preview.is_none() {
+            return Err(WallpaperError::Io(std::io::Error::other(
+                "video unavailable and no fallback preview was found",
+            )));
+        }
+
+        self.handoff_to_gtk().await;
         self.record_selection(item.canonical_key.clone(), "preview", preview.as_deref());
         Ok(WallpaperRenderAction::FallbackPreview {
             preview_path: preview,
             missing_backend: "niridesk-wallpaperd".to_string(),
-            status_zh: "未检测到 niridesk-wallpaperd，已自动回退至高清静态预览图".to_string(),
-            status_en: "niridesk-wallpaperd is unavailable; displaying static preview backdrop"
-                .to_string(),
+            status_zh: "无法播放视频，已切换到静态预览图。".to_string(),
+            status_en: "Could not play the video. Showing the still preview.".to_string(),
             install_hint_command: String::new(),
         })
     }
@@ -204,7 +211,7 @@ impl WallpaperBackendController {
         item: &WallpaperItem,
         preview: Option<PathBuf>,
     ) -> Result<WallpaperRenderAction, WallpaperError> {
-        self.stop_external_renderer().await;
+        self.handoff_to_gtk().await;
         self.record_selection(item.canonical_key.clone(), "preview", preview.as_deref());
         if let Some(preview_img) = preview.filter(|p| p.is_file()) {
             return Ok(WallpaperRenderAction::NativeGtkCrossfade {
@@ -219,6 +226,13 @@ impl WallpaperBackendController {
                 .to_string(),
             install_hint_command: String::new(),
         })
+    }
+
+    /// GTK can always seed a procedural fallback, even if a preview image
+    /// later fails to decode. A plain renderer stop has no such recipient.
+    async fn handoff_to_gtk(&mut self) {
+        self.stage.retire_default_for_replacement().await;
+        self.stop_external_renderer().await;
     }
 
     /// Push updated display scaling, alignment, zoom, background color, audio, speed, and

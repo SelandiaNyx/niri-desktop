@@ -41,7 +41,14 @@ pub(super) fn decode_wallpaper_texture_bounded(path: &Path) -> Option<gdk4::Text
     gdk4::Texture::from_bytes(&glib::Bytes::from_owned(bytes)).ok()
 }
 
+mod ownership;
+
+use ownership::BackdropOwner;
+
 pub struct WallpaperSurface {
+    owner: BackdropOwner,
+    request_id: u64,
+    announce_request: Option<bool>,
     pub window: gtk4::ApplicationWindow,
     pub(super) stack: gtk4::Stack,
     pub(super) pic_a: gtk4::Picture,
@@ -105,6 +112,9 @@ impl WallpaperSurface {
 
         let initial_display = model.wallpaper_display.clone();
         let mut surface = Self {
+            owner: BackdropOwner::Gtk,
+            request_id: 0,
+            announce_request: None,
             window,
             stack,
             pic_a,
@@ -116,7 +126,11 @@ impl WallpaperSurface {
             last_path: None,
             using_procedural: Rc::new(Cell::new(true)),
         };
-        surface.apply_wallpaper(model.snapshot.wallpaper_path.as_deref(), &model.theme, false);
+        surface.apply_wallpaper(
+            model.snapshot.wallpaper_path.as_deref(),
+            &model.theme,
+            false,
+        );
         surface
     }
 
@@ -126,10 +140,6 @@ impl WallpaperSurface {
             "NiriDesk 壁纸背景层",
             "NiriDesk Wallpaper Backdrop",
         )));
-    }
-
-    pub fn is_using_procedural(&self) -> bool {
-        self.using_procedural.get()
     }
 
     pub fn has_active_paintable(&self) -> bool {

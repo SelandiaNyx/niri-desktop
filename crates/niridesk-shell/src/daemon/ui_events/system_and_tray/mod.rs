@@ -62,6 +62,8 @@ pub(super) fn handle_system_and_tray_event(
         ev @ (UiEvent::CycleWallpaper
         | UiEvent::SetWallpaper(_)
         | UiEvent::WallpaperReloadDisplay
+        | UiEvent::WallpaperVideoPlaying(_)
+        | UiEvent::WallpaperRequestFinished { .. }
         | UiEvent::WallpaperDisplayUpdated(_)
         | UiEvent::WallpaperBackdropUpdated { .. }
         | UiEvent::WallpaperColorFieldReady { .. }) => {

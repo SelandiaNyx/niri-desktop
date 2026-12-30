@@ -64,35 +64,128 @@ impl StageClient {
         &self,
         req: &StageRequest,
     ) -> Result<StageResponse, WallpaperError> {
+        let line = self.request_line(req, None).await?;
+        Ok(serde_json::from_str(line.trim())?)
+    }
+
+    /// Retain the wire line for callers that need to distinguish omitted
+    /// compatibility fields from a positive reply. Use the same framing
+    /// and deadline for both ordinary requests and read-only checks.
+    async fn request_line(
+        &self,
+        req: &StageRequest,
+        expected_pid: Option<u32>,
+    ) -> Result<String, WallpaperError> {
+        self.within_deadline(async {
+            let mut channel = StageChannel::connect(&self.socket, expected_pid).await?;
+            channel.exchange(req).await
+        })
+        .await
+    }
+
+    async fn within_deadline<T>(
+        &self,
+        fut: impl std::future::Future<Output = Result<T, WallpaperError>>,
+    ) -> Result<T, WallpaperError> {
         let timeout = self.timeout;
-        let sock = self.socket.clone();
-        let fut = async {
-            let stream = UnixStream::connect(&sock).await?;
-            let (read_half, mut write_half) = stream.into_split();
-            let mut reader = BufReader::new(read_half);
-            write_stage_request(&mut write_half, req).await?;
-            let Some(line) = read_bounded_line(&mut reader, MAX_STAGE_IPC_LINE_BYTES).await?
-            else {
-                return Err(WallpaperError::Io(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "niridesk-stage closed IPC connection without replying",
-                )));
-            };
-            let resp = serde_json::from_str::<StageResponse>(line.trim())?;
-            Ok(resp)
+        tokio::time::timeout(timeout, fut).await.map_err(|_| {
+            WallpaperError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "niridesk-stage IPC request timed out after {}ms at {}",
+                    timeout.as_millis(),
+                    self.socket.display()
+                ),
+            ))
+        })?
+    }
+
+    /// Confirm that the attached Full Stage has its default background
+    /// visible. An active optical rail alone is insufficient. Clearing a
+    /// background for video leaves the rail alive, and older replies can
+    /// omit visibility entirely. This never loads, clears or starts Stage.
+    pub async fn confirms_default_backdrop(
+        &self,
+        expected_pid: u32,
+    ) -> Result<bool, WallpaperError> {
+        let line = self
+            .request_line(&StageRequest::Ping, Some(expected_pid))
+            .await?;
+        Self::explicit_default(&line, expected_pid)
+    }
+
+    fn explicit_default(line: &str, expected_pid: u32) -> Result<bool, WallpaperError> {
+        // Unlike StageResponse's backwards-compatible defaults, these fields
+        // are both mandatory. Unit accepts only an explicit JSON null, so
+        // a filename is never retained in a handoff or error message.
+        #[derive(serde::Deserialize)]
+        struct ExplicitDefault {
+            wallpaper_visible: bool,
+            #[serde(rename = "active_wallpaper")]
+            _empty: (),
+        }
+
+        if !line.ends_with('\n')
+            || !matches!(
+                serde_json::from_str::<ExplicitDefault>(line),
+                Ok(ExplicitDefault {
+                    wallpaper_visible: true,
+                    ..
+                })
+            )
+        {
+            return Ok(false);
+        }
+        Ok(matches!(
+            serde_json::from_str::<StageResponse>(line)?,
+            StageResponse::Pong {
+                pid,
+                role: StageRole::Full,
+                active_wallpaper: None,
+                wallpaper_visible: true,
+                ..
+            } if pid == expected_pid
+        ))
+    }
+
+    /// The replacement is ready. Check and clear on the same authenticated
+    /// connection, under a single deadline. An old or hidden Stage, or one
+    /// displaying an untracked user image, must never receive a write.
+    pub(super) async fn retire_default(&self, pid: u32) -> Result<(), WallpaperError> {
+        self.within_deadline(async {
+            let mut channel = StageChannel::connect(&self.socket, Some(pid)).await?;
+            let reply = channel.exchange(&StageRequest::Ping).await?;
+            if !Self::explicit_default(&reply, pid)? {
+                return Ok(());
+            }
+            // Never fall back to unconditional ClearWallpaper if the daemon
+            // is older or another peer loaded an image after this Ping.
+            let reply = channel
+                .exchange(&StageRequest::RetireDefaultWallpaper)
+                .await?;
+            match serde_json::from_str::<StageResponse>(&reply)? {
+                StageResponse::Ok { .. } => Ok(()),
+                _ => Err(WallpaperError::Io(io::Error::other(
+                    "stage refused background handoff",
+                ))),
+            }
+        })
+        .await
+    }
+
+    /// A tracked image belongs to the Stage process which accepted Load.
+    /// On a socket rebind or a newer selection, leave the new owner intact.
+    pub(super) async fn retire_image(&self, pid: u32, path: &Path) -> Result<(), WallpaperError> {
+        let request = StageRequest::RetireWallpaperImage {
+            path: path.to_string_lossy().into_owned(),
         };
-        tokio::time::timeout(timeout, fut)
-            .await
-            .map_err(|_| {
-                WallpaperError::Io(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!(
-                        "niridesk-stage IPC request timed out after {}ms at {}",
-                        timeout.as_millis(),
-                        self.socket.display()
-                    ),
-                ))
-            })?
+        let line = self.request_line(&request, Some(pid)).await?;
+        match serde_json::from_str::<StageResponse>(&line)? {
+            StageResponse::Ok { .. } => Ok(()),
+            _ => Err(WallpaperError::Io(io::Error::other(
+                "stage refused image handoff",
+            ))),
+        }
     }
 
     /// Probe liveness and return `(pid, role)`.
@@ -179,7 +272,10 @@ impl StageClient {
     }
 
     /// Update wallpaper scaling, alignment, zoom, backdrop color, and blur preference live.
-    pub async fn set_display_prefs(&self, display: StageDisplayPrefs) -> Result<(), WallpaperError> {
+    pub async fn set_display_prefs(
+        &self,
+        display: StageDisplayPrefs,
+    ) -> Result<(), WallpaperError> {
         let req = StageRequest::SetDisplayPrefs {
             display: display.sanitized(),
         };
@@ -266,8 +362,7 @@ impl StageClient {
             let (read_half, mut write_half) = stream.into_split();
             let mut reader = BufReader::new(read_half);
             write_stage_request(&mut write_half, &StageRequest::Subscribe).await?;
-            let Some(line) = read_bounded_line(&mut reader, MAX_STAGE_IPC_LINE_BYTES).await?
-            else {
+            let Some(line) = read_bounded_line(&mut reader, MAX_STAGE_IPC_LINE_BYTES).await? else {
                 return Err(WallpaperError::Io(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "niridesk-stage closed IPC connection before Subscribed ack",
@@ -287,17 +382,59 @@ impl StageClient {
                 ))),
             }
         };
-        tokio::time::timeout(timeout, fut)
-            .await
-            .map_err(|_| {
-                WallpaperError::Io(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!(
-                        "niridesk-stage Subscribe timed out after {}ms at {}",
-                        timeout.as_millis(),
-                        self.socket.display()
-                    ),
-                ))
-            })?
+        tokio::time::timeout(timeout, fut).await.map_err(|_| {
+            WallpaperError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "niridesk-stage Subscribe timed out after {}ms at {}",
+                    timeout.as_millis(),
+                    self.socket.display()
+                ),
+            ))
+        })?
+    }
+}
+
+struct StageChannel {
+    reader: BufReader<OwnedReadHalf>,
+    writer: OwnedWriteHalf,
+}
+
+impl StageChannel {
+    async fn connect(socket: &Path, expected_pid: Option<u32>) -> Result<Self, WallpaperError> {
+        let stream = UnixStream::connect(socket).await?;
+        if let Some(pid) = expected_pid {
+            // A socket at the same name could have been rebound between
+            // the rail handshake and a decision to retire GTK's only
+            // fallback. Check the connected endpoint before sending.
+            let peer = stream.peer_cred()?;
+            if pid <= 1
+                || peer.uid() != crate::fs_safe::effective_uid()
+                || peer.pid().and_then(|id| u32::try_from(id).ok()) != Some(pid)
+            {
+                return Err(WallpaperError::Io(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "stage peer changed after rail attachment",
+                )));
+            }
+        }
+
+        let (read, writer) = stream.into_split();
+        Ok(Self {
+            reader: BufReader::new(read),
+            writer,
+        })
+    }
+
+    async fn exchange(&mut self, req: &StageRequest) -> Result<String, WallpaperError> {
+        write_stage_request(&mut self.writer, req).await?;
+        let Some(line) = read_bounded_line(&mut self.reader, MAX_STAGE_IPC_LINE_BYTES).await?
+        else {
+            return Err(WallpaperError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "niridesk-stage closed IPC connection without replying",
+            )));
+        };
+        Ok(line)
     }
 }

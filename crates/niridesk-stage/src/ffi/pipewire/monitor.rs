@@ -23,9 +23,10 @@ use super::abi::{
     pw_buffer, pw_stream_events, spa_dict, spa_dict_item, spa_pod,
 };
 use super::dsp::{
-    FFT_BAND_COUNT, FFT_WINDOW_LEN, SilenceGate, SpscAudioRing, compute_fft32_bands,
+    FFT_BAND_COUNT, FFT_WINDOW_LEN, SILENCE_TIMEOUT, SilenceGate, compute_fft32_bands,
     drain_ring_into_window,
 };
+use super::inbox::AudioInbox;
 
 /// Required passive monitor properties sent to PipeWire.
 ///
@@ -97,7 +98,7 @@ impl PwVtable {
 }
 
 struct CallbackState {
-    ring: SpscAudioRing,
+    inbox: AudioInbox,
     channels: AtomicU32,
     planar: AtomicBool,
     stream: AtomicPtr<c_void>,
@@ -159,7 +160,7 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
     }
     // SAFETY: Non-null `pw_buf` returned by PipeWire.
     let spa_buf = unsafe { (*pw_buf).buffer };
-    if !spa_buf.is_null() {
+    if state.inbox.enabled() && !spa_buf.is_null() {
         // SAFETY: Non-null `spa_buf` owned until `pw_stream_queue_buffer`.
         let (n_datas, datas) = unsafe { ((*spa_buf).n_datas as usize, (*spa_buf).datas) };
         if n_datas > 0 && !datas.is_null() {
@@ -217,7 +218,7 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
                     for dst in mono_stack[..frames].iter_mut() {
                         *dst *= inv;
                     }
-                    state.ring.push(&mono_stack[..frames]);
+                    state.inbox.publish(&mono_stack[..frames]);
                 }
             } else {
                 // SAFETY: `n_datas > 0` checked above.
@@ -246,7 +247,7 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
                         }
                         *dst = sum * inv_ch;
                     }
-                    state.ring.push(&mono_stack[..frames]);
+                    state.inbox.publish(&mono_stack[..frames]);
                 }
             }
         }
@@ -273,6 +274,7 @@ unsafe impl Send for PipewireMonitor {}
 impl PipewireMonitor {
     /// Attempt to start a passive PipeWire monitor stream using `dlopen("libpipewire-0.3.so.0")`.
     pub fn try_start() -> Result<Self, String> {
+        let inbox = AudioInbox::new().map_err(|err| format!("audio wakeup unavailable: {err}"))?;
         let vtable = PwVtable::load()?;
         // SAFETY: `pw_init(NULL, NULL)` is ref-counted and safe in PipeWire 0.3.
         unsafe {
@@ -281,7 +283,8 @@ impl PipewireMonitor {
 
         let loop_name = c"niridesk-stage-fft-loop";
         // SAFETY: Valid NUL-terminated loop name and NULL props dict.
-        let thread_loop = unsafe { (vtable.pw_thread_loop_new)(loop_name.as_ptr(), std::ptr::null()) };
+        let thread_loop =
+            unsafe { (vtable.pw_thread_loop_new)(loop_name.as_ptr(), std::ptr::null()) };
         if thread_loop.is_null() {
             return Err("pw_thread_loop_new returned null".to_string());
         }
@@ -322,7 +325,7 @@ impl PipewireMonitor {
         }
 
         let mut callback_state = Box::new(CallbackState {
-            ring: SpscAudioRing::new(),
+            inbox,
             channels: AtomicU32::new(2),
             planar: AtomicBool::new(false),
             stream: AtomicPtr::new(std::ptr::null_mut()),
@@ -360,7 +363,8 @@ impl PipewireMonitor {
 
         let pod = build_f32le_enum_format_pod();
         let mut params = [&pod.pod as *const spa_pod];
-        let flags = PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_RT_PROCESS;
+        let flags =
+            PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_RT_PROCESS;
         // SAFETY: `pod` is 8-byte aligned and remains live for `pw_stream_connect`.
         let rc = unsafe {
             (vtable.pw_stream_connect)(
@@ -404,11 +408,34 @@ impl PipewireMonitor {
         })
     }
 
+    /// Hidden or reduced-motion rails consume no FFT input. Flush old
+    /// samples when enabling too, in case one callback was still in flight.
+    pub(crate) fn set_visualization_enabled(&mut self, enabled: bool) {
+        if self.callback_state.inbox.set_enabled(enabled) {
+            let _ =
+                drain_ring_into_window(&self.callback_state.inbox.ring, &mut self.rolling_window);
+            self.rolling_window.fill(0.0);
+            self.last_bands.fill(0.0);
+            self.silence_gate = SilenceGate::default();
+        }
+    }
+
+    pub(crate) fn prepare_poll(&self, frame_pending: bool) -> Option<std::os::fd::BorrowedFd<'_>> {
+        self.callback_state.inbox.prepare_poll(frame_pending)
+    }
+
     /// Drain new samples from the lock-free ring and return the current 32 FFT bands.
     ///
     /// Returns zeros and skips FFT math once [`SilenceGate`] pauses after 500 ms of silence.
     pub fn poll_fft32(&mut self, elapsed: Duration) -> [f32; FFT_BAND_COUNT] {
-        let peak = drain_ring_into_window(&self.callback_state.ring, &mut self.rolling_window);
+        if !self.callback_state.inbox.enabled() {
+            return [0.0; FFT_BAND_COUNT];
+        }
+        if elapsed >= SILENCE_TIMEOUT {
+            self.rolling_window.fill(0.0);
+        }
+        let peak =
+            drain_ring_into_window(&self.callback_state.inbox.ring, &mut self.rolling_window);
         if !self.silence_gate.update(peak, elapsed) {
             self.last_bands = [0.0; FFT_BAND_COUNT];
             return self.last_bands;

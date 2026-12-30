@@ -337,7 +337,23 @@ pub(super) fn handle_backend_update_event(
             rc_coord.borrow_mut().handle_monitors_changed();
         }
         UiEvent::StageRailStateChanged { active } => {
-            rc_coord.borrow_mut().handle_stage_rail_lifecycle(active);
+            let mut coord = rc_coord.borrow_mut();
+            coord.handle_stage_rail_lifecycle(active);
+            if !active {
+                let ShellCoordinator {
+                    wallpaper, model, ..
+                } = &mut *coord;
+                wallpaper.resume_after_stage(&model.theme);
+            }
+        }
+        UiEvent::StageDefaultBackdropReady => {
+            let mut coord = rc_coord.borrow_mut();
+            if coord.stage_rail_active {
+                let ShellCoordinator {
+                    wallpaper, model, ..
+                } = &mut *coord;
+                wallpaper.yield_default_to_stage(model);
+            }
         }
         UiEvent::StageRailAction(action) => {
             handle_stage_rail_action(rc_coord, action);

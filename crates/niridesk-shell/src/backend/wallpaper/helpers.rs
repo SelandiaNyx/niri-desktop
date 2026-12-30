@@ -191,13 +191,20 @@ pub(in crate::backend) fn dispatch_wallpaper_render_action(
             });
         }
         WallpaperRenderAction::NativeWallpaperd {
-            backdrop_fallback, ..
+            video_path,
+            backdrop_fallback,
+            ..
         } => {
             let _ = ui_tx.send(UiEvent::WallpaperBackdropUpdated {
                 image_path: backdrop_fallback,
                 external_active: true,
                 fallback_notice: None,
             });
+            // A preview is presentation-only. Publish the real media path
+            // once the renderer has acknowledged the request.
+            let _ = ui_tx.send(UiEvent::WallpaperVideoPlaying(
+                video_path.to_string_lossy().into_owned(),
+            ));
         }
         WallpaperRenderAction::FallbackPreview {
             preview_path,
@@ -222,6 +229,29 @@ mod tests {
     use niridesk_sys::{WallpaperKind, WallpaperLibrarySnapshot, WallpaperStateFile};
 
     use super::{resolve_wallpaper_item_for_path, resolve_wallpaper_item_from_disk};
+
+    #[test]
+    fn accepted_video_publishes_preview_and_confirmed_media_separately() {
+        use super::{UiEvent, WallpaperRenderAction, dispatch_wallpaper_render_action};
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        dispatch_wallpaper_render_action(
+            WallpaperRenderAction::NativeWallpaperd {
+                pid: 12,
+                video_path: "accepted.mp4".into(),
+                backdrop_fallback: Some("preview.png".into()),
+            },
+            &tx,
+        );
+        assert!(
+            matches!(rx.try_recv(), Ok(UiEvent::WallpaperBackdropUpdated {
+            image_path: Some(p), external_active: true, fallback_notice: None
+        }) if p == std::path::Path::new("preview.png"))
+        );
+        assert!(matches!(
+            rx.try_recv(), Ok(UiEvent::WallpaperVideoPlaying(p)) if p == "accepted.mp4"
+        ));
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     fn resolve_wallpaper_item_from_disk_handles_missing_video_image_and_library_hit() {

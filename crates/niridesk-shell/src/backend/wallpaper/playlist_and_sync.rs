@@ -92,20 +92,38 @@ impl WallpaperWorker {
         }
     }
 
-    pub(in crate::backend) async fn apply_path(&mut self, path: &str, env: &WallpaperEnv<'_>) {
+    pub(in crate::backend) async fn apply_path(
+        &mut self,
+        path: &str,
+        request: u64,
+        env: &WallpaperEnv<'_>,
+    ) -> bool {
         if self.ephemeral {
-            return;
+            return false;
         }
         sync_wp_controller_prefs_from_disk_if_changed(
             &mut self.controller,
             &mut self.last_wp_mtime,
         )
         .await;
+        self.submit_choice(path, request, env).await
+    }
+
+    // Keep disk preferences separate. Only the worker that resolves and
+    // submits the selected item knows whether publication is appropriate.
+    async fn submit_choice(&mut self, path: &str, request: u64, env: &WallpaperEnv<'_>) -> bool {
         let (item_opt, assets_dir) = self.resolve_item_and_assets(path).await;
-        if let Some(item) = item_opt {
-            self.apply_item_and_sync(&item, assets_dir.as_deref(), env, true)
-                .await;
-        }
+        let success = match item_opt {
+            Some(item) => {
+                self.apply_item_and_sync(&item, assets_dir.as_deref(), env, true)
+                    .await
+            }
+            None => false,
+        };
+        let _ = self
+            .ui_tx
+            .send(UiEvent::WallpaperRequestFinished { request, success });
+        success
     }
 
     pub(in crate::backend) async fn reload_display(&mut self, env: &WallpaperEnv<'_>) {
@@ -253,14 +271,25 @@ impl WallpaperWorker {
         env: &WallpaperEnv<'_>,
         record_playlist_step: bool,
     ) -> bool {
-        if record_playlist_step {
-            self.controller.note_playlist_step(current_unix_ms());
+        // A cached choice or playlist entry may belong to a removed
+        // volume. Refuse it before a GTK fallback can replace the current
+        // background with an empty preview.
+        if matches!(
+            item.kind,
+            niridesk_sys::WallpaperKind::Image | niridesk_sys::WallpaperKind::Video
+        ) {
+            let path = item.media_path.clone();
+            if !tokio::task::spawn_blocking(move || path.is_file())
+                .await
+                .unwrap_or(false)
+            {
+                return false;
+            }
         }
         let eff_disp = self.controller.state().effective_display_for_output(
             Some(&item.canonical_key),
             env.primary_output.as_deref(),
         );
-        let _ = self.ui_tx.send(UiEvent::WallpaperDisplayUpdated(eff_disp));
         if let Ok(act) = self
             .controller
             .apply_wallpaper_for_output(
@@ -271,6 +300,12 @@ impl WallpaperWorker {
             )
             .await
         {
+            // A failed path or rejected load must leave the previous
+            // display preferences and playback schedule intact.
+            if record_playlist_step {
+                self.controller.note_playlist_step(current_unix_ms());
+            }
+            let _ = self.ui_tx.send(UiEvent::WallpaperDisplayUpdated(eff_disp));
             dispatch_wallpaper_render_action(act, &self.ui_tx);
             let _ = self
                 .controller
@@ -321,7 +356,7 @@ mod tests {
         let env = test_env(&audio, &snap);
 
         worker.cycle_next(&env).await;
-        worker.apply_path("/does/not/matter.png", &env).await;
+        worker.apply_path("/does/not/matter.png", 1, &env).await;
         worker.reload_display(&env).await;
         worker.sync_on_outputs_changed(true, &env).await;
         worker.sync_on_niri_live(true, &env).await;
@@ -329,6 +364,36 @@ mod tests {
         worker.sync_on_perf_applied(&env).await;
         worker.shutdown().await;
 
+        assert!(ui_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn unavailable_choice_emits_only_its_reply_without_touching_the_display() {
+        let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+        let mut worker = WallpaperWorker::start(true, &ui_tx);
+        let audio = AudioController::new(false);
+        let snap = AudioSnapshot::default();
+        let env = test_env(&audio, &snap);
+        let dir = niridesk_sys::fs_safe::sockets::SocketWorkspace::new().unwrap();
+        let missing = dir.path().join("detached-volume.mp4");
+        // Simulate a stale cached item without using desktop preferences.
+        std::fs::write(&missing, b"sample").unwrap();
+        let item = super::super::helpers::resolve_wallpaper_item_from_disk(
+            missing.to_str().unwrap(),
+            worker.controller.state(),
+        )
+        .unwrap();
+        let key = item.canonical_key.clone();
+        worker.library.write().await.items.push(item);
+        std::fs::remove_file(missing).unwrap();
+        assert!(!worker.submit_choice(&key, 73, &env).await);
+        assert!(matches!(
+            ui_rx.try_recv(),
+            Ok(crate::state::UiEvent::WallpaperRequestFinished {
+                request: 73,
+                success: false
+            })
+        ));
         assert!(ui_rx.try_recv().is_err());
     }
 

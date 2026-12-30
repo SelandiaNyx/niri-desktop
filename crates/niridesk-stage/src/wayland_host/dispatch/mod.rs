@@ -9,6 +9,8 @@
 //! - **Explicitly does NOT touch**: EGL setup, IPC server polling, or `/proc/self` smoke metrics.
 //! - **Isolation**: Zero-GTK / Zero-`tokio`.
 
+mod logical_outputs;
+mod rail_views;
 mod registry_output;
 mod state;
 mod surfaces_and_input;

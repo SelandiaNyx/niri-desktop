@@ -130,7 +130,6 @@ pub struct ShellCoordinator {
     pub island_hover_close_timer: Option<glib::SourceId>,
     pub island_rail_progress_timer: Option<glib::SourceId>,
     pub procedural_wallpaper_dirty: bool,
-    pub wallpaper_external_active: bool,
     /// Monotonic generation guard for background static wallpaper color extraction (prevents stale
     /// worker results from overwriting newer wallpaper selections during rapid switching).
     pub wallpaper_color_gen: u64,

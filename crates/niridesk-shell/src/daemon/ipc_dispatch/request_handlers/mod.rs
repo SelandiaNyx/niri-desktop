@@ -23,6 +23,7 @@ mod casts;
 mod clock_cast_workspace;
 mod media_perf_theme;
 mod surfaces_and_shell;
+mod wallpaper;
 
 #[cfg(test)]
 mod tests;
@@ -62,7 +63,8 @@ pub(in crate::daemon) fn handle_ipc_call(
     request: DaemonRequest,
     reply: &mut Option<oneshot::Sender<DaemonResponse>>,
 ) -> Option<DaemonResponse> {
-    if super::desktop_modes::defer(rc, &request, reply) || casts::deferred(rc, &request, reply) {
+    if super::desktop_modes::defer(rc, &request, reply) || casts::deferred(rc, &request, reply)
+        || wallpaper::defer(rc, &request, reply) {
         return None;
     }
     if request == DaemonRequest::reload_theme_simple(None, None) && !rc.borrow().model.ephemeral {

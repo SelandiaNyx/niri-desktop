@@ -2,9 +2,10 @@
 //! NDJSON IPC, `niridesk-stage` delegation, Workshop preview fallback, and curated playlist scheduling.
 //!
 //! - **What this file owns**: Shared isolated temp-dir RAII fixture, Tokio runtime builder, and
-//!   synthetic `WallpaperItem` builders reused across `tests/{playlist_and_scenes,stage_e2e,wallpaperd_e2e}.rs`.
+//!   synthetic `WallpaperItem` builders reused across `tests/{default_stage,playlist_and_scenes,stage_e2e,wallpaperd_e2e}.rs`.
 //! - **Explicitly does NOT own**: Production wallpaper logic or host-dependent side effects.
 
+mod default_stage;
 mod playlist_and_scenes;
 mod stage_e2e;
 mod wallpaperd_e2e;

@@ -4,9 +4,7 @@
 use niridesk_wayland::official::wp_fractional_scale_v1::wp_fractional_scale_v1::{
     self, WpFractionalScaleV1,
 };
-use niridesk_wayland::wlr::zwlr_layer_shell_v1::zwlr_layer_surface_v1::{
-    self, ZwlrLayerSurfaceV1,
-};
+use niridesk_wayland::wlr::zwlr_layer_shell_v1::zwlr_layer_surface_v1::{self, ZwlrLayerSurfaceV1};
 use wayland_client::protocol::{wl_callback, wl_pointer, wl_seat};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
 
@@ -38,10 +36,8 @@ impl Dispatch<wl_seat::WlSeat, ()> for StageWaylandState {
                 if ptr.version() >= 3 {
                     ptr.release();
                 }
-                if state.pointer_on_rail {
-                    state.pointer_on_rail = false;
-                    state.needs_redraw = true;
-                }
+                state.leave_rail();
+                state.clear_pointer_queue();
             }
         }
     }
@@ -63,25 +59,17 @@ impl Dispatch<wl_pointer::WlPointer, ()> for StageWaylandState {
                 surface_y,
                 ..
             } => {
-                if state
-                    .rail_surface_id
-                    .as_ref()
-                    .is_some_and(|id| *id == surface.id())
-                {
-                    state.pointer_on_rail = true;
-                    state.pointer_enters = state.pointer_enters.saturating_add(1);
-                    state.record_pointer_position(surface_x, surface_y);
-                    state.needs_redraw = true;
+                if let Some(reg) = state.rail_output(&surface.id()) {
+                    state.enter_rail(reg, surface_x, surface_y);
+                } else {
+                    state.leave_rail();
                 }
             }
             wl_pointer::Event::Leave { surface, .. } => {
-                if state
-                    .rail_surface_id
-                    .as_ref()
-                    .is_some_and(|id| *id == surface.id())
+                if state.pointer_output.is_some()
+                    && state.rail_output(&surface.id()) == state.pointer_output
                 {
-                    state.pointer_on_rail = false;
-                    state.needs_redraw = true;
+                    state.leave_rail();
                 }
             }
             wl_pointer::Event::Motion {
@@ -89,7 +77,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for StageWaylandState {
                 surface_y,
                 ..
             } => {
-                if state.pointer_on_rail && state.record_pointer_position(surface_x, surface_y) {
+                if state.pointer_output.is_some()
+                    && state.record_pointer_position(surface_x, surface_y)
+                {
                     state.needs_redraw = true;
                 }
             }
@@ -98,14 +88,21 @@ impl Dispatch<wl_pointer::WlPointer, ()> for StageWaylandState {
                 state: btn_state,
                 ..
             } => {
-                if state.pointer_on_rail
+                if state.pointer_output.is_some()
                     && matches!(btn_state, WEnum::Value(wl_pointer::ButtonState::Pressed))
                 {
                     if matches!(button, BTN_LEFT | BTN_RIGHT | BTN_MIDDLE) {
                         state.push_pointer_button(button, state.cursor_x, state.cursor_y);
                     }
                     if button == BTN_LEFT
-                        && let Some(layout) = state.layout.as_ref()
+                        && let Some(layout) = state
+                            .rail_scene(state.pointer_output)
+                            .map(|scene| &scene.geometry)
+                            .or_else(|| {
+                                (state.pointer_output == state.bound_output)
+                                    .then_some(state.layout.as_ref())
+                                    .flatten()
+                            })
                     {
                         match layout.hit_test(state.cursor_x, state.cursor_y) {
                             PointerHitResult::Pill(_) => {
@@ -124,7 +121,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for StageWaylandState {
                 }
             }
             wl_pointer::Event::Axis { axis, value, .. }
-                if state.pointer_on_rail
+                if state.pointer_output.is_some()
                     && matches!(axis, WEnum::Value(wl_pointer::Axis::VerticalScroll)) =>
             {
                 state.push_pointer_scroll(value, state.cursor_x, state.cursor_y);
@@ -143,6 +140,12 @@ impl Dispatch<ZwlrLayerSurfaceV1, SurfaceKind> for StageWaylandState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        // The object can have pending events from a batch dispatched before
+        // the renderer retired the corresponding role. Never acknowledge or
+        // apply that configure to a freshly promoted surface.
+        if !layer_surface.is_alive() {
+            return;
+        }
         match event {
             zwlr_layer_surface_v1::Event::Configure {
                 serial,
@@ -162,21 +165,26 @@ impl Dispatch<ZwlrLayerSurfaceV1, SurfaceKind> for StageWaylandState {
                         } else {
                             state.bg_logical_h
                         };
-                        if new_w != state.bg_logical_w || new_h != state.bg_logical_h {
+                        if !state.bg_configured
+                            || new_w != state.bg_logical_w
+                            || new_h != state.bg_logical_h
+                        {
                             state.bg_needs_redraw = true;
+                        }
+                        if let Some(reg) = state.bound_output
+                            && width > 0
+                            && height > 0
+                        {
+                            state.output_manager.configure_background(reg, new_w, new_h);
                         }
                         state.bg_logical_w = new_w;
                         state.bg_logical_h = new_h;
                         state.bg_configured = true;
                     }
                     SurfaceKind::Rail => {
-                        if width > 0 {
-                            state.rail_logical_w = clamp_logical_dim(width);
+                        if let Some(reg) = state.bound_output {
+                            state.configure_rail(reg, width, height);
                         }
-                        if height > 0 {
-                            state.rail_logical_h = clamp_logical_dim(height);
-                        }
-                        state.rail_configured = true;
                     }
                     SurfaceKind::Osd => {
                         if width > 0 {
@@ -191,30 +199,32 @@ impl Dispatch<ZwlrLayerSurfaceV1, SurfaceKind> for StageWaylandState {
                         state.tooltip_configured = true;
                     }
                     SurfaceKind::SecondaryBg(reg) => {
-                        if width > 0 && height > 0 {
+                        let first = state.secondary_bg_configured.insert(*reg, true) != Some(true);
+                        let changed = if width > 0 && height > 0 {
+                            let size = (clamp_logical_dim(width), clamp_logical_dim(height));
                             state
-                                .secondary_bg_sizes
-                                .insert(*reg, (clamp_logical_dim(width), clamp_logical_dim(height)));
-                        }
-                        state.secondary_bg_configured.insert(*reg, true);
-                        state.outputs_changed = true;
+                                .output_manager
+                                .configure_background(*reg, size.0, size.1);
+                            state.secondary_bg_sizes.insert(*reg, size) != Some(size)
+                        } else {
+                            false
+                        };
+                        state.outputs_changed |= first || changed;
                     }
-                    SurfaceKind::SecondaryRail(reg) => {
-                        if width > 0 && height > 0 {
-                            state
-                                .secondary_rail_sizes
-                                .insert(*reg, (clamp_logical_dim(width), clamp_logical_dim(height)));
-                        }
-                        state.secondary_rail_configured.insert(*reg, true);
-                        state.outputs_changed = true;
-                    }
+                    SurfaceKind::SecondaryRail(reg) => state.configure_rail(*reg, width, height),
                 }
             }
             zwlr_layer_surface_v1::Event::Closed => match kind {
-                SurfaceKind::Background => state.bg_closed = true,
+                SurfaceKind::Background => {
+                    state.bg_closed = true;
+                    state.outputs_changed = true;
+                }
                 SurfaceKind::Rail => {
                     state.rail_closed = true;
-                    state.pointer_on_rail = false;
+                    state.outputs_changed = true;
+                    if let Some(reg) = state.bound_output {
+                        state.forget_rail_input(reg);
+                    }
                 }
                 SurfaceKind::Osd => state.osd_closed = true,
                 SurfaceKind::Tooltip => state.tooltip_closed = true,
@@ -224,7 +234,6 @@ impl Dispatch<ZwlrLayerSurfaceV1, SurfaceKind> for StageWaylandState {
                     state.outputs_changed = true;
                 }
                 SurfaceKind::SecondaryRail(reg) => {
-                    state.secondary_rail_configured.insert(*reg, false);
                     state.secondary_rail_closed.insert(*reg);
                     state.outputs_changed = true;
                 }
@@ -237,18 +246,24 @@ impl Dispatch<ZwlrLayerSurfaceV1, SurfaceKind> for StageWaylandState {
 impl Dispatch<WpFractionalScaleV1, ScaleTarget> for StageWaylandState {
     fn event(
         state: &mut Self,
-        _: &WpFractionalScaleV1,
+        source: &WpFractionalScaleV1,
         event: wp_fractional_scale_v1::Event,
         target: &ScaleTarget,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event
+            && source.is_alive()
             && scale > 0
         {
             let scale = clamp_fractional_scale_120(scale);
             match *target {
                 ScaleTarget::Primary => {
+                    if let Some(reg) = state.bound_output
+                        && state.output_manager.get(reg).is_some()
+                    {
+                        state.output_manager.update_fractional_scale(reg, scale);
+                    }
                     if scale != state.fractional_scale_120 {
                         state.fractional_scale_120 = scale;
                         state.scale_changed = true;
@@ -263,7 +278,9 @@ impl Dispatch<WpFractionalScaleV1, ScaleTarget> for StageWaylandState {
                     state.tooltip_scale_120 = scale;
                 }
                 ScaleTarget::Secondary(reg) => {
-                    if state.output_manager.update_fractional_scale(reg, scale) {
+                    if state.output_manager.get(reg).is_some()
+                        && state.output_manager.update_fractional_scale(reg, scale)
+                    {
                         state.outputs_changed = true;
                     }
                 }
@@ -275,7 +292,7 @@ impl Dispatch<WpFractionalScaleV1, ScaleTarget> for StageWaylandState {
 impl Dispatch<wl_callback::WlCallback, SurfaceKind> for StageWaylandState {
     fn event(
         state: &mut Self,
-        _: &wl_callback::WlCallback,
+        callback: &wl_callback::WlCallback,
         event: wl_callback::Event,
         kind: &SurfaceKind,
         _: &Connection,
@@ -291,17 +308,12 @@ impl Dispatch<wl_callback::WlCallback, SurfaceKind> for StageWaylandState {
                     state.bg_frame_cb_ready = true;
                 }
                 SurfaceKind::Rail => {
-                    if state.in_idle_phase {
-                        state.stray_frame_cbs = state.stray_frame_cbs.saturating_add(1);
+                    if let Some(reg) = state.bound_output {
+                        state.finish_frame(reg, callback);
                     }
-                    state.rail_frame_cb = None;
-                    state.rail_frame_cb_pending = false;
-                    state.rail_frame_cb_ready = true;
                 }
-                SurfaceKind::Osd
-                | SurfaceKind::Tooltip
-                | SurfaceKind::SecondaryBg(_)
-                | SurfaceKind::SecondaryRail(_) => {}
+                SurfaceKind::SecondaryRail(reg) => state.finish_frame(*reg, callback),
+                SurfaceKind::Osd | SurfaceKind::Tooltip | SurfaceKind::SecondaryBg(_) => {}
             }
         }
     }

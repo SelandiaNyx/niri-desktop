@@ -54,7 +54,7 @@ impl ShellCoordinator {
             ] {
                 sync_window_monitor(win, target_mon.as_ref());
             }
-            if !self.wallpaper_external_active {
+            if !self.wallpaper.renderer_active() {
                 if !self.wallpaper.window.is_visible() {
                     self.wallpaper.window.set_visible(true);
                 }

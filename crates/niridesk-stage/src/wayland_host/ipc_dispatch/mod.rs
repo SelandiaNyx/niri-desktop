@@ -51,7 +51,6 @@ pub(super) struct DaemonIpcCtx<'a> {
     pub(super) active_wallpaper: &'a mut Option<String>,
     pub(super) pending_color_field_path: &'a mut Option<String>,
     pub(super) wallpaper_visible: &'a mut bool,
-    pub(super) rail_hidden_committed: &'a mut bool,
     pub(super) window_adjacent: &'a mut bool,
     pub(super) adaptive_ctrl: &'a mut AdaptiveRefractionController,
     pub(super) fade_settling: &'a mut bool,
@@ -78,20 +77,42 @@ pub(super) fn dispatch_ipc_request(
             wallpaper_theme::handle_load_wallpaper(ctx, client_id, path, display)?;
         }
         StageRequest::ClearWallpaper => wallpaper_theme::handle_clear_wallpaper(ctx, client_id),
+        StageRequest::RetireDefaultWallpaper => {
+            wallpaper_theme::handle_retire(ctx, client_id, None)
+        }
+        StageRequest::RetireWallpaperImage { path } => {
+            wallpaper_theme::handle_retire(ctx, client_id, Some(&path))
+        }
         StageRequest::SetDisplayPrefs { display } => {
             wallpaper_theme::handle_set_display_prefs(ctx, client_id, display);
         }
         StageRequest::SetTheme {
-            preset_id, dark, eye_care, corner_profile, reduced_motion,
-            opacity_override, optical_frost_ring, dynamic_seed_hex,
-            dynamic_variant, hue_nudge_deg, chroma_scale,
+            preset_id,
+            dark,
+            eye_care,
+            corner_profile,
+            reduced_motion,
+            opacity_override,
+            optical_frost_ring,
+            dynamic_seed_hex,
+            dynamic_variant,
+            hue_nudge_deg,
+            chroma_scale,
         } => wallpaper_theme::handle_set_theme(
             ctx,
             client_id,
             SetThemeParams {
-                preset_id, dark, eye_care, corner_profile, reduced_motion,
-                opacity_override, optical_frost_ring, dynamic_seed_hex,
-                dynamic_variant, hue_nudge_deg, chroma_scale,
+                preset_id,
+                dark,
+                eye_care,
+                corner_profile,
+                reduced_motion,
+                opacity_override,
+                optical_frost_ring,
+                dynamic_seed_hex,
+                dynamic_variant,
+                hue_nudge_deg,
+                chroma_scale,
             },
         ),
         StageRequest::SetWindowAdjacent { adjacent } => {
@@ -103,8 +124,15 @@ pub(super) fn dispatch_ipc_request(
         StageRequest::SyncRailState { state } => {
             rail_and_overlays::handle_sync_rail_state(ctx, client_id, state);
         }
-        StageRequest::UploadTrayIcon { icon_hash, width, height, rgba_b64 } => {
-            rail_and_overlays::handle_upload_tray_icon(ctx, client_id, icon_hash, width, height, rgba_b64);
+        StageRequest::UploadTrayIcon {
+            icon_hash,
+            width,
+            height,
+            rgba_b64,
+        } => {
+            rail_and_overlays::handle_upload_tray_icon(
+                ctx, client_id, icon_hash, width, height, rgba_b64,
+            );
         }
         StageRequest::ShowOsd { state } => {
             rail_and_overlays::handle_show_osd(ctx, client_id, &state);
@@ -114,8 +142,18 @@ pub(super) fn dispatch_ipc_request(
             rail_and_overlays::handle_show_tooltip(ctx, client_id, &state);
         }
         StageRequest::HideTooltip => rail_and_overlays::handle_hide_tooltip(ctx, client_id),
-        StageRequest::SetOutputPolicy { policy, primary_output, focused_output } => {
-            session_control::handle_set_output_policy(ctx, client_id, policy, primary_output, focused_output);
+        StageRequest::SetOutputPolicy {
+            policy,
+            primary_output,
+            focused_output,
+        } => {
+            session_control::handle_set_output_policy(
+                ctx,
+                client_id,
+                policy,
+                primary_output,
+                focused_output,
+            );
         }
         StageRequest::Shutdown => session_control::handle_shutdown(ctx, client_id),
     }

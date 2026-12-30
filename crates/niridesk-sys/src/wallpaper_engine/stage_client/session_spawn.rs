@@ -228,7 +228,8 @@ impl StageSession {
                         }
                         rail_event_notify.notify_one();
                     }
-                    StageEvent::WallpaperLoaded { .. } | StageEvent::AdaptiveFadeChanged { .. } => {}
+                    StageEvent::WallpaperLoaded { .. } | StageEvent::AdaptiveFadeChanged { .. } => {
+                    }
                 }
             }
         }));
@@ -277,18 +278,43 @@ impl StageSession {
         Ok(pid)
     }
 
+    /// A loaded Stage image has its own handoff below. The initial
+    /// procedural texture has no active image record. Retire it only for a
+    /// replacement, never for a generic stop, availability check or exit.
+    pub(crate) async fn retire_default_for_replacement(&self) {
+        if self.enabled
+            && self.rail_running
+            && self.active_role == Some(StageRole::Full)
+            && self.active.is_none()
+            && let Some(pid) = self.rail_pid
+            && self
+                .client()
+                .with_timeout(Duration::from_millis(450))
+                .retire_default(pid)
+                .await
+                .is_err()
+        {
+            // Do not retry against a different peer or launch a replacement
+            // Stage. The selected renderer is already the user's fallback.
+            tracing::warn!("could not verify the default stage background handoff");
+        }
+    }
+
     /// Clear ONLY Stage's wallpaper surface when `StageRole::Full` hosts the live optical rail
     /// (preserving the rail seamlessly across `Static -> Video` or `Static -> SVG` switches), or
     /// fall back to full daemon shutdown when running in legacy `--role wallpaper` mode.
     pub(crate) async fn clear_wallpaper_or_shutdown(&mut self, include_external_active: bool) {
         if self.rail_running {
-            let had_wallpaper = self.active.take().is_some();
-            if self.enabled && had_wallpaper {
-                let _ = self
+            if let Some(active) = self.active.take()
+                && self.enabled
+                && self
                     .client()
                     .with_timeout(Duration::from_millis(450))
-                    .clear_wallpaper()
-                    .await;
+                    .retire_image(active.pid, &active.image_path)
+                    .await
+                    .is_err()
+            {
+                tracing::warn!("could not verify the stage image handoff");
             }
             return;
         }
