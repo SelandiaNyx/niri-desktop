@@ -12,6 +12,7 @@ mod greeter;
 mod hardware;
 mod install;
 mod live;
+mod printing;
 mod profile;
 mod services;
 #[cfg(test)]
@@ -64,6 +65,9 @@ fn run(args: &[String]) -> io::Result<()> {
         .is_some_and(|v| v == niridesk_config::firewall::VERSION)
     {
         return services::firewall::apply(args, actor);
+    }
+    if args.first().is_some_and(|v| v == niridesk_config::cups::VERSION) {
+        return printing::apply(args, actor);
     }
     if args.first().is_some_and(|v| v == "coredump-v1") {
         return coredump::remove(args, actor);
@@ -133,6 +137,7 @@ fn main() -> ExitCode {
             && niridesk_config::charge::Request::parse(&[]).is_none()
             && niridesk_config::profile::Request::parse(&[]).is_none()
             && coredump::token(&[]).is_none()
+            && niridesk_config::cups::Request::parse(&[]).is_none()
             && niridesk_config::greeter::Request::parse(&[]).is_none()
             && niridesk_config::services::Request::parse(&[]).is_none()
             && niridesk_config::firewall::Request::parse(&[]).is_none()

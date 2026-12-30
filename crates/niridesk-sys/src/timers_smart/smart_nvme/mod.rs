@@ -13,8 +13,11 @@
 //!   directory symlinks resolve properly while rejecting FIFOs, devices, and oversized inputs.
 
 mod sanitize;
+mod selected;
 mod smartctl_lsblk;
 mod sysfs_probe;
+#[cfg(test)]
+pub(super) use sysfs_probe::details as fixture_details;
 
 #[cfg(test)]
 mod tests;
@@ -22,9 +25,9 @@ mod tests;
 use serde::{Deserialize, Serialize};
 
 pub use sanitize::is_physical_block_device_name;
+pub use selected::{DriveQuery, DriveQueryError, probe_block_devices_health};
 pub use smartctl_lsblk::{
     LsblkDiskMeta, SmartCtlParsed, parse_lsblk_disks_json, parse_smartctl_json,
-    probe_block_devices_health,
 };
 pub use sysfs_probe::probe_block_devices_sysfs_in;
 
@@ -42,6 +45,8 @@ pub enum DriveMediaKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SmartHealthStatus {
+    NotChecked,
+    Incomplete,
     Healthy,
     Warning,
     Failed,
@@ -79,4 +84,7 @@ pub struct BlockDeviceHealthInfo {
 pub struct BlockHealthReport {
     pub smartctl_installed: bool,
     pub devices: Vec<BlockDeviceHealthInfo>,
+    // Selection authority exists only for a live, in-process snapshot.
+    #[serde(skip)]
+    targets: std::collections::BTreeMap<String, DriveQuery>,
 }

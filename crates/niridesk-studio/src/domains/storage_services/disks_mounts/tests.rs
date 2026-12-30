@@ -45,7 +45,9 @@ const ALL_MEDIA_KINDS: [DriveMediaKind; 4] = [
     DriveMediaKind::Unknown,
 ];
 
-const ALL_SMART_STATUSES: [SmartHealthStatus; 6] = [
+const ALL_SMART_STATUSES: [SmartHealthStatus; 8] = [
+    SmartHealthStatus::NotChecked,
+    SmartHealthStatus::Incomplete,
     SmartHealthStatus::Healthy,
     SmartHealthStatus::Warning,
     SmartHealthStatus::Failed,
@@ -111,8 +113,8 @@ fn storage_cache_and_smart_fstab_copy_pass_single_language_audit() {
             ),
             tr(
                 loc,
-                "只读核查物理磁盘型号、容量、NVMe 温度损耗与 SMART 健康状态，并对照检查 /etc/fstab 静态挂载配置。",
-                "Inspect physical drive models, capacities, NVMe thermals, and unprivileged SMART health alongside read-only /etc/fstab mount entries.",
+                "默认仅列出磁盘和挂载记录。选择一块磁盘并确认后，才会读取温度和健康状态。",
+                "Lists drives and mounts. Select a drive and confirm to read its temperature and health.",
             ),
             tr(
                 loc,
@@ -224,7 +226,7 @@ fn drive_media_badge_returns_exact_distinct_labels_per_locale() {
     assert_eq!(drive_media_badge(DriveMediaKind::NvmeSsd, UiLocale::ZhCn), "NVMe SSD");
     assert_eq!(
         drive_media_badge(DriveMediaKind::SataOrVirtualSsd, UiLocale::ZhCn),
-        "SATA SSD"
+        "非旋转介质"
     );
     assert_eq!(drive_media_badge(DriveMediaKind::Hdd, UiLocale::ZhCn), "机械硬盘 HDD");
     assert_eq!(drive_media_badge(DriveMediaKind::Unknown, UiLocale::ZhCn), "未知介质");
@@ -232,7 +234,7 @@ fn drive_media_badge_returns_exact_distinct_labels_per_locale() {
     assert_eq!(drive_media_badge(DriveMediaKind::NvmeSsd, UiLocale::EnUs), "NVMe SSD");
     assert_eq!(
         drive_media_badge(DriveMediaKind::SataOrVirtualSsd, UiLocale::EnUs),
-        "SATA SSD"
+        "Non-rotating"
     );
     assert_eq!(drive_media_badge(DriveMediaKind::Hdd, UiLocale::EnUs), "HDD");
     assert_eq!(drive_media_badge(DriveMediaKind::Unknown, UiLocale::EnUs), "Unknown");
@@ -256,7 +258,9 @@ fn drive_media_badge_returns_exact_distinct_labels_per_locale() {
 
 #[test]
 fn smart_status_badge_spec_maps_severity_and_distinct_pure_copy() {
-    let expectations: [SmartBadgeExpect; 6] = [
+    let expectations: [SmartBadgeExpect; 8] = [
+        (SmartHealthStatus::NotChecked, |k| matches!(k, BadgeKind::Neutral)),
+        (SmartHealthStatus::Incomplete, |k| matches!(k, BadgeKind::Warn)),
         (SmartHealthStatus::Healthy, |k| matches!(k, BadgeKind::Ok)),
         (SmartHealthStatus::Warning, |k| matches!(k, BadgeKind::Warn)),
         (SmartHealthStatus::Failed, |k| matches!(k, BadgeKind::Err)),
@@ -528,6 +532,17 @@ fn smart_report_summary_badge_kind_follows_worst_drive_health() {
             mk_dev(SmartHealthStatus::Healthy),
             mk_dev(SmartHealthStatus::PermissionRequired),
         ]),
+        BadgeKind::Neutral
+    );
+    assert_eq!(
+        smart_report_summary_badge_kind(&[
+            mk_dev(SmartHealthStatus::Healthy),
+            mk_dev(SmartHealthStatus::NotChecked),
+        ]),
+        BadgeKind::Neutral
+    );
+    assert_eq!(
+        smart_report_summary_badge_kind(&[mk_dev(SmartHealthStatus::Healthy)]),
         BadgeKind::Ok
     );
     assert_eq!(

@@ -1,7 +1,7 @@
 //! `lsblk` & `smartctl` JSON parsers and strictly read-only bounded `smartctl` subprocess probing.
 //!
 //! - **Owns**: `LsblkDiskMeta`, `SmartCtlParsed`, `parse_lsblk_disks_json`, `parse_smartctl_json`,
-//!   and `probe_block_devices_health`.
+//!   and a single validated SMART invocation for `selected::DriveQuery`.
 //! - **Does NOT own**: Sysfs block enumeration (`sysfs_probe.rs`) or privilege elevation (this
 //!   module NEVER invokes `sudo` or `pkexec`).
 //! - **Safety & degradation boundaries**:
@@ -16,16 +16,16 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::cmd_env::{SessionEnvScope, sanitized_tokio_command};
+use crate::cmd_env::{SessionEnvScope, sanitized_system_command};
 use crate::polkit::run_command_output_bounded_async;
-use crate::timers_smart::{SUBPROCESS_PROBE_TIMEOUT, command_in_path};
+use crate::timers_smart::{SUBPROCESS_PROBE_TIMEOUT, block_identity::BlockIdentity};
 
 use super::sanitize::{
     MAX_DETAIL_CHARS, MAX_MODEL_CHARS, MAX_SERIAL_CHARS, MAX_TRANSPORT_CHARS,
     is_physical_block_device_name, is_valid_block_dev_path, sanitize_single_line,
 };
-use super::sysfs_probe::{MAX_BLOCK_ENTRIES, probe_block_devices_sysfs_in};
-use super::{BlockHealthReport, SmartHealthStatus};
+
+use super::SmartHealthStatus;
 
 const MAX_LSBLK_JSON_BYTES: usize = 2 * 1024 * 1024;
 const MAX_LSBLK_ENTRIES: usize = 256;
@@ -168,7 +168,9 @@ pub fn parse_smartctl_json(raw: &str) -> SmartCtlParsed {
         return empty_smartctl_parsed(SmartHealthStatus::PermissionRequired, detail);
     }
 
-    let passed = root.pointer("/smart_status/passed").and_then(Value::as_bool);
+    let passed = root
+        .pointer("/smart_status/passed")
+        .and_then(Value::as_bool);
     let temp_c = root
         .pointer("/temperature/current")
         .and_then(Value::as_f64)
@@ -204,7 +206,10 @@ pub fn parse_smartctl_json(raw: &str) -> SmartCtlParsed {
     {
         for attr in table.iter().take(MAX_ATA_ATTRS) {
             let id = attr.get("id").and_then(Value::as_u64).unwrap_or(0);
-            let raw_val = attr.pointer("/raw/value").and_then(Value::as_u64).unwrap_or(0);
+            let raw_val = attr
+                .pointer("/raw/value")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
             match id {
                 9 => ata_poh = Some(raw_val),
                 5 | 197 | 198 => {
@@ -235,6 +240,11 @@ pub fn parse_smartctl_json(raw: &str) -> SmartCtlParsed {
         None => SmartHealthStatus::Unsupported,
     };
 
+    let status = apply_exit(
+        status,
+        root.pointer("/smartctl/exit_status")
+            .and_then(Value::as_i64),
+    );
     SmartCtlParsed {
         status,
         temp_c,
@@ -246,17 +256,69 @@ pub fn parse_smartctl_json(raw: &str) -> SmartCtlParsed {
     }
 }
 
-pub(super) async fn probe_single_smartctl_readonly(dev_path: &str) -> SmartCtlParsed {
-    if !is_valid_block_dev_path(dev_path) {
-        return empty_smartctl_parsed(SmartHealthStatus::Unsupported, None);
-    }
-
-    // Strictly read-only unprivileged invocation: never auto-invoke `sudo` or `pkexec`.
-    let Ok(mut cmd) = sanitized_tokio_command("smartctl", SessionEnvScope::Minimal) else {
-        return empty_smartctl_parsed(SmartHealthStatus::Unsupported, None);
+/// The smartctl exit status is a bit mask. A positive health field is
+/// insufficient when the command also reports a partial read, a failing
+/// disk or prior device errors. Treat unknown exits as incomplete.
+fn apply_exit(status: SmartHealthStatus, code: Option<i64>) -> SmartHealthStatus {
+    use SmartHealthStatus::*;
+    let Some(code) = code else {
+        return status;
     };
-    cmd.args(["-j", "-H", "-A", "--", dev_path]);
+    if !(0..=255).contains(&code) {
+        return Incomplete;
+    }
+    if code & 8 != 0 || status == Failed {
+        Failed
+    } else if status == PermissionRequired {
+        PermissionRequired
+    } else if code & 0xf0 != 0 || status == Warning {
+        Warning
+    } else if code & 7 != 0 {
+        Incomplete
+    } else {
+        status
+    }
+}
 
+fn classify(stdout: &[u8], stderr: &[u8], exit: Option<i32>) -> SmartCtlParsed {
+    let mut result = std::str::from_utf8(stdout)
+        .ok()
+        .map(parse_smartctl_json)
+        .unwrap_or_else(|| empty_smartctl_parsed(SmartHealthStatus::Incomplete, None));
+    let lower = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    if lower.contains("permission denied") || lower.contains("operation not permitted") {
+        result.status = SmartHealthStatus::PermissionRequired;
+    }
+    result.status = apply_exit(result.status, Some(i64::from(exit.unwrap_or(-1))));
+    // Diagnostics may include private device identifiers. Return only
+    // values and classifications that the UI can present in its locale.
+    result.detail = None;
+    result
+}
+
+pub(super) async fn probe_single_smartctl_readonly(
+    dev_path: &str,
+    identity: Option<&BlockIdentity>,
+) -> SmartCtlParsed {
+    use SmartHealthStatus::*;
+    let Some(identity) = identity.filter(|pin| pin.matches_disk_path(dev_path)) else {
+        return empty_smartctl_parsed(Unsupported, None);
+    };
+    if !is_valid_block_dev_path(dev_path) || dev_path.starts_with("/dev/mmcblk") {
+        return empty_smartctl_parsed(Unsupported, None);
+    }
+    // Ignore PATH shims and binaries with extra file capabilities. The
+    // caller only approved a local read, never automatic elevation.
+    let Ok(mut cmd) = sanitized_system_command("smartctl", SessionEnvScope::Minimal) else {
+        return empty_smartctl_parsed(ToolUnavailable, None);
+    };
+    if !crate::polkit::trusted_executable(Path::new(cmd.as_std().get_program())) {
+        return empty_smartctl_parsed(ToolUnavailable, None);
+    }
+    cmd.args(["-j", "-H", "-A", "--", dev_path]);
+    if !identity.current() {
+        return empty_smartctl_parsed(Incomplete, None);
+    }
     let Ok(out) = run_command_output_bounded_async(
         cmd,
         SUBPROCESS_PROBE_TIMEOUT,
@@ -265,67 +327,33 @@ pub(super) async fn probe_single_smartctl_readonly(dev_path: &str) -> SmartCtlPa
     )
     .await
     else {
-        return empty_smartctl_parsed(SmartHealthStatus::Unsupported, None);
+        return empty_smartctl_parsed(Incomplete, None);
     };
-
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    if stdout.trim_start().starts_with('{') {
-        return parse_smartctl_json(&stdout);
-    }
-
-    let stderr = sanitize_single_line(&String::from_utf8_lossy(&out.stderr), MAX_DETAIL_CHARS);
-    let lower = stderr
-        .as_deref()
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    let status = if lower.contains("permission denied") || lower.contains("operation not permitted") {
-        SmartHealthStatus::PermissionRequired
-    } else {
-        SmartHealthStatus::Unsupported
-    };
-    empty_smartctl_parsed(status, stderr)
+    classify(&out.stdout, &out.stderr, out.status.code())
 }
 
-/// Probe all physical block devices (`/sys/block/{nvme*,sd*,vd*}`) with pure-sysfs
-/// metadata discovery and unprivileged `smartctl -j -H -A` checks (zero `lsblk` spawns; NEVER runs
-/// `sudo`/`pkexec`).
-pub async fn probe_block_devices_health() -> BlockHealthReport {
-    let smartctl_installed = command_in_path("smartctl");
-
-    let mut devices = tokio::task::spawn_blocking(|| {
-        probe_block_devices_sysfs_in(Path::new("/sys/block"), Path::new("/sys/class/nvme"))
-    })
-    .await
-    .unwrap_or_default();
-
-    if smartctl_installed && !devices.is_empty() {
-        let count = devices.len().min(MAX_BLOCK_ENTRIES);
-        let mut handles = Vec::with_capacity(count);
-        for dev in devices.iter().take(count) {
-            let path = dev.dev_path.clone();
-            handles.push(tokio::spawn(async move {
-                probe_single_smartctl_readonly(&path).await
-            }));
+#[cfg(test)]
+mod result_tests {
+    use super::*;
+    #[test]
+    fn a_partial_or_failing_exit_never_gets_a_green_badge_or_raw_diagnostics() {
+        use SmartHealthStatus::*;
+        let healthy = br#"{"smart_status":{"passed":true}}"#;
+        for (code, expected) in [
+            (Some(0), Healthy),
+            (Some(4), Incomplete),
+            (Some(8), Failed),
+            (Some(16), Warning),
+            (Some(128), Warning),
+            (None, Incomplete),
+        ] {
+            assert_eq!(classify(healthy, b"", code).status, expected);
         }
-        for (idx, handle) in handles.into_iter().enumerate() {
-            if let Ok(parsed) = handle.await
-                && let Some(dev) = devices.get_mut(idx)
-            {
-                dev.smart_status = parsed.status;
-                if dev.temp_c.is_none() {
-                    dev.temp_c = parsed.temp_c;
-                }
-                dev.nvme_wear_percent_used = parsed.nvme_wear_percent_used;
-                dev.nvme_available_spare_percent = parsed.nvme_available_spare_percent;
-                dev.power_on_hours = parsed.power_on_hours;
-                dev.media_errors = parsed.media_errors;
-                dev.smart_detail = parsed.detail;
-            }
-        }
-    }
-
-    BlockHealthReport {
-        smartctl_installed,
-        devices,
+        let err = classify(b"", b"Permission denied --serial=private", Some(2));
+        assert_eq!(err.status, PermissionRequired);
+        assert!(err.detail.is_none());
+        let parsed =
+            parse_smartctl_json(r#"{"smartctl":{"exit_status":8},"smart_status":{"passed":true}}"#);
+        assert_eq!(parsed.status, Failed);
     }
 }

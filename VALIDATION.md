@@ -14,6 +14,8 @@ NiriDesk 采用多层确定性验证门禁，所有检查均可在不干扰宿�
 
 Shell 守护进程的独立集成测试用 `gtk4-broadwayd` 建立本地 Unix 图形连接和单独的无激活总线，检查两种编码、服务注册、托盘、通知和退出清理。即使没有继承显示也运行这些测试。Wayland 图层和虚拟输入另按第 2 节验证。
 
+- 存储检查用 `cargo test --offline --locked -p niridesk-sys -p niridesk-studio --lib -- timers_smart:: disks_mounts::`。合成挂载表覆盖叠加挂载、子卷、交换优先级、凭据隐藏和不可读文件。隔离的设备树用文件打开事件核对刷新清单不读取序列号、温度和固件。确认框默认取消。没有用真实磁盘验证唤醒行为。
+- 打印测试用 `cargo test --offline --locked -p niridesk-config -p niridesk-sys -p niridesk-studio --lib -- cups:: cups_printers:: cups_printers_ui:: cups_administration_`。界面测试需隔离图形服务。合成套接字覆盖错误身份、重定向、截断、重复目标、权限拒绝、取消后消失和撤销失效。真实调度器另在无网卡、无磁盘、无共享目录的内存来宾复验。仅使用两个指向 `/dev/null` 的虚拟队列和两个临时普通账户，通过 `Create-Job` 创建挂起空记录，不发送文档。核对默认切换、暂停恢复、授权等待中新增作业、本人取消与他人作业保留。来宾由管理员模拟授权后的助手调用，未覆盖真实授权弹窗。
 - 本机快照、显示与字段编辑运行 `cargo test --offline --locked -p niridesk-sys --lib -- niri:: system_ops::config_manager:: theme_publication:: workspaces_config:: desktop_appearance::`。复核同目标链接重建、父目录替换、活动引用漂移、部分完成、旧记录只读以及屏幕撤销重放。用隔离的实际 Niri 套接字验证会话改名、大小写冲突、预览后改名和撤销。
 - Studio 运行 `cargo test --offline --locked -p niridesk-studio --lib -- backup_reset:: monitors_canvas:: appearance:: named_workspaces_ui:: desktop_settings::`。另在空白主目录、隔离网络与独立用户总线内仅允许启动测试用 dconf 服务。真实设置逐项检查写入、独立进程读回、外部改写、显式默认值与撤销继承，错误总线、非持久后端与自定义配置档须安全拒绝。禁止使用日常会话做写入测试。
 - 受管表单与原文编辑运行 `cargo test --offline --locked -p niridesk-sys --lib -- niri:: window_rules:: kdl_and_prefs:: factory_reset::`，界面运行 `cargo test --offline --locked -p niridesk-studio --lib -- niri_settings:: notifications_keybinds:: config_editor:: monitors_canvas::`。检查单项回放、引用更换、危险动作确认、命令参数隐藏和撤销失效。

@@ -65,13 +65,18 @@ fn probes_physical_block_devices_sysfs_lsblk_and_smartctl_gracefully() {
     fs::create_dir_all(sys_block.join("zram0")).unwrap();
     fs::create_dir_all(sys_block.join("nvme0c0n1")).unwrap();
 
-    let probed = probe_block_devices_sysfs_in(&sys_block, &sys_nvme);
+    let mut probed = probe_block_devices_sysfs_in(&sys_block, &sys_nvme);
+    for row in &mut probed {
+        assert_eq!(row.smart_status, SmartHealthStatus::NotChecked);
+        assert!(row.temp_c.is_none() && row.pcie_link_speed.is_none() && row.serial.is_none());
+        smart_nvme::fixture_details(row, &sys_block, &sys_nvme);
+    }
     assert_eq!(probed.len(), 2);
 
     let nvme = &probed[0];
     assert_eq!(nvme.name, "nvme0n1");
     assert_eq!(nvme.model, "Samsung SSD 990 EVO Plus 1TB");
-    assert_eq!(nvme.serial.as_deref(), Some("S7U4NU0Y876203X"));
+    assert!(nvme.serial.is_none());
     assert_eq!(nvme.firmware_rev.as_deref(), Some("1B2QKXG7"));
     assert_eq!(nvme.media_kind, DriveMediaKind::NvmeSsd);
     assert!(!nvme.rotational);
@@ -181,16 +186,20 @@ UUID=cold-uuid /mnt/My\\040Media ext4 defaults,noauto,nofail 0 2
 
     assert_eq!(entries[0].mountpoint, "/");
     assert_eq!(entries[0].fs_type, "btrfs");
-    assert!(entries[0].live_mounted);
+    // Unresolved UUID aliases must not borrow identity from a matching
+    // target path. Device-name and alias matches have dedicated fixtures.
+    assert!(!entries[0].live_mounted);
+    assert_eq!(entries[0].status, FstabStatus::Unverified);
     assert_eq!(entries[0].live_source.as_deref(), Some("/dev/nvme0n1p3"));
 
     assert_eq!(entries[1].mountpoint, "/home");
-    assert!(entries[1].live_mounted);
+    assert_eq!(entries[1].status, FstabStatus::Unverified);
 
     assert_eq!(entries[2].mountpoint, "/boot");
     assert_eq!(entries[2].dump, 0);
     assert_eq!(entries[2].pass, 2);
-    assert!(entries[2].live_mounted);
+    assert_eq!(entries[2].status, FstabStatus::Different);
+    assert_eq!(entries[2].differences, [FstabDifference::Option("fmask".into())]);
 
     assert_eq!(entries[3].fs_type, "swap");
     assert!(entries[3].live_mounted);
@@ -206,7 +215,7 @@ UUID=cold-uuid /mnt/My\\040Media ext4 defaults,noauto,nofail 0 2
     fs::write(&mounts_p, proc_mounts).unwrap();
     let file_entries = probe_fstab_mounts_from(&fstab_p, &mounts_p, None);
     assert_eq!(file_entries.len(), 5);
-    assert!(file_entries[0].live_mounted);
+    assert_eq!(file_entries[0].status, FstabStatus::Unverified);
     assert!(!file_entries[4].live_mounted);
 
     let _ = fs::remove_dir_all(&tmp);
@@ -257,7 +266,7 @@ fn timers_and_fstab_guard_infinity_timestamps_bidi_and_traversal() {
 }
 
 #[test]
-fn fstab_handles_partuuid_label_subvol_fallback_case_swaps_and_limits() {
+fn fstab_handles_partuuid_label_stacked_mounts_case_swaps_and_limits() {
     let tmp = unique_tmp_dir("fstab-edge");
     let disk_dir = tmp.join("disk");
     fs::create_dir_all(disk_dir.join("by-partuuid")).unwrap();
@@ -309,8 +318,11 @@ bad line
     assert_eq!(entries.len(), 6);
     assert_eq!(entries[0].dump, 0);
     assert_eq!(entries[0].pass, 0);
-    assert_eq!(entries[0].live_source.as_deref(), Some("/dev/sda1"));
-    assert_eq!(entries[1].live_source.as_deref(), Some("/dev/sda2"));
+    for entry in &entries[..2] {
+        assert_eq!(entry.live_source, None);
+        assert_eq!(entry.status, FstabStatus::Ambiguous);
+        assert!(!entry.live_mounted);
+    }
     assert!(entries[2].live_mounted);
     assert_eq!(entries[2].live_source.as_deref(), Some("/dev/sda3"));
     assert!(entries[3].live_mounted);
@@ -319,7 +331,7 @@ bad line
     assert_eq!(entries[4].live_fs_type.as_deref(), Some("swap"));
     assert_eq!(entries[5].source, "UUID=b1");
     assert_eq!(entries[5].mountpoint, "/mnt/ab c");
-    assert_eq!(entries[5].options, "rw");
+    assert!(entries[5].options.is_empty() && entries[5].options_hidden);
 
     let mut many = String::new();
     for i in 0..520 {
@@ -334,6 +346,7 @@ bad line
     let offline = probe_fstab_mounts_from(&fstab_p, &tmp.join("no_m"), Some(&tmp.join("no_s")));
     assert_eq!(offline.len(), 1);
     assert!(!offline[0].live_mounted);
+    assert_eq!(offline[0].status, FstabStatus::Unavailable);
 
     let _ = fs::remove_dir_all(&tmp);
 }

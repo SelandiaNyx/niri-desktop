@@ -1,84 +1,146 @@
-//! Pure-Rust RFC 8010/8011 IPP 2.0 client over `/run/cups/cups.sock` (zero `lpstat`/`libcups`).
-//!
-//! - **What this module owns**:
-//!   - Shared CUPS/IPP data models and re-exports for the thin facade.
-//!   - `codec`: IPP 2.0 binary request encoder ([`encode_ipp_request`]), response parser
-//!     ([`parse_ipp_response`]), wire tags, and strict printer-name validation.
-//!   - `extract`: typed projection from raw IPP attribute groups into printer/job structs.
-//!   - `client`: bounded async HTTP/1.1-over-Unix-socket queries and validated controls.
-//! - **Explicitly does NOT own**: Printing dialogs, PPD installation, or GTK UI (`cups_printers_ui.rs`).
-//! - **Degradation & safety invariants**: Missing socket or stopped CUPS returns
-//!   `cups_available: false` cleanly; responses are capped at `128 KiB` with `600 ms` timeout.
-
-use std::collections::HashMap;
-
-use serde::{Deserialize, Serialize};
+//! Studio facade for the fixed local CUPS client. A displayed name or
+//! numeric job ID can never directly trigger a write. Selection retains
+//! an opaque target, preflight precedes review, and commit rechecks it.
+//! All local account, Unix socket and Polkit work runs off the GTK thread.
 
 mod client;
-mod codec;
-mod extract;
 #[cfg(test)]
 mod tests;
 
-pub use client::{
-    cups_cancel_job, cups_set_default_printer, cups_set_printer_paused, probe_cups_snapshot,
-    probe_cups_snapshot_at,
+use niridesk_config::cups::{Cancellation, Catalog, Plan};
+pub use niridesk_config::cups::{
+    Issue as CupsIssue, Job as CupsJob, JobState as PrintJobState, Queue as CupsQueue,
+    QueueAction as CupsAction, State as PrinterState,
 };
-pub use codec::{encode_ipp_request, parse_ipp_response, validate_cups_printer_name};
+use std::time::Instant;
 
-/// Standard CUPS local Unix domain socket path.
-pub const DEFAULT_CUPS_SOCKET_PATH: &str = "/run/cups/cups.sock";
+pub use client::probe_cups_snapshot;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PrinterState {
-    Idle,
-    Processing,
-    Stopped,
-    Unknown,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrintError {
+    Service(CupsIssue),
+    MissingHelper,
+    Dismissed,
+    Authorization,
+    InProgress,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CupsPrinterInfo {
-    pub name: String,
-    pub info: String,
-    pub make_model: String,
-    pub uri: String,
-    pub state: PrinterState,
-    pub is_default: bool,
-    pub accepting_jobs: bool,
-    pub marker_level_pct: Option<u8>,
+impl From<CupsIssue> for PrintError {
+    fn from(issue: CupsIssue) -> Self {
+        Self::Service(issue)
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CupsJobInfo {
-    pub id: u32,
-    pub printer_name: String,
-    pub title: String,
-    pub state: String,
-}
+type Result<T> = std::result::Result<T, PrintError>;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CupsSnapshot {
-    pub cups_available: bool,
-    pub printers: Vec<CupsPrinterInfo>,
-    pub jobs: Vec<CupsJobInfo>,
-    pub error: Option<String>,
+    data: Catalog,
+    admin: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IppAttr {
-    pub tag: u8,
-    pub name: String,
-    pub value: Vec<u8>,
+impl CupsSnapshot {
+    pub fn printers(&self) -> &[CupsQueue] {
+        self.data.queues()
+    }
+    pub fn jobs(&self) -> &[CupsJob] {
+        self.data.jobs()
+    }
+    pub fn partial(&self) -> bool {
+        self.data.partial()
+    }
+    pub fn is_default(&self, queue: &CupsQueue) -> bool {
+        self.data.is_default(queue)
+    }
+    pub fn default_issue(&self) -> Option<CupsIssue> {
+        self.data.default_issue()
+    }
+    pub fn jobs_issue(&self) -> Option<CupsIssue> {
+        self.data.job_issue()
+    }
+    pub fn helper_available(&self) -> bool {
+        self.admin
+    }
+
+    pub fn queue_request(&self, queue: &CupsQueue, action: CupsAction) -> Result<PrintRequest> {
+        let plan = self.data.plan(queue, action)?;
+        if !self.admin {
+            return Err(PrintError::MissingHelper);
+        }
+        Ok(PrintRequest(Intent::Queue(Box::new(plan))))
+    }
+
+    pub fn cancel_request(&self, job: &CupsJob) -> Result<PrintRequest> {
+        Ok(PrintRequest(Intent::Cancel(self.data.cancellation(job)?)))
+    }
 }
 
-pub type IppAttrMap = HashMap<String, Vec<Vec<u8>>>;
-pub type IppGroup = (u8, IppAttrMap);
+#[derive(Clone)]
+enum Intent {
+    Queue(Box<Plan>),
+    Cancel(Cancellation),
+}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IppResponse {
-    pub status_code: u16,
-    pub request_id: u32,
-    pub groups: Vec<IppGroup>,
+#[derive(Clone)]
+pub struct PrintRequest(Intent);
+
+impl PrintRequest {
+    pub fn action(&self) -> Option<CupsAction> {
+        match &self.0 {
+            Intent::Queue(plan) => Some(plan.action()),
+            Intent::Cancel(_) => None,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        match &self.0 {
+            Intent::Queue(plan) => plan.queue().name(),
+            Intent::Cancel(cancel) => cancel.job().queue(),
+        }
+    }
+
+    pub fn job(&self) -> Option<&CupsJob> {
+        match &self.0 {
+            Intent::Cancel(cancel) => Some(cancel.job()),
+            _ => None,
+        }
+    }
+
+    pub fn previous_default(&self) -> Option<&str> {
+        match &self.0 {
+            Intent::Queue(plan) => plan.previous().map(CupsQueue::name),
+            _ => None,
+        }
+    }
+
+    pub fn default_restorable(&self) -> bool {
+        matches!(&self.0,Intent::Queue(plan) if plan.can_restore_default())
+    }
+
+    pub fn undo_valid(&self, current: &CupsSnapshot) -> bool {
+        current.admin
+            && matches!(&self.0,Intent::Queue(plan) if plan.validate(&current.data).is_ok())
+    }
+}
+
+/// Deliberately not cloneable. A queue inverse is another fresh request
+/// and a cancelled job can never be resubmitted from this application.
+pub struct PrintReview {
+    request: PrintRequest,
+    reviewed: Instant,
+}
+
+impl PrintReview {
+    pub fn request(&self) -> &PrintRequest {
+        &self.request
+    }
+}
+
+pub struct PrintReceipt {
+    inverse: Option<PrintRequest>,
+}
+
+impl PrintReceipt {
+    pub fn undo(self) -> Option<PrintRequest> {
+        self.inverse
+    }
 }

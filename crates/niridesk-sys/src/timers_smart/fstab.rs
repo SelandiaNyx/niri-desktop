@@ -1,42 +1,45 @@
-//! Strictly read-only `/etc/fstab` mount table inspector cross-referenced with `/proc/mounts`
-//! and `/proc/swaps`.
-//!
-//! - **Owns**: `FstabEntry`, pure parser (`parse_fstab_with_live_mounts`), file-based reader
-//!   (`probe_fstab_mounts_from`), and async `/etc/fstab` probe (`probe_fstab_mounts`).
-//! - **Does NOT own**: Modifying `/etc/fstab` (explicitly prohibited by `AGENTS.md` boot safety
-//!   boundaries), `statvfs` capacity queries, or UDisks2 mounting (`storage_and_packages.rs`).
-//! - **Safety & degradation boundaries**: Missing `/etc/fstab`, `/proc/mounts`, or `/proc/swaps`
-//!   degrades cleanly to empty vectors without panicking or mutating disk state.
+//! Read-only boot mount inspector. Compare the configured source, type,
+//! subvolume, selected flags and swap priority with local kernel tables.
+//! No mounting, probing, elevation or traversal of mount targets. Raw
+//! sources and mount options never leave the comparison layer.
 
-use std::collections::HashMap;
-use std::fs;
+mod identity;
+mod options;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use crate::system_ops::unescape_proc_mounts_field as decode;
+use options::Options;
 use serde::{Deserialize, Serialize};
 
-use crate::system_ops::unescape_proc_mounts_field;
-use crate::window_rules::is_bidi_format_char;
+const MAX_ENTRIES: usize = 512;
+const MAX_LIVE: usize = 8192;
 
-const MAX_FSTAB_ENTRIES: usize = 512;
-const MAX_FSTAB_FIELD_CHARS: usize = 512;
-
-fn sanitize_fstab_field(raw: &str) -> String {
-    raw.chars()
-        .filter(|&c| !c.is_control() && !is_bidi_format_char(c))
-        .take(MAX_FSTAB_FIELD_CHARS)
-        .collect()
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FstabStatus {
+    Matched,
+    Different,
+    Optional,
+    Inactive,
+    Ambiguous,
+    Unverified,
+    Unavailable,
 }
 
-fn is_safe_disk_id_segment(seg: &str) -> bool {
-    !seg.is_empty()
-        && seg != "."
-        && seg != ".."
-        && !seg.contains('/')
-        && !seg.contains('\0')
-        && !seg.contains("..")
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FstabDifference {
+    Source,
+    FileSystem,
+    Subvolume,
+    Option(String),
+    Priority,
 }
 
-/// Structured `/etc/fstab` record enriched with live mount status from `/proc/mounts` and `/proc/swaps`.
+/// Only display-safe values. "live_mounted" requires positive identity,
+/// filesystem type and subvolume evidence, independent of option drift.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FstabEntry {
     pub source: String,
@@ -48,224 +51,317 @@ pub struct FstabEntry {
     pub live_mounted: bool,
     pub live_source: Option<String>,
     pub live_fs_type: Option<String>,
+    pub status: FstabStatus,
+    pub differences: Vec<FstabDifference>,
+    pub options_hidden: bool,
+    pub source_unverified: bool,
 }
 
-fn normalize_mountpoint_key(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed == "/" {
-        "/".to_string()
-    } else {
-        trimmed.trim_end_matches('/').to_string()
+#[derive(Default)]
+pub struct FstabReport {
+    pub entries: Vec<FstabEntry>,
+    pub available: bool,
+    pub skipped: usize,
+    pub truncated: bool,
+}
+
+struct Mounted<'a> {
+    source: String,
+    kind: &'a str,
+    options: &'a str,
+}
+
+#[derive(Default)]
+struct Mounts<'a> {
+    // None as a map value represents a stacked mount. The old /proc/mounts
+    // format has no parent IDs, so there is no safe "first visible" guess.
+    rows: BTreeMap<String, Option<Mounted<'a>>>,
+    incomplete: bool,
+}
+
+struct Tables<'a> {
+    mounted: Option<Mounts<'a>>,
+    swaps: Option<Vec<(String, i64)>>,
+    disk: Option<&'a Path>,
+}
+
+fn lines(raw: &str) -> impl Iterator<Item = &str> {
+    raw.lines()
+        .map(str::trim_ascii)
+        .filter(|s| !s.is_empty() && !s.starts_with('#'))
+}
+
+fn mounts(raw: &str) -> Option<Mounts<'_>> {
+    let mut table = Mounts::default();
+    for (i, line) in lines(raw).enumerate() {
+        if i >= MAX_LIVE {
+            return None;
+        }
+        let mut cols = line.split_ascii_whitespace();
+        let (Some(src), Some(target), Some(kind), Some(options)) =
+            (cols.next(), cols.next(), cols.next(), cols.next())
+        else {
+            table.incomplete = true;
+            continue;
+        };
+        let point = decode(target);
+        if !point.starts_with('/') || point.contains(['\0', '\u{fffd}']) {
+            table.incomplete = true;
+            continue;
+        }
+        table
+            .rows
+            .entry(identity::mount_key(&point).to_owned())
+            .and_modify(|item| *item = None)
+            .or_insert_with(|| {
+                Some(Mounted {
+                    source: decode(src),
+                    kind,
+                    options,
+                })
+            });
+    }
+    Some(table)
+}
+
+fn swaps(raw: &str, disk: Option<&Path>) -> Option<Vec<(String, i64)>> {
+    let mut lines = lines(raw);
+    let mut table = Vec::new();
+    if lines.next()?.split_ascii_whitespace().next()? != "Filename" {
+        return None;
+    }
+    for (i, line) in lines.enumerate() {
+        if i >= MAX_ENTRIES {
+            return None;
+        }
+        let mut cols = line.split_ascii_whitespace();
+        let name = decode(cols.next()?);
+        table.push((
+            identity::alias(&name, disk).unwrap_or(name),
+            cols.nth(3)?.parse().ok()?,
+        ));
+    }
+    Some(table)
+}
+
+impl Tables<'_> {
+    fn compare(
+        &self,
+        entry: &mut FstabEntry,
+        source: &str,
+        point: &str,
+        kind: &str,
+        options: &Options<'_>,
+    ) {
+        use FstabDifference as Diff;
+        use FstabStatus::*;
+        let inactive = if options.optional { Optional } else { Inactive };
+        entry.status = Unavailable;
+        if options.invalid || point.contains(['\0', '\u{fffd}']) || entry.fs_type == "…" {
+            entry.status = Unverified;
+            return;
+        }
+        if kind.eq_ignore_ascii_case("swap") {
+            let Some(swaps) = &self.swaps else {
+                return;
+            };
+            let mut found = None;
+            let mut unresolved = false;
+            // Resolve each symbolic source once. Neither a large swap
+            // table nor repeated entries may multiply readlink calls.
+            let resolved = identity::alias(source, self.disk);
+            let source = resolved.as_deref().unwrap_or(source);
+            for (device, priority) in swaps {
+                match identity::same(source, device, None) {
+                    Some(true) if found.is_some() => {
+                        entry.status = Ambiguous;
+                        return;
+                    }
+                    Some(true) => found = Some((device, *priority)),
+                    Some(false) => (),
+                    None => unresolved = true,
+                }
+            }
+            let Some((device, priority)) = found else {
+                entry.status = if unresolved { Unverified } else { inactive };
+                return;
+            };
+            entry.live_source = Some(identity::source(device, true));
+            entry.live_fs_type = Some("swap".into());
+            if options.priority().is_some_and(|p| p != priority) {
+                entry.differences.push(Diff::Priority);
+            }
+        } else {
+            let Some(table) = &self.mounted else {
+                return;
+            };
+            let Some(candidate) = table.rows.get(identity::mount_key(point)) else {
+                entry.status = if table.incomplete {
+                    Unavailable
+                } else {
+                    inactive
+                };
+                return;
+            };
+            let Some(actual) = candidate else {
+                entry.status = Ambiguous;
+                return;
+            };
+            entry.live_source = Some(identity::source(&actual.source, false));
+            entry.live_fs_type = Some(identity::kind(actual.kind));
+            let live = Options::parse(actual.options);
+            if live.invalid || actual.kind == "autofs" || options.bind {
+                // A systemd automount stub is not proof of the underlying
+                // volume. Checking the directory could activate the mount.
+                entry.status = Unverified;
+                return;
+            }
+            match identity::same(source, &actual.source, self.disk) {
+                Some(false) => entry.differences.push(Diff::Source),
+                None => entry.source_unverified = true,
+                Some(true) => (),
+            }
+            if kind != "auto" && !kind.split(',').any(|k| k == actual.kind) {
+                entry.differences.push(Diff::FileSystem);
+            }
+            options.compare(&live, &mut entry.differences);
+        }
+        entry.live_mounted = !entry.source_unverified
+            && entry
+                .differences
+                .iter()
+                .all(|diff| matches!(diff, Diff::Option(_) | Diff::Priority));
+        entry.status = if !entry.differences.is_empty() {
+            Different
+        } else if entry.source_unverified {
+            Unverified
+        } else {
+            Matched
+        };
     }
 }
 
-fn resolve_source_device_path(spec: &str, disk_by_dir: Option<&Path>) -> Option<String> {
-    let base = disk_by_dir.unwrap_or_else(|| Path::new("/dev/disk"));
-    if spec.starts_with("/dev/") {
-        if spec.contains('\0')
-            || Path::new(spec)
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
-            return None;
-        }
-        return fs::canonicalize(spec)
-            .ok()
-            .and_then(|p| p.to_str().map(ToOwned::to_owned))
-            .or_else(|| Some(spec.to_string()));
-    }
-    let link = if let Some(uuid) = spec.strip_prefix("UUID=") {
-        if !is_safe_disk_id_segment(uuid) {
-            return None;
-        }
-        base.join("by-uuid").join(uuid)
-    } else if let Some(puuid) = spec.strip_prefix("PARTUUID=") {
-        if !is_safe_disk_id_segment(puuid) {
-            return None;
-        }
-        base.join("by-partuuid").join(puuid)
-    } else {
-        let label = spec.strip_prefix("LABEL=")?;
-        if !is_safe_disk_id_segment(label) {
-            return None;
-        }
-        base.join("by-label").join(label)
+fn inspect(
+    raw: &str,
+    live: Option<&str>,
+    active: Option<&str>,
+    disk: Option<&Path>,
+) -> FstabReport {
+    let tables = Tables {
+        mounted: live.and_then(mounts),
+        swaps: active.and_then(|s| swaps(s, disk)),
+        disk,
     };
-    fs::canonicalize(link)
-        .ok()
-        .and_then(|p| p.to_str().map(ToOwned::to_owned))
-}
-
-fn parse_proc_mounts_map(raw: &str) -> HashMap<String, Vec<(String, String, String)>> {
-    let mut map: HashMap<String, Vec<(String, String, String)>> = HashMap::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+    let mut report = FstabReport {
+        available: true,
+        ..Default::default()
+    };
+    let mut first = BTreeMap::new();
+    let mut duplicates = BTreeSet::new();
+    for line in lines(raw) {
+        if report.entries.len() >= MAX_ENTRIES {
+            report.truncated = true;
+            break;
+        }
+        let mut cols = line.split_ascii_whitespace();
+        let (Some(src), Some(target), Some(kind), Some(options)) =
+            (cols.next(), cols.next(), cols.next(), cols.next())
+        else {
+            report.skipped += 1;
+            continue;
+        };
+        let swap = kind.eq_ignore_ascii_case("swap");
+        let source = decode(src);
+        let point = decode(target);
+        if !swap && !point.starts_with('/') {
+            report.skipped += 1;
             continue;
         }
-        let cols: Vec<&str> = trimmed.split_whitespace().collect();
-        if cols.len() < 4 {
-            continue;
+        let options = Options::parse(options);
+        let mut entry = FstabEntry {
+            source: identity::source(&source, swap),
+            mountpoint: identity::target(&point),
+            fs_type: identity::kind(kind),
+            options: options.display.clone(),
+            dump: cols.next().and_then(|s| s.parse().ok()).unwrap_or(0),
+            pass: cols.next().and_then(|s| s.parse().ok()).unwrap_or(0),
+            live_mounted: false,
+            live_source: None,
+            live_fs_type: None,
+            status: FstabStatus::Unverified,
+            differences: Vec::new(),
+            source_unverified: false,
+            options_hidden: options.hidden,
+        };
+        tables.compare(&mut entry, &source, &point, kind, &options);
+        // "none" is the conventional swap target, not a shared mountpoint.
+        let key = if swap {
+            source
+        } else {
+            identity::mount_key(&point).to_owned()
+        };
+        let i = report.entries.len();
+        if let Some(previous) = first.insert((swap, key), i) {
+            duplicates.extend([previous, i]);
         }
-        let dev = unescape_proc_mounts_field(cols[0]);
-        let mp = normalize_mountpoint_key(&unescape_proc_mounts_field(cols[1]));
-        let fstype = cols[2].to_string();
-        let opts = cols[3].to_string();
-        map.entry(mp).or_default().push((dev, fstype, opts));
+        report.entries.push(entry);
     }
-    map
-}
-
-fn parse_proc_swaps_devices(raw: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for line in raw.lines().skip(1) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(dev) = trimmed.split_whitespace().next() {
-            let canon = fs::canonicalize(dev)
-                .ok()
-                .and_then(|p| p.to_str().map(ToOwned::to_owned))
-                .unwrap_or_else(|| dev.to_string());
-            out.push(canon);
-        }
+    for i in duplicates {
+        let row = &mut report.entries[i];
+        row.status = FstabStatus::Ambiguous;
+        row.live_mounted = false;
     }
-    out
+    report
 }
 
-fn extract_subvol_opt(options: &str) -> Option<&str> {
-    options
-        .split(',')
-        .find_map(|opt| opt.strip_prefix("subvol="))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-}
-
-/// Pure, deterministic parser for `/etc/fstab` content paired with `/proc/mounts` and optional
-/// `/proc/swaps` content. Skips comments and blank lines; strictly read-only.
-pub fn parse_fstab_with_live_mounts(
-    fstab_raw: &str,
-    proc_mounts_raw: &str,
-    proc_swaps_raw: Option<&str>,
-) -> Vec<FstabEntry> {
-    parse_fstab_with_live_mounts_and_disk_dir(fstab_raw, proc_mounts_raw, proc_swaps_raw, None)
+/// Pure parser. Token references require an explicit alias directory;
+/// the string-only interface must never consult the current machine.
+pub fn parse_fstab_with_live_mounts(raw: &str, live: &str, swaps: Option<&str>) -> Vec<FstabEntry> {
+    parse_fstab_with_live_mounts_and_disk_dir(raw, live, swaps, None)
 }
 
 pub(super) fn parse_fstab_with_live_mounts_and_disk_dir(
-    fstab_raw: &str,
-    proc_mounts_raw: &str,
-    proc_swaps_raw: Option<&str>,
-    disk_by_dir: Option<&Path>,
+    raw: &str,
+    live: &str,
+    swaps: Option<&str>,
+    disk: Option<&Path>,
 ) -> Vec<FstabEntry> {
-    let live_mounts = parse_proc_mounts_map(proc_mounts_raw);
-    let active_swaps = proc_swaps_raw.map(parse_proc_swaps_devices).unwrap_or_default();
-    let mut entries = Vec::new();
-
-    for line in fstab_raw.lines() {
-        if entries.len() >= MAX_FSTAB_ENTRIES {
-            break;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let cols: Vec<&str> = trimmed.split_whitespace().collect();
-        if cols.len() < 4 {
-            continue;
-        }
-
-        let source = sanitize_fstab_field(&unescape_proc_mounts_field(cols[0]));
-        let mountpoint = sanitize_fstab_field(&unescape_proc_mounts_field(cols[1]));
-        let fs_type = sanitize_fstab_field(cols[2]);
-        let options = sanitize_fstab_field(cols[3]);
-        let dump = cols
-            .get(4)
-            .and_then(|s| s.parse::<u8>().ok())
-            .unwrap_or(0);
-        let pass = cols
-            .get(5)
-            .and_then(|s| s.parse::<u8>().ok())
-            .unwrap_or(0);
-
-        let (live_mounted, live_source, live_fs_type) = if fs_type.eq_ignore_ascii_case("swap") {
-            let resolved = resolve_source_device_path(&source, disk_by_dir);
-            let matched = resolved
-                .as_deref()
-                .and_then(|r| active_swaps.iter().find(|s| s.as_str() == r))
-                .cloned()
-                .or_else(|| {
-                    active_swaps
-                        .iter()
-                        .find(|s| *s == &source)
-                        .cloned()
-                });
-            match matched {
-                Some(dev) => (true, Some(dev), Some("swap".to_string())),
-                None => (false, None, None),
-            }
-        } else {
-            let key = normalize_mountpoint_key(&mountpoint);
-            let wanted_subvol = extract_subvol_opt(&options);
-            let matched = live_mounts.get(&key).and_then(|candidates| {
-                if let Some(subvol) = wanted_subvol {
-                    candidates
-                        .iter()
-                        .find(|(_, _, opts)| extract_subvol_opt(opts) == Some(subvol))
-                        .or_else(|| candidates.first())
-                } else {
-                    candidates.first()
-                }
-            });
-            match matched {
-                Some((dev, fstype, _)) => (true, Some(dev.clone()), Some(fstype.clone())),
-                None => (false, None, None),
-            }
-        };
-
-        entries.push(FstabEntry {
-            source,
-            mountpoint,
-            fs_type,
-            options,
-            dump,
-            pass,
-            live_mounted,
-            live_source: live_source.map(|s| sanitize_fstab_field(&s)),
-            live_fs_type: live_fs_type.map(|s| sanitize_fstab_field(&s)),
-        });
-    }
-
-    entries
+    inspect(raw, Some(live), swaps, disk).entries
 }
 
-/// Read-only probe reading `fstab_path`, `proc_mounts_path`, and optional `proc_swaps_path`.
-pub fn probe_fstab_mounts_from(
-    fstab_path: &Path,
-    proc_mounts_path: &Path,
-    proc_swaps_path: Option<&Path>,
-) -> Vec<FstabEntry> {
-    let Ok(fstab_raw) = crate::fs_safe::read_string_bounded_strict(fstab_path, 512 * 1024, false)
-    else {
-        return Vec::new();
+fn read(path: &Path, mounts: &Path, swaps: Option<&Path>, disk: Option<&Path>) -> FstabReport {
+    use crate::fs_safe::read_string_bounded_strict as load;
+    let Ok(raw) = load(path, 512 * 1024, true) else {
+        return FstabReport::default();
     };
-    let proc_mounts_raw =
-        crate::fs_safe::read_string_bounded_strict(proc_mounts_path, 1024 * 1024, false)
-            .unwrap_or_default();
-    let proc_swaps_raw = proc_swaps_path
-        .and_then(|p| crate::fs_safe::read_string_bounded_strict(p, 256 * 1024, false).ok());
-    parse_fstab_with_live_mounts(&fstab_raw, &proc_mounts_raw, proc_swaps_raw.as_deref())
+    let live = load(mounts, 1024 * 1024, true).ok();
+    let active = swaps.and_then(|path| load(path, 256 * 1024, true).ok());
+    inspect(&raw, live.as_deref(), active.as_deref(), disk)
 }
 
-/// Read-only probe of `/etc/fstab` cross-referenced with live `/proc/mounts` and `/proc/swaps`.
-pub async fn probe_fstab_mounts() -> Vec<FstabEntry> {
+pub fn probe_fstab_mounts_from(
+    path: &Path,
+    mounts: &Path,
+    swaps: Option<&Path>,
+) -> Vec<FstabEntry> {
+    read(path, mounts, swaps, None).entries
+}
+
+/// Keep absent or unreadable tables distinct from empty ones. /proc/mounts
+/// itself is a symlink, so use the final regular procfs entry directly.
+pub async fn inspect_fstab_mounts() -> FstabReport {
     tokio::task::spawn_blocking(|| {
-        probe_fstab_mounts_from(
+        read(
             Path::new("/etc/fstab"),
-            Path::new("/proc/mounts"),
+            Path::new("/proc/self/mounts"),
             Some(Path::new("/proc/swaps")),
+            Some(Path::new("/dev/disk")),
         )
     })
     .await
     .unwrap_or_default()
+}
+
+pub async fn probe_fstab_mounts() -> Vec<FstabEntry> {
+    inspect_fstab_mounts().await.entries
 }

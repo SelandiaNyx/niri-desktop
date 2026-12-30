@@ -193,6 +193,8 @@ fn jump_catalog_covers_wave9_and_10_controls_cleanly() {
         ("camera privacy shield uvcvideo", "audio-privacy-shield"),
         ("打印机 cups ipp", "net-cups-printers"),
         ("cups ipp printer queue", "net-cups-printers"),
+        ("取消 作业", "net-cups-printers"),
+        ("cancel job", "net-cups-printers"),
         ("唤醒源 acpi usb", "perf-wakeup-sources"),
         ("acpi usb wakeup sources", "perf-wakeup-sources"),
         ("usb runtime wakeup", "perf-wakeup-sources"),

@@ -12,6 +12,7 @@ pub mod camera;
 pub mod charge;
 pub mod coredump;
 pub mod cpu;
+pub mod cups;
 pub mod firewall;
 pub mod greeter;
 pub mod history;

@@ -52,7 +52,10 @@ pub fn is_physical_block_device_name(name: &str) -> bool {
     if let Some(rest) = name.strip_prefix("sd") {
         return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_lowercase());
     }
-    if let Some(rest) = name.strip_prefix("vd") {
+    if let Some(rest) = name.strip_prefix("mmcblk") {
+        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+    }
+    if let Some(rest) = name.strip_prefix("vd").or_else(|| name.strip_prefix("xvd")) {
         return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_lowercase());
     }
     false
@@ -143,8 +146,7 @@ pub(super) fn compose_vendor_model(
         (Some(v), None) => v,
         (None, None) => return fallback_name.to_string(),
     };
-    sanitize_single_line(&combined, MAX_MODEL_CHARS)
-        .unwrap_or_else(|| fallback_name.to_string())
+    sanitize_single_line(&combined, MAX_MODEL_CHARS).unwrap_or_else(|| fallback_name.to_string())
 }
 
 /// Read a sysfs attribute file via `O_NONBLOCK` bounded I/O without `O_NOFOLLOW` so

@@ -100,6 +100,8 @@ fn command_palette_prefix_and_normal_fuzzy_search_rank_cleanly() {
         ("coredump", "storage-snapper-coredump"),
         ("fwupd", "pkg-firmware-trust"),
         ("cups", "net-cups-printers"),
+        ("取消 作业", "net-cups-printers"),
+        ("cancel job", "net-cups-printers"),
         ("wakeup", "perf-wakeup-sources"),
         ("accessibility", "appearance-accessibility"),
         ("rail modules", "appearance-rail-modules"),

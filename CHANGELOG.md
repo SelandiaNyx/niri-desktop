@@ -5,6 +5,11 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Storage inspection
+
+- Check mount sources, subvolumes, selected flags and swap priorities without displaying credentials or opening remote paths. Distinguish an unavailable table from an inactive entry.
+- Ask before reading health data from one selected disk. Discard the result if the kernel device has changed.
+
 ### Hardware and input preferences
 
 - Review one CPU frequency policy, energy preference or boost switch at a time. Check the processor group and any active power manager again after authorization.
@@ -21,6 +26,11 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 - Bind every stress client to an ephemeral Shell and its private notification and tray owners before warm-up. Reuse the verified Wayland connection and require explicit permission for virtual input.
 - Add a headless test launcher with a disposable account, isolated session and system buses, and read-only login and keyboard fixtures. The launcher reports a failed run if either desktop process emits warnings.
+
+### Local printing
+
+- Load verified local queues on demand. Review system default changes and empty-queue pause or resume, then undo one verified change when available.
+- Cancel one unfinished job owned by the current account after explicit confirmation. Keep document titles and contents out of Studio.
 
 ### Wireless connections and tunnels
 

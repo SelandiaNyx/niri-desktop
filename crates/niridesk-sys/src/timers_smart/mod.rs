@@ -7,25 +7,22 @@
 //!      `systemctl list-timers --all --output=json` with text-table fallback, active/enabled
 //!      state merging, strict unit identifier validation, critical system timer protection,
 //!      and separate startup control. `trigger_timer_now` takes the timer and verifies its service).
-//!   2. `BlockDeviceHealthInfo` / `BlockHealthReport`: read-only sysfs enumeration of physical
-//!      disks (`/sys/block/{nvme*,sd*,vd*}`, `/sys/class/nvme` thermals & PCIe link), bounded
-//!      `lsblk -J` fallback metadata enrichment, and optional unprivileged `smartctl -j -H -A`
-//!      probing (strictly NEVER invokes `sudo` or `pkexec` during read-only probes).
+//!   2. Cached physical disk metadata. Explicit one-disk queries use
+//!      `block_identity` to recheck the device, then read sensors and
+//!      optional, unprivileged SMART information for that selection.
 //!   3. `FstabEntry`: strictly read-only parser for `/etc/fstab` cross-referenced against
 //!      `/proc/mounts` and `/proc/swaps`.
 //! - **Does NOT own**: `.service` lifecycle control (`systemd_ctrl/`), `/proc/mounts` `statvfs`
 //!   capacity or UDisks2 removable mounting (`system_ops/storage_and_packages.rs`), or writing
-//!   `/etc/fstab` (explicitly prohibited by `AGENTS.md` boot safety boundaries).
+//!   `/etc/fstab`.
 //! - **Fault-isolation & safety boundaries**: Read-only probes enforce bounded timeouts (`3s`-`5s`)
 //!   with `LC_ALL=C` and `Stdio::null()`; unit identifiers must match `^[A-Za-z0-9@._:-]+$` ending
 //!   in `.timer` or `.service`; protected core timers reject `disable`; missing `smartctl`,
 //!   permission-denied SMART reads, or absent `/etc/fstab` degrade cleanly without panicking.
 
-use std::env;
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub(crate) mod block_identity;
 mod fstab;
 mod smart_nvme;
 mod timers_ctrl;
@@ -35,10 +32,12 @@ mod timers_parse;
 mod tests;
 
 pub use fstab::{
-    FstabEntry, parse_fstab_with_live_mounts, probe_fstab_mounts, probe_fstab_mounts_from,
+    FstabDifference, FstabEntry, FstabReport, FstabStatus, inspect_fstab_mounts,
+    parse_fstab_with_live_mounts, probe_fstab_mounts, probe_fstab_mounts_from,
 };
 pub use smart_nvme::{
-    BlockDeviceHealthInfo, BlockHealthReport, DriveMediaKind, LsblkDiskMeta, SmartCtlParsed,
+    BlockDeviceHealthInfo, BlockHealthReport, DriveMediaKind, DriveQuery, DriveQueryError,
+    LsblkDiskMeta, SmartCtlParsed,
     SmartHealthStatus, is_physical_block_device_name, parse_lsblk_disks_json, parse_smartctl_json,
     probe_block_devices_health, probe_block_devices_sysfs_in,
 };
@@ -67,22 +66,6 @@ pub(super) const ONE_YEAR_USEC: u64 = 365 * 86_400 * 1_000_000;
 /// Note: `fstrim.timer` is intentionally omitted here because Domain 7's dedicated Maintenance
 /// Guards card already exposes a Polkit toggle for `fstrim.timer`.
 pub use niridesk_config::services::PROTECTED_CRITICAL_SYSTEM_TIMERS;
-
-pub(super) fn command_in_path(bin: &str) -> bool {
-    if bin.is_empty() || bin == "." || bin == ".." || bin.contains('/') || bin.contains('\0') {
-        return false;
-    }
-    let Some(path_var) = env::var_os("PATH") else {
-        return false;
-    };
-    env::split_paths(&path_var).any(|dir| {
-        if dir.as_os_str().is_empty() || !dir.is_absolute() {
-            return false;
-        }
-        let p = dir.join(bin);
-        fs::metadata(&p).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
-    })
-}
 
 pub(super) fn current_unix_usec() -> u64 {
     SystemTime::now()

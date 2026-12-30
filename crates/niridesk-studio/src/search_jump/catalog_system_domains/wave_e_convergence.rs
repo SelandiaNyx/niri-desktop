@@ -51,11 +51,11 @@ pub(super) const CARDS: &[StaticCardSpec] = &[
     StaticCardSpec {
         tab: StudioTab::NetworkRemote,
         card_id: "net-cups-printers",
-        zh: "CUPS 打印机与队列",
-        en: "CUPS Printers & Queue",
-        sub_zh: "通过原生 IPP 协议直连本机 CUPS 服务，管理默认打印机、暂停状态与待打印任务",
-        sub_en: "Manage local CUPS printers, default destination, pause/resume, and print jobs over native IPP 2.0",
-        kw: "cups ipp printer queue default pause resume cancel job 打印机 打印队列 默认打印机",
+        zh: "本机打印机与队列",
+        en: "Local Printers & Queues",
+        sub_zh: "查看本人作业并按需取消，管理系统默认打印机和空队列的暂停与恢复",
+        sub_en: "View or cancel your print jobs, set the system default and pause or resume empty queues",
+        kw: "cups ipp printer queue default pause resume cancel job 打印机 打印队列 默认打印机 暂停 恢复 取消 作业",
     },
     StaticCardSpec {
         tab: StudioTab::PerformanceGaming,

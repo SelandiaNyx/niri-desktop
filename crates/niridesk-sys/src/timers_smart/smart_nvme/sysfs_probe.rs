@@ -1,4 +1,6 @@
-//! Pure sysfs physical block device enumeration and hwmon thermal probing.
+//! Passive block inventory and a separate explicit one-drive sensor read.
+//! Never read hwmon, firmware, serial numbers or live PCIe links while
+//! enumerating storage. The selected device is rechecked by selected.rs.
 //!
 //! - **Owns**: Bounded directory scans of `/sys/block/{nvme*,sd*,vd*}` and `/sys/class/nvme`,
 //!   hwmon millidegree thermal parsing with integer-space range guards, transport classification,
@@ -13,10 +15,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::sanitize::{
-    MAX_FIRMWARE_CHARS, MAX_PCIE_LINK_CHARS, MAX_SERIAL_CHARS, MAX_STATE_CHARS,
-    MAX_TRANSPORT_CHARS, compose_vendor_model, is_physical_block_device_name,
-    nvme_controller_from_block_name, read_sysfs_i64, read_sysfs_sanitized, read_sysfs_trimmed,
-    read_sysfs_u64, sanitize_single_line,
+    MAX_FIRMWARE_CHARS, MAX_PCIE_LINK_CHARS, MAX_STATE_CHARS, MAX_TRANSPORT_CHARS,
+    compose_vendor_model, is_physical_block_device_name, nvme_controller_from_block_name,
+    read_sysfs_i64, read_sysfs_sanitized, read_sysfs_trimmed, read_sysfs_u64, sanitize_single_line,
 };
 use super::{BlockDeviceHealthInfo, DriveMediaKind, SmartHealthStatus};
 
@@ -76,6 +77,10 @@ fn detect_transport(name: &str, dev_sub: &Path, nvme_ctrl_dir: Option<&Path>) ->
                     .and_then(|d| read_sysfs_sanitized(&d.join("transport"), MAX_TRANSPORT_CHARS))
             })
             .unwrap_or_else(|| "nvme".to_string())
+    } else if name.starts_with("mmcblk") {
+        "mmc".into()
+    } else if name.starts_with("xvd") {
+        "xen".into()
     } else if name.starts_with("vd") {
         "virtio".to_string()
     } else {
@@ -91,16 +96,12 @@ fn detect_transport(name: &str, dev_sub: &Path, nvme_ctrl_dir: Option<&Path>) ->
         } else if resolved.contains("nvme") {
             "nvme".to_string()
         } else {
-            "sata".to_string()
+            String::new()
         }
     }
 }
 
-/// Probe physical block devices purely from sysfs roots (`/sys/block` & `/sys/class/nvme`).
-pub fn probe_block_devices_sysfs_in(
-    sys_block_root: &Path,
-    sys_nvme_root: &Path,
-) -> Vec<BlockDeviceHealthInfo> {
+pub(super) fn names(sys_block_root: &Path) -> Vec<String> {
     let Ok(entries) = fs::read_dir(sys_block_root) else {
         return Vec::new();
     };
@@ -112,104 +113,125 @@ pub fn probe_block_devices_sysfs_in(
         .take(MAX_BLOCK_ENTRIES)
         .collect();
     names.sort();
+    names
+}
 
-    let mut out = Vec::with_capacity(names.len());
-    for name in names {
-        let block_dir = sys_block_root.join(&name);
-        if block_dir.join("partition").exists() {
-            continue;
-        }
-        if read_sysfs_trimmed(&block_dir.join("hidden")).as_deref() == Some("1") {
-            continue;
-        }
+/// Cached kernel attributes only. Helper callers cannot accidentally
+/// perform a full hardware survey by passing a real sysfs root.
+pub fn probe_block_devices_sysfs_in(
+    blocks: &Path,
+    controllers: &Path,
+) -> Vec<BlockDeviceHealthInfo> {
+    names(blocks)
+        .into_iter()
+        .filter_map(|name| cached(blocks, controllers, name))
+        .collect()
+}
 
-        let sectors = read_sysfs_u64(&block_dir.join("size")).unwrap_or(0);
-        let size_bytes = sectors.saturating_mul(512);
-        let rotational = read_sysfs_u64(&block_dir.join("queue/rotational")).unwrap_or(0) != 0;
+pub(super) fn cached(
+    blocks: &Path,
+    controllers: &Path,
+    name: String,
+) -> Option<BlockDeviceHealthInfo> {
+    let dir = blocks.join(&name);
+    if dir.join("partition").try_exists().ok()?
+        || read_sysfs_trimmed(&dir.join("hidden")).as_deref() == Some("1")
+    {
+        return None;
+    }
+    let size_bytes = read_sysfs_u64(&dir.join("size"))
+        .unwrap_or(0)
+        .saturating_mul(512);
+    let rotation = read_sysfs_u64(&dir.join("queue/rotational"));
+    let rotational = rotation == Some(1);
+    let dev_sub = dir.join("device");
+    let ctrl = nvme_controller_from_block_name(&name).map(|c| controllers.join(c));
+    let vendor = read_sysfs_trimmed(&dev_sub.join("vendor"));
+    let raw_model = read_sysfs_trimmed(&dev_sub.join("model")).or_else(|| {
+        ctrl.as_ref()
+            .and_then(|d| read_sysfs_trimmed(&d.join("model")))
+    });
+    let model = compose_vendor_model(vendor, raw_model, &name);
+    let transport = detect_transport(&name, &dev_sub, ctrl.as_deref());
+    let media_kind = if name.starts_with("nvme") {
+        DriveMediaKind::NvmeSsd
+    } else if rotational {
+        DriveMediaKind::Hdd
+    } else if rotation == Some(0) {
+        DriveMediaKind::SataOrVirtualSsd
+    } else {
+        DriveMediaKind::Unknown
+    };
+    Some(BlockDeviceHealthInfo {
+        dev_path: format!("/dev/{name}"),
+        name,
+        model,
+        serial: None,
+        firmware_rev: None,
+        transport,
+        media_kind,
+        rotational,
+        size_bytes,
+        temp_c: None,
+        temp_crit_c: None,
+        nvme_wear_percent_used: None,
+        nvme_available_spare_percent: None,
+        power_on_hours: None,
+        media_errors: None,
+        pcie_link_speed: None,
+        nvme_state: None,
+        smart_status: SmartHealthStatus::NotChecked,
+        smart_detail: None,
+    })
+}
 
-        let dev_sub = block_dir.join("device");
-        let nvme_ctrl_dir = nvme_controller_from_block_name(&name).map(|c| sys_nvme_root.join(c));
-
-        let vendor = read_sysfs_trimmed(&dev_sub.join("vendor"));
-        let raw_model = read_sysfs_trimmed(&dev_sub.join("model")).or_else(|| {
+/// Invoked only for an explicitly selected row. Do not read a serial
+/// number or WWID. Those values neither pin a kernel object nor describe
+/// drive health and should not appear on screenshots or in diagnostics.
+pub(in crate::timers_smart) fn details(
+    row: &mut BlockDeviceHealthInfo,
+    blocks: &Path,
+    controllers: &Path,
+) {
+    let dev_sub = blocks.join(&row.name).join("device");
+    let nvme_ctrl_dir = nvme_controller_from_block_name(&row.name).map(|c| controllers.join(c));
+    let firmware_rev = read_sysfs_sanitized(&dev_sub.join("firmware_rev"), MAX_FIRMWARE_CHARS)
+        .or_else(|| {
             nvme_ctrl_dir
                 .as_ref()
-                .and_then(|d| read_sysfs_trimmed(&d.join("model")))
-        });
-        let model = compose_vendor_model(vendor, raw_model, &name);
+                .and_then(|d| read_sysfs_sanitized(&d.join("firmware_rev"), MAX_FIRMWARE_CHARS))
+        })
+        .or_else(|| read_sysfs_sanitized(&dev_sub.join("rev"), MAX_FIRMWARE_CHARS));
 
-        let serial = read_sysfs_sanitized(&dev_sub.join("serial"), MAX_SERIAL_CHARS)
-            .or_else(|| {
-                nvme_ctrl_dir
-                    .as_ref()
-                    .and_then(|d| read_sysfs_sanitized(&d.join("serial"), MAX_SERIAL_CHARS))
-            })
-            .or_else(|| read_sysfs_sanitized(&dev_sub.join("wwid"), MAX_SERIAL_CHARS));
-
-        let firmware_rev = read_sysfs_sanitized(&dev_sub.join("firmware_rev"), MAX_FIRMWARE_CHARS)
-            .or_else(|| {
-                nvme_ctrl_dir
-                    .as_ref()
-                    .and_then(|d| read_sysfs_sanitized(&d.join("firmware_rev"), MAX_FIRMWARE_CHARS))
-            })
-            .or_else(|| read_sysfs_sanitized(&dev_sub.join("rev"), MAX_FIRMWARE_CHARS));
-
-        let transport = detect_transport(&name, &dev_sub, nvme_ctrl_dir.as_deref());
-
-        let media_kind = if name.starts_with("nvme") {
-            DriveMediaKind::NvmeSsd
-        } else if rotational {
-            DriveMediaKind::Hdd
-        } else {
-            DriveMediaKind::SataOrVirtualSsd
-        };
-
-        let (mut temp_c, mut temp_crit_c) = read_hwmon_temps_in(&dev_sub);
-        if temp_c.is_none()
-            && let Some(ref ctrl_dir) = nvme_ctrl_dir
-        {
-            (temp_c, temp_crit_c) = read_hwmon_temps_in(ctrl_dir);
-        }
-
-        let nvme_state = nvme_ctrl_dir
-            .as_ref()
-            .and_then(|d| read_sysfs_sanitized(&d.join("state"), MAX_STATE_CHARS))
-            .or_else(|| read_sysfs_sanitized(&dev_sub.join("state"), MAX_STATE_CHARS));
-
-        let pcie_link_speed = nvme_ctrl_dir.as_ref().and_then(|ctrl_dir| {
-            let pci_dir = ctrl_dir.join("device");
-            if !crate::fs_safe::runtime_power::may_sample(&pci_dir) {return None;}
-            let speed = read_sysfs_sanitized(&pci_dir.join("current_link_speed"), MAX_PCIE_LINK_CHARS)?;
-            let width = read_sysfs_sanitized(&pci_dir.join("current_link_width"), 16);
-            let combined = match width {
-                Some(w) if !w.is_empty() => format!("{speed} x{w}"),
-                _ => speed,
-            };
-            sanitize_single_line(&combined, MAX_PCIE_LINK_CHARS)
-        });
-
-        out.push(BlockDeviceHealthInfo {
-            dev_path: format!("/dev/{name}"),
-            name,
-            model,
-            serial,
-            firmware_rev,
-            transport,
-            media_kind,
-            rotational,
-            size_bytes,
-            temp_c,
-            temp_crit_c,
-            nvme_wear_percent_used: None,
-            nvme_available_spare_percent: None,
-            power_on_hours: None,
-            media_errors: None,
-            pcie_link_speed,
-            nvme_state,
-            smart_status: SmartHealthStatus::ToolUnavailable,
-            smart_detail: None,
-        });
+    let (mut temp_c, mut temp_crit_c) = read_hwmon_temps_in(&dev_sub);
+    if temp_c.is_none()
+        && let Some(ref ctrl_dir) = nvme_ctrl_dir
+    {
+        (temp_c, temp_crit_c) = read_hwmon_temps_in(ctrl_dir);
     }
 
-    out
+    let nvme_state = nvme_ctrl_dir
+        .as_ref()
+        .and_then(|d| read_sysfs_sanitized(&d.join("state"), MAX_STATE_CHARS))
+        .or_else(|| read_sysfs_sanitized(&dev_sub.join("state"), MAX_STATE_CHARS));
+
+    let pcie_link_speed = nvme_ctrl_dir.as_ref().and_then(|ctrl_dir| {
+        let pci_dir = ctrl_dir.join("device");
+        if !crate::fs_safe::runtime_power::may_sample(&pci_dir) {
+            return None;
+        }
+        let speed = read_sysfs_sanitized(&pci_dir.join("current_link_speed"), MAX_PCIE_LINK_CHARS)?;
+        let width = read_sysfs_sanitized(&pci_dir.join("current_link_width"), 16);
+        let combined = match width {
+            Some(w) if !w.is_empty() => format!("{speed} x{w}"),
+            _ => speed,
+        };
+        sanitize_single_line(&combined, MAX_PCIE_LINK_CHARS)
+    });
+
+    row.firmware_rev = firmware_rev;
+    row.temp_c = temp_c;
+    row.temp_crit_c = temp_crit_c;
+    row.nvme_state = nvme_state;
+    row.pcie_link_speed = pcie_link_speed;
 }

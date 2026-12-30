@@ -1,6 +1,6 @@
 //! Unit tests for systemd timer validators, safety guards, formatters, and JSON/text parsers.
 //!
-//! - **Owns**: Offline tests for `timers_parse`, `timers_ctrl`, and `command_in_path` boundaries.
+//! - **Owns**: Offline tests for `timers_parse`, `timers_ctrl`, and system command lookup boundaries.
 //! - **Does NOT own**: Live `systemctl` calls or host mutations.
 
 use super::ALL_17_BIDI_CHARS;
@@ -208,7 +208,7 @@ Mon 2026-12-21 00:00:00 EST         2 days Mon 2026-12-14 00:00:12 EST          
 }
 
 #[test]
-fn validates_unit_boundaries_protected_trim_and_command_in_path() {
+fn validates_unit_boundaries_protected_trim_and_system_command_lookup() {
     assert!(TimerScope::User.is_user());
     assert!(!TimerScope::System.is_user());
 
@@ -282,7 +282,7 @@ fn validates_unit_boundaries_protected_trim_and_command_in_path() {
     }
 
     for bad_bin in ["", ".", "..", "dir/bin", "bad\0bin"] {
-        assert!(!command_in_path(bad_bin));
+        assert!(crate::cmd_env::resolve_polkit_target(bad_bin).is_none());
     }
 }
 

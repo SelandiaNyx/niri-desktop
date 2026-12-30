@@ -83,9 +83,11 @@ fn sanitizes_bidi_control_whitespace_order_and_follows_sysfs_symlinks() {
     fs::write(real_ctrl.join("hwmon0/temp1_input"), "42500\n").unwrap();
     fs::write(real_ctrl.join("hwmon0/temp1_crit"), "999999\n").unwrap();
 
-    let devs = probe_block_devices_sysfs_in(&sys_block, &sys_nvme);
+    let mut devs = probe_block_devices_sysfs_in(&sys_block, &sys_nvme);
     assert_eq!(devs.len(), 1);
     assert_eq!(devs[0].model, "WD Black SN850X");
+    assert!(devs[0].temp_c.is_none() && devs[0].firmware_rev.is_none());
+    sysfs_probe::details(&mut devs[0], &sys_block, &sys_nvme);
     assert_eq!(devs[0].firmware_rev.as_deref(), Some("620 311"));
     assert_eq!(devs[0].serial, None);
     assert!((devs[0].temp_c.unwrap() - 42.5).abs() < 0.01);
@@ -148,7 +150,7 @@ fn smartctl_lsblk_saturate_counters_guard_temps_and_reject_bad_dev_paths() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
-    let bad = rt.block_on(probe_single_smartctl_readonly("/etc/passwd"));
+    let bad = rt.block_on(probe_single_smartctl_readonly("/etc/passwd", None));
     assert_eq!(bad.status, SmartHealthStatus::Unsupported);
     assert_eq!(bad.detail, None);
 }
@@ -184,7 +186,7 @@ fn block_name_controller_vendor_model_and_sanitize_boundaries() {
     let len_64 = format!("sd{}", "a".repeat(62));
     assert_eq!(len_64.len(), 64);
     let len_65 = format!("sd{}", "a".repeat(63));
-    for good in ["nvme0n1", "nvme12n34", "sda", "sdzz", "vda", "vdz", &len_64] {
+    for good in ["nvme0n1", "nvme12n34", "sda", "sdzz", "vda", "vdz", "mmcblk0", "xvda", &len_64] {
         assert!(is_physical_block_device_name(good), "expected valid: {good}");
     }
     for bad in [
@@ -207,7 +209,9 @@ fn block_name_controller_vendor_model_and_sanitize_boundaries() {
         "hd0",
         "dm-0",
         "sr0",
-        "mmcblk0",
+        "mmcblk0boot0",
+        "mmcblk0p1",
+        "xvda1",
         "sd/a",
         "sd..a",
     ] {
@@ -356,8 +360,12 @@ fn sysfs_probe_handles_transports_temp_bounds_fallbacks_and_filters() {
     fs::create_dir_all(&hidden_blk).unwrap();
     fs::write(hidden_blk.join("hidden"), "1\n").unwrap();
 
-    let devs = probe_block_devices_sysfs_in(&sys_block, &sys_nvme);
+    let mut devs = probe_block_devices_sysfs_in(&sys_block, &sys_nvme);
     assert_eq!(devs.len(), 7);
+    for row in &mut devs {
+        assert!(row.temp_c.is_none() && row.pcie_link_speed.is_none());
+        sysfs_probe::details(row, &sys_block, &sys_nvme);
+    }
     let by_name = |n: &str| devs.iter().find(|d| d.name == n).unwrap();
 
     let sda = by_name("sda");
@@ -368,7 +376,7 @@ fn sysfs_probe_handles_transports_temp_bounds_fallbacks_and_filters() {
 
     let sdb = by_name("sdb");
     assert_eq!(sdb.transport, "virtio");
-    assert_eq!(sdb.serial.as_deref(), Some("WWID-123"));
+    assert!(sdb.serial.is_none());
     assert_eq!(sdb.firmware_rev.as_deref(), Some("REV1"));
     assert!((sdb.temp_c.unwrap() - 150.0).abs() < 0.01);
     assert!((sdb.temp_crit_c.unwrap() - 200.0).abs() < 0.01);
@@ -382,7 +390,7 @@ fn sysfs_probe_handles_transports_temp_bounds_fallbacks_and_filters() {
     assert_eq!(sdd.temp_crit_c, None);
 
     let sde = by_name("sde");
-    assert_eq!(sde.transport, "sata");
+    assert!(sde.transport.is_empty());
     assert_eq!(sde.temp_crit_c, None);
 
     let nvme = by_name("nvme1n1");
@@ -391,7 +399,7 @@ fn sysfs_probe_handles_transports_temp_bounds_fallbacks_and_filters() {
     assert_eq!(nvme.size_bytes, u64::MAX);
     assert_eq!(nvme.pcie_link_speed.as_deref(), Some("8.0 GT/s PCIe"));
     assert_eq!(nvme.nvme_state.as_deref(), Some("connecting"));
-    assert_eq!(nvme.smart_status, SmartHealthStatus::ToolUnavailable);
+    assert_eq!(nvme.smart_status, SmartHealthStatus::NotChecked);
 
     let vda = by_name("vda");
     assert_eq!(vda.transport, "virtio");
@@ -488,7 +496,7 @@ fn lsblk_json_handles_oversized_invalid_types_string_size_and_bidi() {
         .build()
         .unwrap();
     for bad_path in ["", "-j", "/dev/loop0", "/dev/nvme0n1p1", "/dev/../sda"] {
-        let res = rt.block_on(probe_single_smartctl_readonly(bad_path));
+        let res = rt.block_on(probe_single_smartctl_readonly(bad_path, None));
         assert_eq!(res.status, SmartHealthStatus::Unsupported);
         assert_eq!(res.detail, None);
     }

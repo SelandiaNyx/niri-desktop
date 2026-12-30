@@ -1,335 +1,209 @@
-//! Card `"net-cups-printers"` — Pure-Rust CUPS / IPP 2.0 printer and print-queue control.
-//!
-//! - **What this file owns**:
-//!   - Live printer inventory over `/run/cups/cups.sock` (`Idle`/`Processing`/`Stopped` badge,
-//!     optional marker level, default switcher, pause/resume toggle).
-//!   - Active print queue list with per-job cancel action.
-//! - **Explicitly does NOT own**: Printing dialogs, PPD drivers, or remote SSH/Tailscale toggles
-//!   (`remote_services.rs`).
-//! - **Degradation invariants**: When CUPS is absent or stopped, renders a calm empty state with
-//!   zero errors; all IPP calls run asynchronously via `coord.spawn_scoped`.
+//! Native net-cups-printers card. Only an explicit read may wake the
+//! local scheduler. No card visit, search, preview or repaint probes it.
+//! Queue changes require system authorization. Own-job cancellation
+//! never uses the administrator and has no recoverable document data.
 
-use std::cell::RefCell;
-use std::path::Path;
-use std::rc::{Rc, Weak};
+mod actions;
+mod confirm;
+mod copy;
+mod rows;
+#[cfg(test)]
+mod tests;
 
+use crate::domains::{
+    BadgeKind, DomainCoordinator, build_list, build_section_card, clear_box_children,
+    make_pill_button, set_badge_state,
+};
+use crate::runtime::StudioRuntime;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::os_convergence::{
-    CupsSnapshot, DEFAULT_CUPS_SOCKET_PATH, PrinterState, cups_cancel_job,
-    cups_set_default_printer, cups_set_printer_paused, probe_cups_snapshot,
+use niridesk_sys::os_convergence::cups_printers::{
+    CupsAction, CupsIssue, CupsSnapshot, PrintError, PrintJobState, PrintRequest, PrintReview,
+    PrinterState, probe_cups_snapshot,
+};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
 };
 
-use crate::domains::{
-    BadgeKind, DomainCoordinator, build_empty_state, build_list, build_list_row,
-    build_section_card, clear_box_children, make_pill_button, set_badge_state,
-};
-use crate::runtime::StudioRuntime;
+#[derive(Default)]
+struct State {
+    epoch: Cell<u64>,
+    busy: Cell<bool>,
+    prompt: confirm::Prompt,
+    undo: RefCell<Option<PrintRequest>>,
+    outcome: Cell<Option<&'static str>>,
+}
 
-const CUPS_LABEL_MAX_CHARS: usize = 96;
-const CUPS_ERROR_MAX_CHARS: usize = 200;
+/// Buttons own the controller. All reverse widget references must be
+/// weak, including the active dialog and temporary job rows.
+#[derive(Clone)]
+struct Card {
+    runtime: StudioRuntime,
+    coord: DomainCoordinator,
+    loc: UiLocale,
+    state: Rc<State>,
+    refresh: glib::WeakRef<gtk4::Button>,
+    undo: glib::WeakRef<gtk4::Button>,
+    feedback: glib::WeakRef<gtk4::Label>,
+    badge: glib::WeakRef<gtk4::Label>,
+    rows: glib::WeakRef<gtk4::Box>,
+}
 
-/// Weak handle to the card refresh closure so row action callbacks cannot form a strong `Rc` cycle.
-type RefreshSlot = Rc<RefCell<Option<Weak<dyn Fn()>>>>;
+impl Card {
+    fn current(&self, epoch: u64) -> bool {
+        self.state.epoch.get() == epoch
+            && !self.runtime.read_only_mode
+            && self
+                .refresh
+                .upgrade()
+                .is_some_and(|button| button.is_mapped())
+    }
 
-fn trigger_weak_refresh(slot: &RefreshSlot) {
-    let rf = slot
-        .try_borrow()
-        .ok()
-        .and_then(|g| g.as_ref().and_then(Weak::upgrade));
-    if let Some(f) = rf {
-        f();
+    fn sensitive(&self) {
+        let enabled = !self.state.busy.get() && !self.runtime.read_only_mode;
+        if let Some(list) = self.rows.upgrade() {
+            list.set_sensitive(enabled);
+        }
+        for widget in [&self.refresh, &self.undo]
+            .into_iter()
+            .filter_map(glib::WeakRef::upgrade)
+        {
+            widget.set_sensitive(enabled);
+        }
+    }
+
+    fn status(&self, kind: BadgeKind, message: &str) {
+        if let Some(badge) = self.badge.upgrade() {
+            set_badge_state(&badge, kind, message);
+        }
+    }
+    fn notice(&self, message: &str) {
+        if let Some(label) = self.feedback.upgrade() {
+            label.set_text(message);
+            label.set_visible(!message.is_empty());
+        }
+    }
+
+    fn reset(&self) -> u64 {
+        self.state.epoch.set(self.state.epoch.get().wrapping_add(1));
+        self.state.prompt.withdraw();
+        if let Some(rows) = self.rows.upgrade() {
+            clear_box_children(&rows);
+        }
+        if let Some(undo) = self.undo.upgrade() {
+            undo.set_visible(false);
+        }
+        self.state.epoch.get()
+    }
+
+    fn idle(&self) {
+        self.sensitive();
+        if self.state.busy.get() {
+            self.status(BadgeKind::Neutral, tr(self.loc, "核对中", "Checking"));
+            self.notice(tr(
+                self.loc,
+                "正在核对上一项操作…",
+                "Checking the previous action…",
+            ));
+        } else {
+            self.status(BadgeKind::Neutral, tr(self.loc, "待读取", "Not loaded"));
+            self.notice(self.state.outcome.take().unwrap_or_else(||tr(self.loc,
+                "读取可能会启动本机打印服务。仅显示已核实的队列和本人的未完成作业。",
+                "Loading may start the local print service. Only verified queues and your unfinished jobs are shown.")));
+        }
     }
 }
 
-use crate::domains::sanitize::{sanitize_error_text, sanitize_single_line as sanitize_cups_text};
-
-fn format_cups_error(raw: &str, loc: UiLocale) -> String {
-    let cleaned = sanitize_error_text(raw, CUPS_ERROR_MAX_CHARS);
-    let body = if cleaned.is_empty() {
-        tr(loc, "未知错误", "unknown error").to_string()
-    } else {
-        cleaned
-    };
-    match loc {
-        UiLocale::ZhCn => format!("打印操作失败：{body}"),
-        UiLocale::EnUs => format!("Print action failed: {body}"),
-    }
+fn caption(message: &str) -> gtk4::Label {
+    let label = gtk4::Label::new(Some(message));
+    label.add_css_class("nd-caption");
+    label.set_xalign(0.0);
+    label.set_wrap(true);
+    label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    label.set_hexpand(true);
+    label
 }
 
-/// Build Domain 5 card `"net-cups-printers"`.
-pub(in crate::domains::network_remote) fn build_cups_printers_card(
+pub(super) fn build_cups_printers_card(
     runtime: &StudioRuntime,
     coord: &DomainCoordinator,
     loc: UiLocale,
 ) -> gtk4::Box {
+    controls(runtime, coord, loc).0
+}
+
+fn controls(
+    runtime: &StudioRuntime,
+    coord: &DomainCoordinator,
+    loc: UiLocale,
+) -> (gtk4::Box, Card) {
     let (card, actions, body) = build_section_card(
-        tr(loc, "CUPS 打印机与队列", "CUPS Printers & Queue"),
+        tr(loc, "本机打印机与队列", "Local Printers & Queues"),
         Some(tr(
             loc,
-            "通过原生 IPP 协议直连本机 CUPS 服务，管理默认打印机、暂停状态与待打印任务。",
-            "Manage local CUPS printers, default destination, pause/resume, and print jobs over native IPP 2.0.",
+            "管理系统默认打印机和队列，取消本人的作业。不搜索远端打印机，不提交文档。",
+            "Manage the system default and local queues, or cancel your jobs. No remote discovery or document submission.",
         )),
     );
+    let badge = gtk4::Label::new(None);
+    badge.add_css_class("nd-badge");
+    actions.append(&badge);
+    let undo = make_pill_button(tr(loc, "撤销", "Undo"), false);
+    undo.set_visible(false);
+    actions.append(&undo);
+    let refresh = make_pill_button(tr(loc, "读取队列", "Load queues"), false);
+    actions.append(&refresh);
+    let feedback = caption("");
+    body.append(&feedback);
+    let rows = build_list();
+    body.append(&rows);
 
-    let refresh_btn = make_pill_button(tr(loc, "刷新", "Refresh"), false);
-    actions.append(&refresh_btn);
-
-    let printers_list = build_list();
-    let jobs_label = gtk4::Label::new(Some(tr(loc, "活跃打印队列", "Active Print Queue")));
-    jobs_label.add_css_class("nd-caption");
-    jobs_label.set_xalign(0.0);
-    let jobs_list = build_list();
-
-    body.append(&printers_list);
-    body.append(&jobs_label);
-    body.append(&jobs_list);
-
-    let do_refresh_slot: RefreshSlot = Rc::new(RefCell::new(None));
-    let do_refresh: Rc<dyn Fn()> = {
-        let rt = runtime.clone();
-        let cd = coord.clone();
-        let pl_w = printers_list.downgrade();
-        let jl_w = jobs_list.downgrade();
-        let jlbl_w = jobs_label.downgrade();
-        let rf_slot = Rc::clone(&do_refresh_slot);
-        let ro = runtime.read_only_mode;
-        Rc::new(move || {
-            let rt_bg = rt.clone();
-            let cd_done = cd.clone();
-            let pl_dw = pl_w.clone();
-            let jl_dw = jl_w.clone();
-            let jlbl_dw = jlbl_w.clone();
-            let rf_done = Rc::clone(&rf_slot);
-            cd.spawn_scoped(&rt, probe_cups_snapshot(), move |snap: CupsSnapshot| {
-                let (Some(pl_d), Some(jl_d), Some(jlbl_d)) =
-                    (pl_dw.upgrade(), jl_dw.upgrade(), jlbl_dw.upgrade())
-                else {
-                    return;
-                };
-                clear_box_children(&pl_d);
-                clear_box_children(&jl_d);
-
-                if !snap.cups_available {
-                    jlbl_d.set_visible(false);
-                    pl_d.append(&build_empty_state(
-                        "printer-symbolic",
-                        tr(loc, "CUPS 打印服务未运行", "CUPS service unavailable"),
-                        tr(
-                            loc,
-                            "安装并启动 CUPS 后即可在此管理无驱 IPP 打印机与任务队列。",
-                            "Install and start CUPS to manage IPP printers and queued jobs.",
-                        ),
-                    ));
-                    return;
-                }
-
-                jlbl_d.set_visible(true);
-                if snap.printers.is_empty() {
-                    pl_d.append(&build_empty_state(
-                        "printer-symbolic",
-                        tr(loc, "暂无已配置打印机", "No printers configured"),
-                        tr(loc, "添加 IPP 打印机后刷新即可管理。", "Add an IPP printer and refresh to manage it."),
-                    ));
-                } else {
-                    for p in &snap.printers {
-                        let safe_name = sanitize_cups_text(&p.name, CUPS_LABEL_MAX_CHARS);
-                        let raw_sub = if p.make_model.is_empty() {
-                            &p.info
-                        } else {
-                            &p.make_model
-                        };
-                        let safe_sub = sanitize_cups_text(raw_sub, CUPS_LABEL_MAX_CHARS);
-                        let row = build_list_row(
-                            Some("printer-symbolic"),
-                            if safe_name.is_empty() { "—" } else { &safe_name },
-                            if safe_sub.is_empty() { None } else { Some(&safe_sub) },
-                            false,
-                        );
-                        row.title.add_css_class("nd-user-content");
-                        if let Some(sub) = &row.subtitle {
-                            sub.add_css_class("nd-user-content");
-                        }
-
-                        let state_badge = gtk4::Label::new(None);
-                        state_badge.add_css_class("nd-badge");
-                        let (kind, lbl) = match p.state {
-                            PrinterState::Idle => (BadgeKind::Ok, tr(loc, "空闲", "Idle")),
-                            PrinterState::Processing => (BadgeKind::Warn, tr(loc, "打印中", "Printing")),
-                            PrinterState::Stopped => (BadgeKind::Err, tr(loc, "已暂停", "Stopped")),
-                            PrinterState::Unknown => (BadgeKind::Neutral, tr(loc, "未知", "Unknown")),
-                        };
-                        set_badge_state(&state_badge, kind, lbl);
-                        row.trailing.append(&state_badge);
-
-                        if let Some(pct) = p.marker_level_pct {
-                            let ink = gtk4::Label::new(Some(&format!("{pct}%")));
-                            ink.add_css_class("nd-badge");
-                            row.trailing.append(&ink);
-                        }
-
-                        if p.is_default {
-                            let def_b = gtk4::Label::new(None);
-                            def_b.add_css_class("nd-badge");
-                            set_badge_state(&def_b, BadgeKind::Ok, tr(loc, "默认", "Default"));
-                            row.trailing.append(&def_b);
-                        } else {
-                            let def_btn = make_pill_button(tr(loc, "设为默认", "Set Default"), false);
-                            def_btn.set_sensitive(!ro);
-                            let name = p.name.clone();
-                            let rt_c = rt_bg.clone();
-                            let cd_c = cd_done.clone();
-                            let rf_c = Rc::clone(&rf_done);
-                            def_btn.connect_clicked(move |_| {
-                                let n = name.clone();
-                                let cd_end = cd_c.clone();
-                                let rf_end = Rc::clone(&rf_c);
-                                cd_c.spawn_scoped(
-                                    &rt_c,
-                                    async move {
-                                        cups_set_default_printer(
-                                            Path::new(DEFAULT_CUPS_SOCKET_PATH),
-                                            &n,
-                                        )
-                                        .await
-                                    },
-                                    move |r| match r {
-                                        Ok(()) => {
-                                            cd_end.toast(tr(
-                                                loc,
-                                                "已设为默认打印机。",
-                                                "Default printer updated.",
-                                            ));
-                                            trigger_weak_refresh(&rf_end);
-                                        }
-                                        Err(e) => {
-                                            cd_end.toast(&format_cups_error(&e.to_string(), loc));
-                                        }
-                                    },
-                                );
-                            });
-                            row.trailing.append(&def_btn);
-                        }
-
-                        let will_pause = p.state != PrinterState::Stopped;
-                        let pr_btn = make_pill_button(
-                            if will_pause {
-                                tr(loc, "暂停", "Pause")
-                            } else {
-                                tr(loc, "恢复", "Resume")
-                            },
-                            false,
-                        );
-                        pr_btn.set_sensitive(!ro);
-                        let pname = p.name.clone();
-                        let rt_p = rt_bg.clone();
-                        let cd_p = cd_done.clone();
-                        let rf_p = Rc::clone(&rf_done);
-                        pr_btn.connect_clicked(move |_| {
-                            let n = pname.clone();
-                            let cd_end = cd_p.clone();
-                            let rf_end = Rc::clone(&rf_p);
-                            cd_p.spawn_scoped(
-                                &rt_p,
-                                async move {
-                                    cups_set_printer_paused(
-                                        Path::new(DEFAULT_CUPS_SOCKET_PATH),
-                                        &n,
-                                        will_pause,
-                                    )
-                                    .await
-                                },
-                                move |r| match r {
-                                    Ok(()) => {
-                                        cd_end.toast(if will_pause {
-                                            tr(loc, "打印机已暂停。", "Printer paused.")
-                                        } else {
-                                            tr(loc, "打印机已恢复。", "Printer resumed.")
-                                        });
-                                        trigger_weak_refresh(&rf_end);
-                                    }
-                                    Err(e) => cd_end.toast(&format_cups_error(&e.to_string(), loc)),
-                                },
-                            );
-                        });
-                        row.trailing.append(&pr_btn);
-                        pl_d.append(&row.root);
-                    }
-                }
-
-                if snap.jobs.is_empty() {
-                    let idle = gtk4::Label::new(Some(tr(loc, "当前没有待处理打印任务。", "No active print jobs.")));
-                    idle.add_css_class("nd-caption");
-                    idle.set_xalign(0.0);
-                    idle.set_margin_top(4);
-                    jl_d.append(&idle);
-                } else {
-                    for j in &snap.jobs {
-                        let safe_title = sanitize_cups_text(&j.title, CUPS_LABEL_MAX_CHARS);
-                        let safe_printer =
-                            sanitize_cups_text(&j.printer_name, CUPS_LABEL_MAX_CHARS);
-                        let safe_state = sanitize_cups_text(&j.state, CUPS_LABEL_MAX_CHARS);
-                        let title = if safe_title.is_empty() {
-                            format!("#{}", j.id)
-                        } else {
-                            format!("#{} · {safe_title}", j.id)
-                        };
-                        let sub = format!("{safe_printer} · {safe_state}");
-                        let row = build_list_row(
-                            Some("document-print-symbolic"),
-                            &title,
-                            Some(&sub),
-                            false,
-                        );
-                        row.title.add_css_class("nd-user-content");
-                        if let Some(sub) = &row.subtitle {
-                            sub.add_css_class("nd-user-content");
-                        }
-                        let cancel_btn = make_pill_button(tr(loc, "取消", "Cancel"), false);
-                        cancel_btn.set_sensitive(!ro);
-                        let jid = j.id;
-                        let rt_j = rt_bg.clone();
-                        let cd_j = cd_done.clone();
-                        let rf_j = Rc::clone(&rf_done);
-                        cancel_btn.connect_clicked(move |_| {
-                            let cd_end = cd_j.clone();
-                            let rf_end = Rc::clone(&rf_j);
-                            cd_j.spawn_scoped(
-                                &rt_j,
-                                async move {
-                                    cups_cancel_job(Path::new(DEFAULT_CUPS_SOCKET_PATH), jid).await
-                                },
-                                move |r| match r {
-                                    Ok(()) => {
-                                        cd_end.toast(tr(
-                                            loc,
-                                            "已取消打印任务。",
-                                            "Print job canceled.",
-                                        ));
-                                        trigger_weak_refresh(&rf_end);
-                                    }
-                                    Err(e) => cd_end.toast(&format_cups_error(&e.to_string(), loc)),
-                                },
-                            );
-                        });
-                        row.trailing.append(&cancel_btn);
-                        jl_d.append(&row.root);
-                    }
-                }
-            });
-        })
+    let view = Card {
+        runtime: runtime.clone(),
+        coord: coord.clone(),
+        loc,
+        state: Rc::default(),
+        refresh: refresh.downgrade(),
+        undo: undo.downgrade(),
+        feedback: feedback.downgrade(),
+        rows: rows.downgrade(),
+        badge: badge.downgrade(),
     };
-
-    if let Ok(mut slot) = do_refresh_slot.try_borrow_mut() {
-        *slot = Some(Rc::downgrade(&do_refresh));
+    view.sensitive();
+    if runtime.read_only_mode {
+        view.status(BadgeKind::Neutral, tr(loc, "只读预览", "Preview"));
+        view.notice(tr(
+            loc,
+            "预览不会访问本机打印服务。",
+            "Preview does not access the print service.",
+        ));
+        return (card, view);
     }
 
-    {
-        let rf = Rc::clone(&do_refresh);
-        refresh_btn.connect_clicked(move |_| rf());
-    }
-
-    do_refresh();
-    card
+    let on_map = view.clone();
+    refresh.connect_map(move |_| on_map.idle());
+    let off = view.clone();
+    refresh.connect_unmap(move |_| {
+        off.reset();
+    });
+    let closing = view.clone();
+    card.connect_destroy(move |_| {
+        closing.reset();
+    });
+    let fetch = view.clone();
+    refresh.connect_clicked(move |_| fetch.load());
+    let restore = view.clone();
+    undo.connect_clicked(move |button| {
+        // An inverse becomes visible only after validation against a
+        // fresh snapshot. Retained hidden buttons must not trigger it.
+        if button.is_mapped() {
+            let inverse = restore.state.undo.borrow().clone();
+            if let Some(request) = inverse {
+                restore.review(request, true, restore.state.epoch.get());
+            }
+        }
+    });
+    (card, view)
 }

@@ -2,7 +2,6 @@
 //! firmware & Thunderbolt/USB trust, CUPS IPP, OOBE eligibility, and rail layout edge cases.
 
 use std::fs;
-use std::path::PathBuf;
 
 use super::super::*;
 use super::TempDirGuard;
@@ -56,35 +55,21 @@ fn firmware_and_thunderbolt_usb_trust_redaction() {
     assert_eq!(devices[1].authorized, None);
 }
 
-#[tokio::test]
-async fn cups_ipp_encode_parse_and_missing_socket_graceful() {
-    let req = encode_ipp_request(0x4002, 42, &[]);
-    assert_eq!((req[0], req[1]), (2, 0));
-    assert_eq!(u16::from_be_bytes([req[2], req[3]]), 0x4002);
-    assert_eq!(*req.last().unwrap(), 0x03);
-
-    let mut resp = vec![2, 0, 0, 0, 0, 0, 0, 42, 0x04];
-    for (tag, name, val) in [
-        (0x42_u8, "printer-name", b"Office_Laser".as_slice()),
-        (0x41, "printer-info", b"Studio LaserJet".as_slice()),
-        (0x23, "printer-state", &3_u32.to_be_bytes()),
-        (0x22, "printer-is-accepting-jobs", &[1]),
-        (0x21, "marker-levels", &75_u32.to_be_bytes()),
-    ] {
-        resp.push(tag);
-        resp.extend_from_slice(&(name.len() as u16).to_be_bytes());
-        resp.extend_from_slice(name.as_bytes());
-        resp.extend_from_slice(&(val.len() as u16).to_be_bytes());
-        resp.extend_from_slice(val);
+#[test]
+fn cups_administration_never_accepts_a_job_or_arbitrary_endpoint() {
+    // IPP roundtrips, malformed replies and missing sockets are exercised
+    // at the private codec boundary in niridesk_config::cups::tests.
+    use niridesk_config::cups::{Request, VERSION};
+    for verb in ["pause", "resume", "default"] {
+        let args = [VERSION.into(), verb.into(), "a".repeat(64)];
+        assert_eq!(Request::parse(&args).unwrap().arguments(), args);
     }
-    resp.push(0x03);
-    let parsed = parse_ipp_response(&resp).expect("valid synthetic IPP response");
-    assert_eq!((parsed.status_code, parsed.request_id, parsed.groups.len()), (0, 42, 1));
-    assert!(validate_cups_printer_name("Office_Laser-1").is_ok());
-    assert!(validate_cups_printer_name("../bad").is_err());
-
-    let missing = probe_cups_snapshot_at(&PathBuf::from("/nonexistent/cups.sock")).await;
-    assert!(!missing.cups_available && missing.printers.is_empty());
+    for verb in ["cancel", "print", "discover", "remove"] {
+        assert!(Request::parse(&[VERSION.into(), verb.into(), "a".repeat(64)]).is_none());
+    }
+    for value in ["/run/untrusted.sock", "https://remote", "job-12", "../bad"] {
+        assert!(Request::parse(&[VERSION.into(), "pause".into(), value.into()]).is_none());
+    }
 }
 
 #[test]
