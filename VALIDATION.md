@@ -13,6 +13,8 @@ NiriDesk 采用多层确定性验证门禁，所有检查均可在不干扰宿�
 ### 隔离环境与复验范围
 
 - 默认壁纸在私有显示环境运行 `cargo test --offline --locked -p niridesk-sys -p niridesk-shell --lib -- default_stage:: default_handoff:: backend::wallpaper:: default_backdrop:: --test-threads=1 --nocapture`。确认出现 `DEFAULT_BACKDROP_VERIFIED` 和 `WALLPAPER_REPLY_VERIFIED`。另在双屏隔离桌面检查空白账户首启的背景层数量、切换图片、播放视频和 Stage 退场。显式选择的媒体以各自的回退策略为准。 对照视频被拒且无预览、缓存文件移除、连续选择后旧回复迟到、渲染端断开的反馈。提前拒绝时核实原画面和已保存的选择。
+- 受管视频运行 `cargo test --offline --locked -p niridesk-wallpaperd -p niridesk-sys -p niridesk-ipc -p niridesk-protocol --lib -- managed:: wallpaperd_e2e:: wallpaper::tests::peer:: wallpaper_result:: --test-threads=1`。模拟断线、过期、少一块屏幕及旧版本。私有双输出桌面另查每屏媒体路径、实际解码尺寸、已提交版本及选择文件，包含首次损坏、替换失败、同文件重选、全局视频转静图和损坏偏好。仅计图层无法发现空屏。 额外验证手工进程不被接管、Shell 异常退出后原播放器能按新版本交接。
+- GTK 背景在支持图层协议的私有双输出会话运行 `cargo test --offline --locked -p niridesk-shell --lib -- surfaces::wallpaper::surface::outputs:: default_backdrop:: backend::wallpaper::prepare:: --test-threads=1 --nocapture`。检查 `WALLPAPER_OUTPUTS_VERIFIED 2`、`WALLPAPER_PREVIEW_VERIFIED` 和每屏图层的实际缓冲。核对损坏首选、同路径文件变更、重新接入和零输出恢复。无图形环境的成功退出无法替代这些检查。
 - 在私有 D-Bus、离线 Arch 双输出虚拟机里用 Niri 的输出和图层列表对照 Stage 的 `Ping`。先检查默认、跟随、全屏复制三种放置策略，再隐藏、旋转、改变分数缩放、依次断开两屏并接回。每次核对进程、连接器、逻辑尺寸、缩放、壁纸和侧栏数量。用虚拟鼠标核对不同屏幕上的时钟、启动器、滚轮和右键动作。让出背景时另测重复请求、过期图片路径及旧版显式清屏。
 - 同一环境下用 PipeWire 空输出接收校准噪声和静音样本。有效声音触发绘帧，持续静音、减少动态效果、隐藏侧栏均无额外绘帧。主屏、副屏、播放结束、隐藏、全断开及恢复后，分别等待稳定再取样。七段各 3 秒的样本中，`/proc/<pid>/stat` 用户态和内核态计时均无增加，Wayland 未新增帧回调。240 轮切换及边界检查共核对 993 个状态。以上为虚拟 KMS 和软件渲染实测，未覆盖物理多显卡、混合刷新率及显示器休眠。
 - 回调生命周期另用 `cargo test --locked --offline -p niridesk-stage retiring_and_replacing_a_view` 复验。用同一双屏负载在预热后和反复换屏后采集存活对象，核对客户端回调是否随轮数增加。驻留内存还包含分配器的空闲页与文件映射，单凭这个指标无法判断回调是否泄漏。
@@ -21,7 +23,7 @@ NiriDesk 采用多层确定性验证门禁，所有检查均可在不干扰宿�
 
 Shell 守护进程的独立集成测试用 `gtk4-broadwayd` 建立本地 Unix 图形连接和单独的无激活总线，检查两种编码、服务注册、托盘、通知和退出清理。即使没有继承显示也运行这些测试。Wayland 图层和虚拟输入另按第 2 节验证。
 
-- 任务管理器运行 `cargo test --offline --locked -p niridesk-studio -p niridesk-sys --lib -- task_manager:: task_manager_tree:: process_tree:: process_ctrl::`。在隔离桌面用带有合成参数的测试进程观察文件打开次数。核对启动、离开页面和重新进入时的采样差异，按编号可检索，按参数不应命中。查看、收起、刷新和切页后复核参数是否已清空。
+- 任务管理器运行 `cargo test --offline --locked -p niridesk-studio -p niridesk-sys --lib -- task_manager:: task_manager_tree:: process_tree:: process_ctrl::`。在隔离桌面用带有合成参数的测试进程观察文件打开次数。核对启动、离开页面和重新进入时的采样差异，按编号可检索，按参数不应命中。查看、收起、刷新和切页后复核参数是否已清空。 另用新建的网络命名空间、重复文件描述符和未归属套接字复验端点。检查空命令行、权限拒绝和重读前后身份替换。
 - 对两种语言实测平铺列表、组内分页、所有可见组同时展开、编号直达与旧按钮。分别构造同名用户服务、跨目录容器、无法读取的归属和混合进程树。仅在一次性系统上用临时账户测试进程号复用、确认期间迁移、组内成员退出与分批失败。检查已完成、已退出和未完成数量。
 - 用 `cargo test --offline --locked -p niridesk-sys -p niridesk-shell -p niridesk-stage --lib -- fdinfo:: gpu_sampler:: process_results:: process_records:: telemetry_cells::` 核对预算、坏计数、休眠、缺值和真零。检查命令面板只展示本次检索的结果。用 `cargo test --offline --locked -p niridesk-ctl actions::dispatch::tests` 核对同一失败的中英文与结构化输出。
 - 快捷键解析测试 `parses_packaged_keybindings_recursively_without_a_live_session` 用私有文件复现分布式配置。分别在普通检出及组可写归档中运行，确认归档模式不会传递给测试目录。再把一份实际引用的文件设为组可写，解析必须拒绝。

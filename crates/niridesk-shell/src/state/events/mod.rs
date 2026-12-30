@@ -17,7 +17,7 @@ mod ui_event;
 #[cfg(test)]
 mod tests;
 
-pub use backend_command::BackendCommand;
+pub use backend_command::{BackendCommand, WallpaperChoice};
 pub use performance::{PerformanceOp, PerformanceRequest};
 pub use types::{OmniMode, PowerActionKind, QuickDeckSection, SecretBytes};
 pub use ui_event::{UiEvent, WorkspaceEdit};

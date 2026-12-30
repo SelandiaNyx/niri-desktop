@@ -13,17 +13,21 @@
 //!   - `poll_video_finished` suppresses duplicate advances while paused or within the 5s cooldown.
 
 use std::collections::VecDeque;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::super::instance::RendererInstance;
 use niridesk_ipc::wallpaper::{
     SetFitModeRequest as WallpaperdSetFitModeRequest, WallpaperEvent as WallpaperdEvent,
     WallpaperdClient, default_socket_path as default_wallpaperd_socket_path,
 };
 use tokio::sync::Notify;
 
+use super::super::state::{
+    WallpaperDisplayPrefs, WallpaperEnginePrefs, resolve_effective_fit_mode,
+};
+use super::super::{clamp_playback_speed, is_process_alive, resolve_suite_binary};
 use super::ActiveWallpaperdState;
 use super::sanitize::{
     MAX_WALLPAPERD_RECENT_EVENTS, WALLPAPERD_AVAIL_TIMEOUT, WALLPAPERD_CONTROL_TIMEOUT,
@@ -31,19 +35,13 @@ use super::sanitize::{
 };
 use super::to_wallpaperd_fit_mode;
 use super::to_wallpaperd_layer;
-use super::super::state::{
-    WallpaperDisplayPrefs, WallpaperEnginePrefs, resolve_effective_fit_mode,
-};
-use super::super::{
-    clamp_playback_speed, is_process_alive, resolve_suite_binary, runtime_renderer_pid_path,
-};
 
 /// Encapsulated `niridesk-wallpaperd` client connection, event subscriber, and child lifecycle state.
 pub(crate) struct WallpaperdSession {
     pub(super) socket: PathBuf,
     pub(super) binary_override: Option<Option<PathBuf>>,
-    pub(crate) spawned_by_self: bool,
-    pub(crate) spawned_pid: Option<u32>,
+    pub(super) instance: Option<RendererInstance>,
+    pub(super) managed: Option<niridesk_ipc::wallpaper::ManagedState>,
     pub(crate) active: Option<ActiveWallpaperdState>,
     pub(super) pending_eof: Arc<Mutex<Option<String>>>,
     pub(super) eof_notify: Arc<Notify>,
@@ -58,8 +56,8 @@ impl WallpaperdSession {
         Self {
             socket: default_wallpaperd_socket_path(),
             binary_override: None,
-            spawned_by_self: false,
-            spawned_pid: None,
+            instance: None,
+            managed: None,
             active: None,
             pending_eof: Arc::new(Mutex::new(None)),
             eof_notify: Arc::new(Notify::new()),
@@ -77,7 +75,10 @@ impl WallpaperdSession {
     }
 
     pub(crate) fn set_socket_path(&mut self, socket_path: impl Into<PathBuf>) {
-        self.socket = socket_path.into();
+        // An endpoint override may not redirect the current session.
+        if self.instance.is_none() {
+            self.socket = socket_path.into();
+        }
     }
 
     #[cfg(test)]
@@ -86,7 +87,11 @@ impl WallpaperdSession {
     }
 
     pub(crate) fn client(&self) -> WallpaperdClient {
-        WallpaperdClient::new(&self.socket)
+        let client = WallpaperdClient::new(&self.socket);
+        match &self.instance {
+            Some(instance) => client.with_peer(instance.peer()),
+            None => client,
+        }
     }
 
     pub(crate) fn eof_notifier(&self) -> Arc<Notify> {
@@ -116,7 +121,18 @@ impl WallpaperdSession {
     }
 
     pub(crate) fn spawned_by_self(&self) -> bool {
-        self.spawned_by_self
+        self.instance.as_ref().is_some_and(RendererInstance::owns)
+    }
+
+    // Reset the slots themselves. A task cancelled while publishing its
+    // final event can only update the retired queue, never the next session.
+    pub(super) fn reset_events(&mut self) {
+        if let Some(task) = self.sub_task.take() {
+            task.abort();
+        }
+        self.latest_color_field = Arc::default();
+        self.pending_eof = Arc::default();
+        self.recent_events = Arc::default();
     }
 
     pub(crate) fn active_pid(&self) -> Option<u32> {
@@ -154,18 +170,16 @@ impl WallpaperdSession {
     /// Reap an unexpected `niridesk-wallpaperd` exit and return its static backdrop fallback.
     pub(crate) fn poll_exited(&mut self) -> Option<Option<PathBuf>> {
         let wd = self.active.as_ref()?;
-        if wd.pid <= 1 || is_process_alive(wd.pid) {
+        if self.instance.as_ref().map_or_else(
+            || wd.pid <= 1 || is_process_alive(wd.pid),
+            RendererInstance::alive,
+        ) {
             return None;
         }
         let old = self.active.take()?;
-        if let Some(task) = self.sub_task.take() {
-            task.abort();
-        }
-        if self.spawned_pid == Some(old.pid) {
-            self.spawned_by_self = false;
-            self.spawned_pid = None;
-            let _ = fs::remove_file(runtime_renderer_pid_path());
-        }
+        self.reset_events();
+        self.instance = None;
+        self.managed = None;
         Some(old.backdrop_fallback)
     }
 
@@ -215,7 +229,7 @@ impl WallpaperdSession {
         finite_playback: bool,
         output_dims: Option<(u32, u32)>,
     ) -> bool {
-        if validate_runtime_socket_path(&self.socket).is_err() {
+        if !self.can_control().await {
             return false;
         }
         let speed = clamp_playback_speed(engine_prefs.speed);
@@ -267,7 +281,7 @@ impl WallpaperdSession {
         else {
             return;
         };
-        if was_paused == should_pause {
+        if was_paused == should_pause || !self.can_control().await {
             return;
         }
         let client = self.client().with_timeout(WALLPAPERD_CONTROL_TIMEOUT);
@@ -282,7 +296,7 @@ impl WallpaperdSession {
     }
 
     pub(crate) async fn sync_audio(&self, mute_now: bool, volume: u8) {
-        if validate_runtime_socket_path(&self.socket).is_err() {
+        if !self.can_control().await {
             return;
         }
         let Some(output_name) = self.active.as_ref().map(|w| w.output_name.clone()) else {
@@ -292,5 +306,15 @@ impl WallpaperdSession {
         let _ = client
             .set_audio(Some(mute_now), Some(clamp_volume(volume)), output_name)
             .await;
+    }
+}
+
+impl Drop for WallpaperdSession {
+    fn drop(&mut self) {
+        // Dropping a Tokio handle detaches its task. Explicitly stop a
+        // subscription even when its external server stays alive.
+        if let Some(task) = self.sub_task.take() {
+            task.abort();
+        }
     }
 }

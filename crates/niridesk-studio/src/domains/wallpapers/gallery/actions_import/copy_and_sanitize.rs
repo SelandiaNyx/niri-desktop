@@ -40,21 +40,27 @@ pub(super) fn format_import_outcome_message(
     applied: bool,
     loc: UiLocale,
 ) -> &'static str {
-    match (newly_copied, applied, loc) {
-        (true, true, UiLocale::ZhCn) => "已导入本地壁纸目录并立即应用。",
-        (false, true, UiLocale::ZhCn) => "检测到内容完全相同的壁纸，已自动去重并应用已有文件。",
-        (true, false, UiLocale::ZhCn) => "已导入本地壁纸目录（未连接到桌面守护进程）。",
-        (false, false, UiLocale::ZhCn) => "检测到相同壁纸，已自动去重并选中已有文件。",
-        (true, true, UiLocale::EnUs) => "Imported into local wallpaper directory and applied.",
-        (false, true, UiLocale::EnUs) => {
-            "Identical file already exists; deduplicated and applied existing wallpaper."
-        }
-        (true, false, UiLocale::EnUs) => {
-            "Imported into local wallpaper directory; shell daemon unreachable."
-        }
-        (false, false, UiLocale::EnUs) => {
-            "Identical file already exists; deduplicated and selected existing wallpaper."
-        }
+    match (newly_copied, applied) {
+        (true, true) => tr(
+            loc,
+            "已导入壁纸，桌面已接收选择。",
+            "Wallpaper imported and selection accepted.",
+        ),
+        (false, true) => tr(
+            loc,
+            "已去重并复用相同文件，桌面已接收选择。",
+            "File deduplicated and selection accepted.",
+        ),
+        (true, false) => tr(
+            loc,
+            "已导入本地壁纸目录。",
+            "Wallpaper imported into the local folder.",
+        ),
+        (false, false) => tr(
+            loc,
+            "已去重并复用本地相同文件。",
+            "File deduplicated. Reused the existing copy.",
+        ),
     }
 }
 
@@ -96,11 +102,7 @@ pub(super) fn format_dedupe_confirm_copy(
     (heading, body, accept)
 }
 
-pub(super) fn format_dedupe_result_message(
-    trashed: usize,
-    failed: usize,
-    loc: UiLocale,
-) -> String {
+pub(super) fn format_dedupe_result_message(trashed: usize, failed: usize, loc: UiLocale) -> String {
     match (loc, failed) {
         (UiLocale::ZhCn, 0) => format!("已将 {trashed} 个重复壁纸移入回收站。"),
         (UiLocale::ZhCn, f) => format!("已移入回收站 {trashed} 个文件，另有 {f} 个移动失败。"),

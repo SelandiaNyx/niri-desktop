@@ -17,8 +17,8 @@ use thiserror::Error;
 use tokio::sync::oneshot;
 
 pub use niridesk_protocol::wallpaper::{
-    DaemonStatus, IpcRequest, IpcResponse, LoadRequest, OutputStatus, SetFitModeRequest,
-    WallpaperEvent,
+    DaemonStatus, IpcRequest, IpcResponse, LoadRequest, ManagedRequest, ManagedState, OutputStatus,
+    SetFitModeRequest, WallpaperEvent,
 };
 
 /// Safety cap for a single incoming NDJSON request line (64 KiB).
@@ -64,5 +64,8 @@ pub enum IpcError {
 /// Command envelope forwarded from the async IPC server to the daemon main loop.
 pub struct IncomingIpcCommand {
     pub request: IpcRequest,
+    /// The kernel supplies the caller identity. A legacy daemon can still
+    /// serve standalone clients on systems without peer pidfd support.
+    pub caller: Option<crate::renderer::RendererPeer>,
     pub reply_tx: oneshot::Sender<IpcResponse>,
 }

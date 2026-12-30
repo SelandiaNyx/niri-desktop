@@ -323,6 +323,7 @@ pub(in crate::daemon) fn handle_ipc_request(
             }
         }
         DaemonRequest::WallpaperCycle => {
+            if !rc_coord.borrow().model.ephemeral { return wallpaper::unconfirmed(); }
             handle_ui_event(rc_coord, UiEvent::CycleWallpaper);
             DaemonResponse::Ack {
                 message: "wallpaper cycled".to_string(),
@@ -332,6 +333,7 @@ pub(in crate::daemon) fn handle_ipc_request(
             media_perf_theme::handle_wallpaper_set(rc_coord, path)
         }
         DaemonRequest::WallpaperReloadDisplay => {
+            if !rc_coord.borrow().model.ephemeral { return wallpaper::unconfirmed(); }
             handle_ui_event(rc_coord, UiEvent::WallpaperReloadDisplay);
             DaemonResponse::Ack {
                 message: "wallpaper display updated".to_string(),

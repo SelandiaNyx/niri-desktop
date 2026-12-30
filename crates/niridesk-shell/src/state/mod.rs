@@ -33,7 +33,7 @@ mod time_calendar;
 mod tests;
 
 pub use events::{
-    WorkspaceEdit,
+    WorkspaceEdit, WallpaperChoice,
     BackendCommand, OmniMode, PerformanceOp, PerformanceRequest, PowerActionKind, QuickDeckSection, SecretBytes, UiEvent,
 };
 pub use model::ShellModel;

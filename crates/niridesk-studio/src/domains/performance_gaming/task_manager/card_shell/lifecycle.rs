@@ -106,6 +106,7 @@ pub(super) fn build_render_and_refresh(
                 pending_render: &pend_r,
                 locale: loc,
                 self_pid: std::process::id() as i32,
+                observations: &procs_snap.observations,
             };
             let opts = ProcessViewOptions {
                 scope: scope_c.get(),

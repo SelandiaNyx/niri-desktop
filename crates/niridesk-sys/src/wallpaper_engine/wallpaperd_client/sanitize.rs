@@ -39,11 +39,11 @@ pub(super) const WALLPAPERD_READY_TIMEOUT: Duration = Duration::from_millis(2500
 pub(super) const WALLPAPERD_READY_PING_TIMEOUT: Duration = Duration::from_millis(200);
 /// Timeout waiting for `Subscribe` handshake acknowledgement.
 pub(super) const WALLPAPERD_SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(2);
-/// Timeout for a `Load` NDJSON request/reply round-trip.
-pub(super) const WALLPAPERD_LOAD_TIMEOUT: Duration = Duration::from_secs(4);
+/// Shared budget for spawn, authentication, preparation and a visible first frame.
+pub(super) const WALLPAPERD_LOAD_TIMEOUT: Duration = Duration::from_millis(2850);
 /// Timeout for live control updates (`SetFitMode`, `SetAudio`, `SetSpeed`, `SetLayer`, `SetPaused`).
 pub(super) const WALLPAPERD_CONTROL_TIMEOUT: Duration = Duration::from_millis(600);
-/// Timeout for graceful IPC `Shutdown` before `SIGTERM` fallback on self-spawned daemons.
+/// Deadline to confirm retirement of exactly the pinned managed instance.
 pub(super) const WALLPAPERD_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(450);
 
 /// Return `true` if `bytes` contains a NUL byte or any ASCII control character.
@@ -164,15 +164,4 @@ pub(super) fn sanitize_hwdec_pref(engine_prefs: &WallpaperEnginePrefs) -> String
         return "vaapi".to_string();
     }
     sanitize_hwdec_token(engine_prefs.sanitized_hwdec()).to_string()
-}
-
-/// Safely convert a validated child PID (`> 1` and `!= current_pid`) to `libc::pid_t`.
-///
-/// Prevents casting a `u32 > i32::MAX` to a negative `pid_t`, which would cause `libc::kill`
-/// to signal a process group instead of the single child process.
-pub(super) fn safe_child_pid_t(pid: u32) -> Option<libc::pid_t> {
-    if pid <= 1 || pid == std::process::id() {
-        return None;
-    }
-    libc::pid_t::try_from(pid).ok()
 }

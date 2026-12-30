@@ -150,37 +150,17 @@ pub(super) async fn dispatch_backend_command(
             rt.studio.open_welcome(rt.telemetry.has_studio_window());
         }
         BackendCommand::CloseStudio => rt.studio.close(),
-        BackendCommand::WallpaperCycleNext => {
-            let env = rt
-                .telemetry
-                .wallpaper_env(rt.audio_disp.audio(), rt.audio_disp.latest_snap());
-            rt.wallpaper.cycle_next(&env).await;
+        BackendCommand::WallpaperSelect { choice, request, reply } => {
+            let env = rt.telemetry.wallpaper_env(rt.audio_disp.audio(), rt.audio_disp.latest_snap());
+            rt.wallpaper.select(choice, request, reply, &env).await;
         }
-        BackendCommand::WallpaperApplyPath {
-            path,
-            request,
-            reply,
-        } => {
-            // Expired RPCs still in the queue must not start a renderer.
-            if reply.as_ref().is_some_and(oneshot::Sender::is_closed) {
-                return None;
-            }
-            let env = rt
-                .telemetry
-                .wallpaper_env(rt.audio_disp.audio(), rt.audio_disp.latest_snap());
-            let accepted = rt.wallpaper.apply_path(&path, request, &env).await;
-            if let Some(tx) = reply {
-                let _ = tx.send(accepted);
-            }
-        }
-        BackendCommand::WallpaperReloadDisplay => {
-            if !rt.ephemeral {
+        BackendCommand::WallpaperReloadDisplay { reply } => {
+            if !rt.ephemeral && !reply.as_ref().is_some_and(oneshot::Sender::is_closed) {
                 rt.telemetry.refresh_outputs_non_empty().await;
                 rt.telemetry.reload_performance_policy();
-                let env = rt
-                    .telemetry
-                    .wallpaper_env(rt.audio_disp.audio(), rt.audio_disp.latest_snap());
-                rt.wallpaper.reload_display(&env).await;
+                let env = rt.telemetry.wallpaper_env(rt.audio_disp.audio(), rt.audio_disp.latest_snap());
+                let result = rt.wallpaper.reload_display(&env).await;
+                if let Some(tx) = reply { let _ = tx.send(result); }
             }
         }
         BackendCommand::StageSyncWindowAdjacent(adjacent) => {

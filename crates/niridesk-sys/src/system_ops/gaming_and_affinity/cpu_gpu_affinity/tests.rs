@@ -2,14 +2,11 @@
 //! Rule-1 hybrid/homogeneous CPU topology classification, `cpu_set_t` guards, and bounded
 //! virtual-file reading.
 
-use std::fs::{self, DirBuilder};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use crate::apps_and_store::GpuLaunchMode;
 use crate::system_ops::SystemOpsError;
+use crate::system_ops::create_unique_stage_dir;
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
 
 use super::*;
 
@@ -22,39 +19,38 @@ const ALL_17_BIDI_CHARS: [char; 17] = [
     '\u{FEFF}',
 ];
 
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
+#[test]
+fn detect_sparse_sysfs_and_unavailable_devices_without_host_state() {
+    let tmp = create_unique_stage_dir("cpu-probe").unwrap();
+    let devices = tmp.0.join("devices");
+    let cpuinfo = tmp.0.join("cpuinfo");
+    let detect = || super::topology::detect_in(&devices, &cpuinfo);
+    let missing = detect();
+    assert!(missing.all_online_ids.is_empty());
+    assert!(missing.physical_core_ids().is_empty());
 
-struct ScopedTempDir {
-    path: PathBuf,
-}
-
-impl ScopedTempDir {
-    fn new(prefix: &str) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "niridesk-{prefix}-{}-{nanos}-{seq}",
-            std::process::id()
-        ));
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&path)
-            .expect("create private temp dir");
-        Self { path }
+    fs::write(&cpuinfo, "model name : Fixture chip\n").unwrap();
+    for (id, siblings) in [(2, "2,8"), (8, "2,8"), (13, "13"), (16, "16"), (21, "21")] {
+        let dir = devices.join(format!("system/cpu/cpu{id}/topology"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("thread_siblings_list"), siblings).unwrap();
     }
-
-    fn path(&self) -> &Path {
-        &self.path
+    fs::write(devices.join("system/cpu/cpu16/online"), "0\n").unwrap();
+    for (pmu, ids) in [
+        ("cpu_core", "2,8"),
+        ("cpu_atom", "13,16"),
+        ("cpu_lowpower", "21"),
+    ] {
+        fs::create_dir(devices.join(pmu)).unwrap();
+        fs::write(devices.join(pmu).join("cpus"), ids).unwrap();
     }
-}
-
-impl Drop for ScopedTempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+    let found = detect();
+    assert_eq!(found.model_name, "Fixture chip");
+    assert_eq!(found.all_online_ids, [2, 8, 13, 21]);
+    assert_eq!(found.p_core_ids, [2]);
+    assert_eq!(found.e_core_ids, [13, 21]);
+    assert_eq!(found.ht_thread_ids, [8]);
+    assert!(found.is_hybrid && found.has_smt);
 }
 
 fn sample(
@@ -91,25 +87,26 @@ fn const_cpuset_and_topology_type_invariants() {
 
 #[test]
 fn gpu_and_cpu_affinity_loaders_reject_symlinks() {
-    let tmp = ScopedTempDir::new("affinity-symlink");
+    let stage = create_unique_stage_dir("affinity-symlink").unwrap();
+    let tmp = stage.0.as_path();
 
-    let real_gpu = tmp.path().join("real_gpu.json");
+    let real_gpu = tmp.join("real_gpu.json");
     fs::write(
         &real_gpu,
         r#"{"steam.desktop":{"mode":"dgpu","updated_at_ms":1}}"#,
     )
     .expect("write real gpu prefs");
-    symlink(&real_gpu, tmp.path().join("gpu_app_prefs.json")).expect("symlink gpu prefs");
-    assert!(load_gpu_app_routing_prefs(tmp.path()).is_empty());
+    symlink(&real_gpu, tmp.join("gpu_app_prefs.json")).expect("symlink gpu prefs");
+    assert!(load_gpu_app_routing_prefs(tmp).is_empty());
 
-    let real_cpu = tmp.path().join("real_cpu.json");
+    let real_cpu = tmp.join("real_cpu.json");
     fs::write(
         &real_cpu,
         r#"{"steam.desktop":{"cpus":[0,1],"updated_at_ms":1}}"#,
     )
     .expect("write real cpu prefs");
-    symlink(&real_cpu, tmp.path().join("cpu_affinity_prefs.json")).expect("symlink cpu prefs");
-    assert!(load_cpu_affinity_prefs(tmp.path()).is_empty());
+    symlink(&real_cpu, tmp.join("cpu_affinity_prefs.json")).expect("symlink cpu prefs");
+    assert!(load_cpu_affinity_prefs(tmp).is_empty());
 }
 
 #[test]
@@ -140,10 +137,18 @@ fn cpulist_bounds_prevent_overflow_and_unbounded_expansion() {
 
 #[test]
 fn cpulist_format_parse_roundtrip_and_malformed_tokens() {
-    for empty in ["", "   ", ", , ,", "-", "1-", "-3", "abc", "1-x", "x-2", "1-2-3"] {
-        assert!(parse_linux_cpulist(empty).is_empty(), "expected empty for {empty:?}");
+    for empty in [
+        "", "   ", ", , ,", "-", "1-", "-3", "abc", "1-x", "x-2", "1-2-3",
+    ] {
+        assert!(
+            parse_linux_cpulist(empty).is_empty(),
+            "expected empty for {empty:?}"
+        );
     }
-    assert_eq!(parse_linux_cpulist(" 6 , 0-2, 4, 2, 5-6 , bad "), vec![0, 1, 2, 4, 5, 6]);
+    assert_eq!(
+        parse_linux_cpulist(" 6 , 0-2, 4, 2, 5-6 , bad "),
+        vec![0, 1, 2, 4, 5, 6]
+    );
     assert_eq!(format_linux_cpulist(&[]), "");
     assert_eq!(format_linux_cpulist(&[7]), "7");
     assert_eq!(
@@ -154,12 +159,16 @@ fn cpulist_format_parse_roundtrip_and_malformed_tokens() {
     let raw = [15, 0, 3, 2, 1, 8, 9, 12, 12, 14, 15];
     let formatted = format_linux_cpulist(&raw);
     assert_eq!(formatted, "0-3,8-9,12,14-15");
-    assert_eq!(parse_linux_cpulist(&formatted), vec![0, 1, 2, 3, 8, 9, 12, 14, 15]);
+    assert_eq!(
+        parse_linux_cpulist(&formatted),
+        vec![0, 1, 2, 3, 8, 9, 12, 14, 15]
+    );
 }
 
 #[test]
 fn prefs_sanitize_app_ids_reject_symlink_writes_and_virtual_reader_follows_symlinks() {
-    let tmp = ScopedTempDir::new("affinity-hardening");
+    let stage = create_unique_stage_dir("affinity-hardening").unwrap();
+    let tmp = stage.0.as_path();
 
     let long_id = format!("{}.desktop", "a".repeat(260));
     for bad_id in [
@@ -174,112 +183,125 @@ fn prefs_sanitize_app_ids_reject_symlink_writes_and_virtual_reader_follows_symli
         "bad\u{061C}id.desktop",
         long_id.as_str(),
     ] {
-        assert!(set_gpu_app_routing_pref(tmp.path(), bad_id, GpuLaunchMode::Dgpu).is_err());
-        assert!(set_cpu_affinity_pref(tmp.path(), bad_id, Some(&[0])).is_err());
+        assert!(set_gpu_app_routing_pref(tmp, bad_id, GpuLaunchMode::Dgpu).is_err());
+        assert!(set_cpu_affinity_pref(tmp, bad_id, Some(&[0])).is_err());
     }
 
-    let real_gpu = tmp.path().join("real_gpu.json");
+    let real_gpu = tmp.join("real_gpu.json");
     let orig_gpu = r#"{"steam.desktop":{"mode":"igpu","updated_at_ms":1}}"#;
     fs::write(&real_gpu, orig_gpu).expect("write real gpu");
-    symlink(&real_gpu, tmp.path().join("gpu_app_prefs.json")).expect("link gpu");
-    assert!(set_gpu_app_routing_pref(tmp.path(), "steam.desktop", GpuLaunchMode::Dgpu).is_err());
-    assert_eq!(fs::read_to_string(&real_gpu).expect("read real gpu"), orig_gpu);
+    symlink(&real_gpu, tmp.join("gpu_app_prefs.json")).expect("link gpu");
+    assert!(set_gpu_app_routing_pref(tmp, "steam.desktop", GpuLaunchMode::Dgpu).is_err());
+    assert_eq!(
+        fs::read_to_string(&real_gpu).expect("read real gpu"),
+        orig_gpu
+    );
 
-    let real_cpu = tmp.path().join("real_cpu.json");
+    let real_cpu = tmp.join("real_cpu.json");
     let orig_cpu = r#"{"steam.desktop":{"cpus":[0],"updated_at_ms":1}}"#;
     fs::write(&real_cpu, orig_cpu).expect("write real cpu");
-    symlink(&real_cpu, tmp.path().join("cpu_affinity_prefs.json")).expect("link cpu");
-    assert!(set_cpu_affinity_pref(tmp.path(), "steam.desktop", Some(&[1, 2])).is_err());
-    assert_eq!(fs::read_to_string(&real_cpu).expect("read real cpu"), orig_cpu);
+    symlink(&real_cpu, tmp.join("cpu_affinity_prefs.json")).expect("link cpu");
+    assert!(set_cpu_affinity_pref(tmp, "steam.desktop", Some(&[1, 2])).is_err());
+    assert_eq!(
+        fs::read_to_string(&real_cpu).expect("read real cpu"),
+        orig_cpu
+    );
 
     // Replace symlinks with tampered regular JSON files: loaders filter bad keys & oversize CPUs.
-    let _ = fs::remove_file(tmp.path().join("gpu_app_prefs.json"));
-    let _ = fs::remove_file(tmp.path().join("cpu_affinity_prefs.json"));
+    let _ = fs::remove_file(tmp.join("gpu_app_prefs.json"));
+    let _ = fs::remove_file(tmp.join("cpu_affinity_prefs.json"));
     fs::write(
-        tmp.path().join("gpu_app_prefs.json"),
+        tmp.join("gpu_app_prefs.json"),
         r#"{"../bad":{"mode":"dgpu"},"ok.desktop":{"mode":"dgpu"}}"#,
     )
     .expect("write tampered gpu");
-    let gpu_loaded = load_gpu_app_routing_prefs(tmp.path());
+    let gpu_loaded = load_gpu_app_routing_prefs(tmp);
     assert_eq!(gpu_loaded.len(), 1);
     assert_eq!(gpu_loaded.get("ok.desktop"), Some(&GpuLaunchMode::Dgpu));
 
     let too_big = libc::CPU_SETSIZE as u32;
     fs::write(
-        tmp.path().join("cpu_affinity_prefs.json"),
+        tmp.join("cpu_affinity_prefs.json"),
         format!(
             r#"{{"bad/id":{{"cpus":[0],"updated_at_ms":1}},"mixed.desktop":{{"cpus":[2,{too_big}],"updated_at_ms":1}},"only_bad.desktop":{{"cpus":[{too_big}],"updated_at_ms":1}}}}"#
         ),
     )
     .expect("write tampered cpu");
-    let cpu_loaded = load_cpu_affinity_prefs(tmp.path());
+    let cpu_loaded = load_cpu_affinity_prefs(tmp);
     assert_eq!(cpu_loaded.len(), 1);
     assert_eq!(cpu_loaded.get("mixed.desktop"), Some(&vec![2]));
 
     // Virtual reader must follow sysfs-style symlinks and still enforce byte ceiling.
-    let attr_target = tmp.path().join("attr_real");
-    let attr_link = tmp.path().join("attr_link");
+    let attr_target = tmp.join("attr_real");
+    let attr_link = tmp.join("attr_link");
     fs::write(&attr_target, "0-7\n").expect("write attr target");
     symlink(&attr_target, &attr_link).expect("link attr");
-    assert_eq!(read_virtual_file_bounded(&attr_link, 16).expect("read link"), "0-7\n");
+    assert_eq!(
+        read_virtual_file_bounded(&attr_link, 16).expect("read link"),
+        "0-7\n"
+    );
     assert!(read_virtual_file_bounded(&attr_link, 2).is_err());
 }
 
 #[test]
 fn prefs_reject_all_17_bidi_c0_c1_unicode_ws_and_roundtrip_0600() {
-    let tmp = ScopedTempDir::new("affinity-bidi");
+    let stage = create_unique_stage_dir("affinity-bidi").unwrap();
+    let tmp = stage.0.as_path();
 
     for ch in ALL_17_BIDI_CHARS {
         let id = format!("app{ch}name.desktop");
-        assert!(set_gpu_app_routing_pref(tmp.path(), &id, GpuLaunchMode::Dgpu).is_err());
-        assert!(set_cpu_affinity_pref(tmp.path(), &id, Some(&[0])).is_err());
+        assert!(set_gpu_app_routing_pref(tmp, &id, GpuLaunchMode::Dgpu).is_err());
+        assert!(set_cpu_affinity_pref(tmp, &id, Some(&[0])).is_err());
     }
-    for code in (0x00_u32..=0x1F).chain(std::iter::once(0x7F)).chain(0x80..=0x9F) {
+    for code in (0x00_u32..=0x1F)
+        .chain(std::iter::once(0x7F))
+        .chain(0x80..=0x9F)
+    {
         let ch = char::from_u32(code).expect("valid scalar");
         let id = format!("app{ch}.desktop");
-        assert!(set_gpu_app_routing_pref(tmp.path(), &id, GpuLaunchMode::Igpu).is_err());
-        assert!(set_cpu_affinity_pref(tmp.path(), &id, Some(&[0])).is_err());
+        assert!(set_gpu_app_routing_pref(tmp, &id, GpuLaunchMode::Igpu).is_err());
+        assert!(set_cpu_affinity_pref(tmp, &id, Some(&[0])).is_err());
     }
     for bad in ["\u{00A0}\u{2003}\u{3000}", "..", "a..b.desktop"] {
-        assert!(set_gpu_app_routing_pref(tmp.path(), bad, GpuLaunchMode::Dgpu).is_err());
-        assert!(set_cpu_affinity_pref(tmp.path(), bad, Some(&[0])).is_err());
+        assert!(set_gpu_app_routing_pref(tmp, bad, GpuLaunchMode::Dgpu).is_err());
+        assert!(set_cpu_affinity_pref(tmp, bad, Some(&[0])).is_err());
     }
 
     // Exact 256-byte UTF-8 boundary succeeds; 257 bytes fails.
     let ok_256 = "a".repeat(256);
     let bad_257 = "a".repeat(257);
-    assert!(set_gpu_app_routing_pref(tmp.path(), &ok_256, GpuLaunchMode::Dgpu).is_ok());
-    assert!(set_gpu_app_routing_pref(tmp.path(), &bad_257, GpuLaunchMode::Dgpu).is_err());
-    assert!(set_gpu_app_routing_pref(tmp.path(), &ok_256, GpuLaunchMode::Auto).is_ok());
-    assert!(load_gpu_app_routing_prefs(tmp.path()).is_empty());
+    assert!(set_gpu_app_routing_pref(tmp, &ok_256, GpuLaunchMode::Dgpu).is_ok());
+    assert!(set_gpu_app_routing_pref(tmp, &bad_257, GpuLaunchMode::Dgpu).is_err());
+    assert!(set_gpu_app_routing_pref(tmp, &ok_256, GpuLaunchMode::Auto).is_ok());
+    assert!(load_gpu_app_routing_prefs(tmp).is_empty());
 
     // CPU affinity write normalizes order/dups, rejects mixed out-of-range, persists 0o600.
     let too_big = libc::CPU_SETSIZE as u32;
-    assert!(set_cpu_affinity_pref(tmp.path(), "bad.desktop", Some(&[0, too_big])).is_err());
-    set_cpu_affinity_pref(tmp.path(), "game.desktop", Some(&[3, 1, 3, 0])).expect("save cpu pref");
-    let cpu_mode = fs::metadata(tmp.path().join("cpu_affinity_prefs.json"))
+    assert!(set_cpu_affinity_pref(tmp, "bad.desktop", Some(&[0, too_big])).is_err());
+    set_cpu_affinity_pref(tmp, "game.desktop", Some(&[3, 1, 3, 0])).expect("save cpu pref");
+    let cpu_mode = fs::metadata(tmp.join("cpu_affinity_prefs.json"))
         .expect("stat cpu prefs")
         .permissions()
         .mode()
         & 0o777;
     assert_eq!(cpu_mode, 0o600);
     assert_eq!(
-        load_cpu_affinity_prefs(tmp.path()).get("game.desktop"),
+        load_cpu_affinity_prefs(tmp).get("game.desktop"),
         Some(&vec![0, 1, 3])
     );
-    set_cpu_affinity_pref(tmp.path(), "game.desktop", Some(&[])).expect("empty clears pref");
-    assert!(load_cpu_affinity_prefs(tmp.path()).is_empty());
-    set_cpu_affinity_pref(tmp.path(), "game.desktop", Some(&[2])).expect("re-insert");
-    set_cpu_affinity_pref(tmp.path(), "game.desktop", None).expect("none clears pref");
-    assert!(load_cpu_affinity_prefs(tmp.path()).is_empty());
+    set_cpu_affinity_pref(tmp, "game.desktop", Some(&[])).expect("empty clears pref");
+    assert!(load_cpu_affinity_prefs(tmp).is_empty());
+    set_cpu_affinity_pref(tmp, "game.desktop", Some(&[2])).expect("re-insert");
+    set_cpu_affinity_pref(tmp, "game.desktop", None).expect("none clears pref");
+    assert!(load_cpu_affinity_prefs(tmp).is_empty());
 
     // Legacy bare-string GPU mode formats and malformed JSON fallback.
     fs::write(
-        tmp.path().join("gpu_app_prefs.json"),
+        tmp.join("gpu_app_prefs.json"),
         r#"{"a":"igpu","b":"integrated","c":"discrete","d":"arc","e":"xe","f":"unknown"}"#,
     )
     .expect("write legacy gpu");
-    let legacy = load_gpu_app_routing_prefs(tmp.path());
+    let legacy = load_gpu_app_routing_prefs(tmp);
     assert_eq!(legacy.get("a"), Some(&GpuLaunchMode::Igpu));
     assert_eq!(legacy.get("b"), Some(&GpuLaunchMode::Igpu));
     assert_eq!(legacy.get("c"), Some(&GpuLaunchMode::Dgpu));
@@ -287,8 +309,8 @@ fn prefs_reject_all_17_bidi_c0_c1_unicode_ws_and_roundtrip_0600() {
     assert_eq!(legacy.get("e"), Some(&GpuLaunchMode::Dgpu));
     assert_eq!(legacy.get("f"), Some(&GpuLaunchMode::Auto));
 
-    fs::write(tmp.path().join("gpu_app_prefs.json"), "{not-json").expect("write broken json");
-    assert!(load_gpu_app_routing_prefs(tmp.path()).is_empty());
+    fs::write(tmp.join("gpu_app_prefs.json"), "{not-json").expect("write broken json");
+    assert!(load_gpu_app_routing_prefs(tmp).is_empty());
 }
 
 #[test]
@@ -303,7 +325,8 @@ fn topology_classifies_intel_hybrid_p_e_lpe_with_and_without_ht() {
         sample(2, 1, &[2, 3], Some(5_200_000), true),
         sample(0, 0, &[0, 1], Some(5_200_000), true),
     ];
-    let topo = classify_cpu_topology_entries("Hybrid Test".into(), samples, &[0, 1, 2, 3], &[4, 5, 6]);
+    let topo =
+        classify_cpu_topology_entries("Hybrid Test".into(), samples, &[0, 1, 2, 3], &[4, 5, 6]);
     assert!(topo.is_hybrid);
     assert!(topo.has_smt);
     assert_eq!(topo.p_core_ids, vec![0, 2]);
@@ -443,42 +466,54 @@ fn build_libc_cpu_set_and_pid_guards() {
         apply_cpu_affinity_to_pid(i32::MAX, &[0]),
         Err(SystemOpsError::Validation(_))
     ));
-    assert_eq!(apply_cpu_affinity_to_pids(&[-1, 0, 1, i32::MAX], &[0]), (0, 0));
+    assert_eq!(
+        apply_cpu_affinity_to_pids(&[-1, 0, 1, i32::MAX], &[0]),
+        (0, 0)
+    );
 }
 
 #[test]
 fn virtual_reader_enforces_regular_file_utf8_and_exact_byte_ceiling() {
-    let tmp = ScopedTempDir::new("virtual-reader");
+    let stage = create_unique_stage_dir("virtual-reader").unwrap();
+    let tmp = stage.0.as_path();
 
-    let empty = tmp.path().join("empty");
+    let empty = tmp.join("empty");
     fs::write(&empty, "").expect("write empty");
     assert_eq!(read_virtual_file_bounded(&empty, 0).expect("empty ok"), "");
 
-    let one = tmp.path().join("one");
+    let one = tmp.join("one");
     fs::write(&one, "x").expect("write one");
     assert!(read_virtual_file_bounded(&one, 0).is_err());
     assert_eq!(read_virtual_file_bounded(&one, 1).expect("exact ok"), "x");
 
-    let exact = tmp.path().join("exact");
+    let exact = tmp.join("exact");
     fs::write(&exact, "0-3\n").expect("write exact");
-    assert_eq!(read_virtual_file_bounded(&exact, 4).expect("exact len"), "0-3\n");
+    assert_eq!(
+        read_virtual_file_bounded(&exact, 4).expect("exact len"),
+        "0-3\n"
+    );
     assert!(read_virtual_file_bounded(&exact, 3).is_err());
 
-    let bad_utf8 = tmp.path().join("bad_utf8");
+    let bad_utf8 = tmp.join("bad_utf8");
     fs::write(&bad_utf8, [0xFF, 0xFE, 0xFD]).expect("write invalid utf8");
     assert!(read_virtual_file_bounded(&bad_utf8, 16).is_err());
 
-    let sub = tmp.path().join("subdir");
+    let sub = tmp.join("subdir");
     fs::create_dir(&sub).expect("create subdir");
     assert_eq!(
-        read_virtual_file_bounded(&sub, 16).expect_err("dir rejected").kind(),
+        read_virtual_file_bounded(&sub, 16)
+            .expect_err("dir rejected")
+            .kind(),
         std::io::ErrorKind::PermissionDenied
     );
 
-    let l1 = tmp.path().join("link1");
-    let l2 = tmp.path().join("link2");
+    let l1 = tmp.join("link1");
+    let l2 = tmp.join("link2");
     symlink(&exact, &l1).expect("link1");
     symlink(&l1, &l2).expect("link2");
-    assert_eq!(read_virtual_file_bounded(&l2, 4).expect("chained link"), "0-3\n");
+    assert_eq!(
+        read_virtual_file_bounded(&l2, 4).expect("chained link"),
+        "0-3\n"
+    );
     assert!(read_virtual_file_bounded(&l2, 2).is_err());
 }

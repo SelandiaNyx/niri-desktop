@@ -160,6 +160,7 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
         | UiEvent::WallpaperVideoPlaying(_)
         | UiEvent::WallpaperRequestFinished { .. }
         | UiEvent::WallpaperDisplayUpdated(_)
+        | UiEvent::WallpaperPrepared { .. }
         | UiEvent::WallpaperBackdropUpdated { .. }
         | UiEvent::WallpaperColorFieldReady { .. }
         | UiEvent::MediaControl(_)

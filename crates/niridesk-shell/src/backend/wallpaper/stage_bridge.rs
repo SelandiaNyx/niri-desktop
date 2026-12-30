@@ -9,9 +9,7 @@
 //! - Playlist rotation, late-mount retries, or library scanning (`mod.rs`).
 //! - Disk wallpaper resolution or `wallpaper.json` mtime reloading (`helpers.rs`).
 
-use std::time::Duration;
-
-use niridesk_sys::{StageClient, WallpaperStateFile};
+use niridesk_sys::WallpaperStateFile;
 
 use crate::state::UiEvent;
 
@@ -143,11 +141,7 @@ impl WallpaperWorker {
                 if self.controller.is_stage_rail_active()
                     && !self.controller.has_external_renderer()
                     && unselected(self.controller.state())
-                    && StageClient::new(self.controller.stage_socket_path())
-                        .with_timeout(Duration::from_millis(350))
-                        .confirms_default_backdrop(pid)
-                        .await
-                        .unwrap_or(false)
+                    && self.controller.stage_has_default_backdrop(pid).await
                 {
                     let _ = self.ui_tx.send(UiEvent::StageDefaultBackdropReady);
                 }

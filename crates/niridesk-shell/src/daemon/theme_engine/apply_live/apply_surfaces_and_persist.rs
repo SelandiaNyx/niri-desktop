@@ -360,7 +360,7 @@ impl ShellCoordinator {
         if u.full_reload {
             // Full `Super+Ctrl+R` desktop hot-reload: refresh wallpaper display prefs, Niri
             // KDL config, performance policy, idle power timers, and installed `.desktop` apps.
-            self.backend.send(BackendCommand::WallpaperReloadDisplay);
+            self.backend.send(BackendCommand::WallpaperReloadDisplay { reply: None });
             self.backend.send(BackendCommand::ReloadPerformancePolicy);
             self.backend.send(BackendCommand::ReloadPowerTimers);
             self.backend.send(BackendCommand::RefreshDesktopApps);

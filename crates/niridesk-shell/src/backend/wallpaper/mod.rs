@@ -20,6 +20,8 @@
 mod helpers;
 mod lifecycle;
 mod playlist_and_sync;
+mod prepare;
+mod requests;
 mod stage_bridge;
 
 use std::path::PathBuf;
@@ -53,9 +55,22 @@ pub(super) struct WallpaperEnv<'a> {
     pub(super) audio_snap: &'a AudioSnapshot,
 }
 
+impl WallpaperEnv<'_> {
+    /// Stage uses a connector as a layout hint. The player interprets that
+    /// same field as an exclusive target, even though it creates a surface
+    /// for every output. A global video choice must prepare *all* of them.
+    fn global_target(&self, kind: niridesk_sys::WallpaperKind) -> Option<&str> {
+        match kind {
+            niridesk_sys::WallpaperKind::Video => None,
+            _ => self.primary_output.as_deref(),
+        }
+    }
+}
+
 /// Stateful Tokio worker driving live/static wallpapers, playlists, and smart pause/mute.
 pub(super) struct WallpaperWorker {
     controller: WallpaperBackendController,
+    image_budget: Arc<tokio::sync::Semaphore>,
     library: Arc<RwLock<WallpaperLibrarySnapshot>>,
     pub(super) eof_notify: Arc<Notify>,
     pub(super) color_field_notify: Arc<Notify>,
@@ -72,9 +87,8 @@ pub(super) struct WallpaperWorker {
 impl WallpaperWorker {
     /// Spawn initial background wallpaper library scan (unless `ephemeral`) and initialize state.
     pub(super) fn start(ephemeral: bool, ui_tx: &mpsc::UnboundedSender<UiEvent>) -> Self {
-        if !ephemeral {
-            WallpaperBackendController::reap_stale_managed_renderer();
-        }
+        // Old runtime PID files cannot establish ownership. The controller
+        // verifies a live endpoint before attaching to a surviving renderer.
         let mut controller = if ephemeral {
             WallpaperBackendController::new(PathBuf::from("/dev/null"), WallpaperStateFile::default())
         } else {
@@ -109,6 +123,7 @@ impl WallpaperWorker {
 
         Self {
             controller,
+            image_budget: Arc::new(tokio::sync::Semaphore::new(1)),
             library,
             eof_notify,
             color_field_notify,

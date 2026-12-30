@@ -82,7 +82,25 @@ impl WallpaperBackendController {
         item: &WallpaperItem,
         output_name: Option<&str>,
         output_dims: Option<(u32, u32)>,
+        assets_dir: Option<&Path>,
+    ) -> Result<WallpaperRenderAction, WallpaperError> {
+        self.apply_with_image_preparation(item, output_name, output_dims, assets_dir, async |_| {
+            Ok(())
+        })
+        .await
+    }
+
+    /// A native image client can prepare a GTK fallback before the prior
+    /// layer is released. Stage keeps first refusal and decodes independently.
+    /// The callback runs at most once, never on the actual video path, and
+    /// may retain the resulting pixels for the UI without a second open.
+    pub async fn apply_with_image_preparation(
+        &mut self,
+        item: &WallpaperItem,
+        output_name: Option<&str>,
+        output_dims: Option<(u32, u32)>,
         _assets_dir: Option<&Path>,
+        prepare: impl AsyncFnOnce(PathBuf) -> Result<(), WallpaperError>,
     ) -> Result<WallpaperRenderAction, WallpaperError> {
         let effective_display = self
             .state
@@ -90,6 +108,7 @@ impl WallpaperBackendController {
         let preview = item.effective_preview_image().map(Path::to_path_buf);
         match item.kind {
             WallpaperKind::Image => {
+                self.wallpaperd.check_handoff().await?;
                 if self.stage.is_enabled()
                     && is_stage_supported_image(&item.media_path)
                     && item.media_path.is_file()
@@ -107,7 +126,10 @@ impl WallpaperBackendController {
                         .await
                     {
                         Ok(pid) => {
-                            self.wallpaperd.shutdown(false).await;
+                            if !self.wallpaperd.shutdown(true).await {
+                                self.stage.clear_wallpaper_or_shutdown(false).await;
+                                return Err(WallpaperError::RendererBusy);
+                            }
                             self.record_selection(
                                 item.media_path.to_string_lossy().into_owned(),
                                 "preview",
@@ -118,16 +140,21 @@ impl WallpaperBackendController {
                                 image_path: item.media_path.clone(),
                             });
                         }
-                        Err(err) => {
+                        Err(
+                            err @ (WallpaperError::RendererBusy
+                            | WallpaperError::RendererUnconfirmed),
+                        ) => {
+                            return Err(err);
+                        }
+                        Err(_) => {
                             tracing::warn!(
-                                ?err,
-                                path = %item.media_path.display(),
                                 "niridesk-stage LoadWallpaper failed; falling back to GTK4 crossfade"
                             );
                         }
                     }
                 }
-                self.handoff_to_gtk().await;
+                prepare(item.media_path.clone()).await?;
+                self.handoff_to_gtk().await?;
                 self.record_selection(
                     item.media_path.to_string_lossy().into_owned(),
                     "preview",
@@ -144,11 +171,12 @@ impl WallpaperBackendController {
                     output_dims,
                     &effective_display,
                     preview,
+                    prepare,
                 )
                 .await
             }
             WallpaperKind::Scene | WallpaperKind::Web => {
-                self.apply_scene_preview(item, preview).await
+                self.apply_scene_preview(item, preview, prepare).await
             }
         }
     }
@@ -160,7 +188,9 @@ impl WallpaperBackendController {
         output_dims: Option<(u32, u32)>,
         effective_display: &WallpaperDisplayPrefs,
         preview: Option<PathBuf>,
+        prepare: impl AsyncFnOnce(PathBuf) -> Result<(), WallpaperError>,
     ) -> Result<WallpaperRenderAction, WallpaperError> {
+        self.stage.check_release().await?;
         if self.wallpaperd.is_available().await {
             if !item.media_path.is_file() {
                 return Err(WallpaperError::Io(std::io::Error::new(
@@ -179,6 +209,11 @@ impl WallpaperBackendController {
                 .await
             {
                 Ok(action) => return Ok(action),
+                Err(
+                    err @ (WallpaperError::RendererBusy
+                    | WallpaperError::RendererRejected
+                    | WallpaperError::RendererUnconfirmed),
+                ) => return Err(err),
                 Err(_) => {
                     // Renderer errors may contain paths or protocol input.
                     tracing::warn!("video load failed");
@@ -189,13 +224,13 @@ impl WallpaperBackendController {
         // Without an actual preview there is no successor. Leave the
         // current layer and persisted selection alone, even if either
         // service has changed owners during the failed request.
-        if preview.is_none() {
+        let Some(image) = preview.as_ref() else {
             return Err(WallpaperError::Io(std::io::Error::other(
                 "video unavailable and no fallback preview was found",
             )));
-        }
-
-        self.handoff_to_gtk().await;
+        };
+        prepare(image.clone()).await?;
+        self.handoff_to_gtk().await?;
         self.record_selection(item.canonical_key.clone(), "preview", preview.as_deref());
         Ok(WallpaperRenderAction::FallbackPreview {
             preview_path: preview,
@@ -210,10 +245,16 @@ impl WallpaperBackendController {
         &mut self,
         item: &WallpaperItem,
         preview: Option<PathBuf>,
+        prepare: impl AsyncFnOnce(PathBuf) -> Result<(), WallpaperError>,
     ) -> Result<WallpaperRenderAction, WallpaperError> {
-        self.handoff_to_gtk().await;
+        if let Some(image) = preview.as_ref() {
+            prepare(image.clone()).await?;
+        } else if item.preview_path.is_some() {
+            return Err(WallpaperError::RendererRejected);
+        }
+        self.handoff_to_gtk().await?;
         self.record_selection(item.canonical_key.clone(), "preview", preview.as_deref());
-        if let Some(preview_img) = preview.filter(|p| p.is_file()) {
+        if let Some(preview_img) = preview {
             return Ok(WallpaperRenderAction::NativeGtkCrossfade {
                 image_path: preview_img,
             });
@@ -228,11 +269,17 @@ impl WallpaperBackendController {
         })
     }
 
-    /// GTK can always seed a procedural fallback, even if a preview image
-    /// later fails to decode. A plain renderer stop has no such recipient.
-    async fn handoff_to_gtk(&mut self) {
+    /// A selected GTK image has already passed the client preparation gate.
+    /// An intentional procedural backdrop does not need an image file.
+    async fn handoff_to_gtk(&mut self) -> Result<(), WallpaperError> {
+        self.stage.check_release().await?;
+        self.wallpaperd.check_handoff().await?;
+        if !self.wallpaperd.shutdown(true).await {
+            return Err(WallpaperError::RendererBusy);
+        }
         self.stage.retire_default_for_replacement().await;
-        self.stop_external_renderer().await;
+        self.stage.clear_wallpaper_or_shutdown(true).await;
+        Ok(())
     }
 
     /// Push updated display scaling, alignment, zoom, background color, audio, speed, and

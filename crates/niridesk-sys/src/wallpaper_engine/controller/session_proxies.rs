@@ -70,6 +70,19 @@ impl WallpaperBackendController {
         self.stage.ensure_rail_running(edge).await
     }
 
+    /// Use the same process handle as the rail handshake. Reopening by
+    /// path alone loses continuity if the original PID is recycled.
+    pub async fn stage_has_default_backdrop(&self, pid: u32) -> bool {
+        self.stage.is_rail_active()
+            && self
+                .stage
+                .client()
+                .with_timeout(std::time::Duration::from_millis(350))
+                .confirms_default_backdrop(pid)
+                .await
+                .unwrap_or(false)
+    }
+
     pub fn is_stage_rail_active(&self) -> bool {
         self.stage.is_rail_active()
     }
@@ -206,8 +219,12 @@ impl WallpaperBackendController {
     /// Terminate any active live/stage wallpaper renderer cleanly while keeping
     /// `niridesk-stage --role full` rail alive via `ClearWallpaper`.
     pub async fn stop_external_renderer(&mut self) {
-        self.wallpaperd.shutdown(true).await;
-        self.stage.clear_wallpaper_or_shutdown(true).await;
+        if self.stage.check_release().await.is_ok()
+            && self.wallpaperd.check_handoff().await.is_ok()
+            && self.wallpaperd.shutdown(true).await
+        {
+            self.stage.clear_wallpaper_or_shutdown(true).await;
+        }
     }
 
     /// Graceful teardown on `niridesk-shell` daemon exit.

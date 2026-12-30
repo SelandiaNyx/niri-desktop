@@ -4,6 +4,9 @@
 
 use serde::{Deserialize, Serialize};
 
+mod managed;
+pub use managed::{MANAGED_VERSION, ManagedChange, ManagedPhase, ManagedRequest, ManagedState};
+
 /// Default transition duration and the maximum accepted by the renderer.
 pub const DEFAULT_CROSSFADE_MS: u64 = 300;
 pub const MAX_CROSSFADE_MS: u64 = 5_000;
@@ -196,6 +199,11 @@ pub struct SetFitModeRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum IpcRequest {
+    /// Versioned, conditional operations. Independent daemons retain their
+    /// original Load/Status/Shutdown contract.
+    Managed {
+        request: ManagedRequest,
+    },
     Load(LoadRequest),
     SetPaused {
         paused: bool,
@@ -271,6 +279,7 @@ pub struct DaemonStatus {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum IpcResponse {
+    Managed { state: ManagedState },
     Ok { message: String },
     Pong { pid: u32, version: String },
     Status(DaemonStatus),

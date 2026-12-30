@@ -5,12 +5,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use niridesk_ipc::renderer::RendererPeer;
 use niridesk_ipc::stage::{
     MAX_STAGE_IPC_LINE_BYTES, StageDisplayPrefs, StageEvent, StageRailState, StageRequest,
     StageResponse, StageRole,
 };
-use tokio::io::BufReader;
-use tokio::net::UnixStream;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 use super::super::WallpaperError;
@@ -22,15 +22,27 @@ const DEFAULT_STAGE_IPC_TIMEOUT: Duration = Duration::from_millis(1500);
 pub struct StageSubscriber {
     reader: BufReader<OwnedReadHalf>,
     _writer: OwnedWriteHalf,
+    peer: RendererPeer,
+    timeout: Duration,
 }
 
 impl StageSubscriber {
     /// Await the next broadcast [`StageEvent`], returning `Ok(None)` on clean EOF.
     pub async fn next_event(&mut self) -> Result<Option<StageEvent>, WallpaperError> {
-        let Some(line) = read_bounded_line(&mut self.reader, MAX_STAGE_IPC_LINE_BYTES).await?
+        if self.reader.fill_buf().await?.is_empty() {
+            return Ok(None);
+        }
+        // No idle wakeups. Only a partially received frame has a deadline.
+        let Some(line) = tokio::time::timeout(
+            self.timeout,
+            read_bounded_line(&mut self.reader, MAX_STAGE_IPC_LINE_BYTES),
+        )
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??
         else {
             return Ok(None);
         };
+        self.peer.verify(self.peer.pid())?;
         let event = serde_json::from_str::<StageEvent>(line.trim())?;
         Ok(Some(event))
     }
@@ -40,6 +52,7 @@ impl StageSubscriber {
 #[derive(Debug, Clone)]
 pub struct StageClient {
     socket: PathBuf,
+    peer: Option<RendererPeer>,
     timeout: Duration,
 }
 
@@ -47,8 +60,14 @@ impl StageClient {
     pub fn new(socket: impl Into<PathBuf>) -> Self {
         Self {
             socket: socket.into(),
+            peer: None,
             timeout: DEFAULT_STAGE_IPC_TIMEOUT,
         }
+    }
+
+    pub(super) fn with_peer(mut self, peer: RendererPeer) -> Self {
+        self.peer = Some(peer);
+        self
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -77,7 +96,7 @@ impl StageClient {
         expected_pid: Option<u32>,
     ) -> Result<String, WallpaperError> {
         self.within_deadline(async {
-            let mut channel = StageChannel::connect(&self.socket, expected_pid).await?;
+            let mut channel = StageChannel::connect(self, expected_pid).await?;
             channel.exchange(req).await
         })
         .await
@@ -153,7 +172,7 @@ impl StageClient {
     /// displaying an untracked user image, must never receive a write.
     pub(super) async fn retire_default(&self, pid: u32) -> Result<(), WallpaperError> {
         self.within_deadline(async {
-            let mut channel = StageChannel::connect(&self.socket, Some(pid)).await?;
+            let mut channel = StageChannel::connect(self, Some(pid)).await?;
             let reply = channel.exchange(&StageRequest::Ping).await?;
             if !Self::explicit_default(&reply, pid)? {
                 return Ok(());
@@ -188,16 +207,29 @@ impl StageClient {
         }
     }
 
-    /// Probe liveness and return `(pid, role)`.
+    pub(super) async fn ping_peer(&self) -> Result<(RendererPeer, StageRole), WallpaperError> {
+        self.within_deadline(async {
+            let mut channel = StageChannel::connect(self, None).await?;
+            let line = channel.exchange(&StageRequest::Ping).await?;
+            match serde_json::from_str::<StageResponse>(&line)? {
+                StageResponse::Pong { pid, role, .. } => {
+                    channel.peer.verify(pid)?;
+                    Ok((channel.peer, role))
+                }
+                _ => Err(WallpaperError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "expected Stage Pong",
+                ))),
+            }
+        })
+        .await
+    }
+
+    /// Probe liveness and return the authenticated process ID and role.
     pub async fn ping(&self) -> Result<(u32, StageRole), WallpaperError> {
-        match self.send_request(&StageRequest::Ping).await? {
-            StageResponse::Pong { pid, role, .. } => Ok((pid, role)),
-            StageResponse::Error { message } => Err(WallpaperError::Io(io::Error::other(message))),
-            other => Err(WallpaperError::Io(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("unexpected response to Ping: {other:?}"),
-            ))),
-        }
+        self.ping_peer()
+            .await
+            .map(|(peer, role)| (peer.pid(), role))
     }
 
     /// Request `niridesk-stage` to load and upload a static `.png`/`.jpg`/`.jpeg`/`.webp` wallpaper.
@@ -210,13 +242,12 @@ impl StageClient {
             path: path.to_string_lossy().into_owned(),
             display: display.sanitized(),
         };
-        match self.send_request(&req).await? {
-            StageResponse::Ok { message } => Ok(message),
-            StageResponse::Error { message } => Err(WallpaperError::Io(io::Error::other(message))),
-            other => Err(WallpaperError::Io(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("unexpected response to LoadWallpaper: {other:?}"),
-            ))),
+        // A lost reply can mean that Stage already installed the new
+        // texture. Only an explicit decoder rejection permits a GTK retry.
+        match self.send_request(&req).await {
+            Ok(StageResponse::Ok { message }) => Ok(message),
+            Ok(StageResponse::Error { .. }) => Err(WallpaperError::RendererRejected),
+            _ => Err(WallpaperError::RendererUnconfirmed),
         }
     }
 
@@ -355,78 +386,51 @@ impl StageClient {
 
     /// Open a persistent event-subscription stream receiving [`StageEvent`]s.
     pub async fn subscribe(&self) -> Result<StageSubscriber, WallpaperError> {
-        let timeout = self.timeout;
-        let sock = self.socket.clone();
-        let fut = async {
-            let stream = UnixStream::connect(&sock).await?;
-            let (read_half, mut write_half) = stream.into_split();
-            let mut reader = BufReader::new(read_half);
-            write_stage_request(&mut write_half, &StageRequest::Subscribe).await?;
-            let Some(line) = read_bounded_line(&mut reader, MAX_STAGE_IPC_LINE_BYTES).await? else {
-                return Err(WallpaperError::Io(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "niridesk-stage closed IPC connection before Subscribed ack",
-                )));
-            };
+        self.within_deadline(async {
+            let mut channel = StageChannel::connect(self, None).await?;
+            let line = channel.exchange(&StageRequest::Subscribe).await?;
             match serde_json::from_str::<StageResponse>(line.trim())? {
                 StageResponse::Subscribed => Ok(StageSubscriber {
-                    reader,
-                    _writer: write_half,
+                    reader: channel.reader,
+                    _writer: channel.writer,
+                    peer: channel.peer,
+                    timeout: self.timeout,
                 }),
-                StageResponse::Error { message } => {
-                    Err(WallpaperError::Io(io::Error::other(message)))
-                }
-                other => Err(WallpaperError::Io(io::Error::new(
+                _ => Err(WallpaperError::Io(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("unexpected response to Subscribe: {other:?}"),
+                    "expected Stage subscription acknowledgement",
                 ))),
             }
-        };
-        tokio::time::timeout(timeout, fut).await.map_err(|_| {
-            WallpaperError::Io(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!(
-                    "niridesk-stage Subscribe timed out after {}ms at {}",
-                    timeout.as_millis(),
-                    self.socket.display()
-                ),
-            ))
-        })?
+        })
+        .await
     }
 }
 
 struct StageChannel {
     reader: BufReader<OwnedReadHalf>,
     writer: OwnedWriteHalf,
+    peer: RendererPeer,
 }
 
 impl StageChannel {
-    async fn connect(socket: &Path, expected_pid: Option<u32>) -> Result<Self, WallpaperError> {
-        let stream = UnixStream::connect(socket).await?;
+    async fn connect(
+        client: &StageClient,
+        expected_pid: Option<u32>,
+    ) -> Result<Self, WallpaperError> {
+        let (stream, peer) = RendererPeer::connect(&client.socket, client.peer.as_ref()).await?;
         if let Some(pid) = expected_pid {
-            // A socket at the same name could have been rebound between
-            // the rail handshake and a decision to retire GTK's only
-            // fallback. Check the connected endpoint before sending.
-            let peer = stream.peer_cred()?;
-            if pid <= 1
-                || peer.uid() != crate::fs_safe::effective_uid()
-                || peer.pid().and_then(|id| u32::try_from(id).ok()) != Some(pid)
-            {
-                return Err(WallpaperError::Io(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "stage peer changed after rail attachment",
-                )));
-            }
+            peer.verify(pid)?;
         }
-
         let (read, writer) = stream.into_split();
         Ok(Self {
             reader: BufReader::new(read),
             writer,
+            peer,
         })
     }
 
     async fn exchange(&mut self, req: &StageRequest) -> Result<String, WallpaperError> {
+        self.peer.verify(self.peer.pid())?;
         write_stage_request(&mut self.writer, req).await?;
         let Some(line) = read_bounded_line(&mut self.reader, MAX_STAGE_IPC_LINE_BYTES).await?
         else {

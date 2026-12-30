@@ -48,12 +48,18 @@ const _: () = {
 };
 
 fn assert_clean_single_line_invariants(clean: &str, max_chars: usize) {
-    assert!(clean.chars().count() <= max_chars, "exceeded {max_chars}: {clean:?}");
+    assert!(
+        clean.chars().count() <= max_chars,
+        "exceeded {max_chars}: {clean:?}"
+    );
     assert!(!clean.starts_with(' '), "leading space in {clean:?}");
     assert!(!clean.ends_with(' '), "trailing space in {clean:?}");
     assert!(!clean.contains("  "), "double space in {clean:?}");
     assert!(!clean.ends_with(" …"), "space before ellipsis in {clean:?}");
-    assert!(!clean.chars().any(char::is_control), "control char in {clean:?}");
+    assert!(
+        !clean.chars().any(char::is_control),
+        "control char in {clean:?}"
+    );
     assert!(
         !clean.chars().any(is_bidi_or_invisible_format),
         "bidi/invisible char in {clean:?}"
@@ -62,8 +68,7 @@ fn assert_clean_single_line_invariants(clean: &str, max_chars: usize) {
 
 #[test]
 fn sanitize_import_display_text_strips_bidi_controls_and_trims_before_ellipsis() {
-    let dirty =
-        "  \u{202E}wall/\u{2066}night\u{2069}\r\n\0\u{001B}\u{0085}\u{200E}\u{200F}\u{061C}   sky.png  ";
+    let dirty = "  \u{202E}wall/\u{2066}night\u{2069}\r\n\0\u{001B}\u{0085}\u{200E}\u{200F}\u{061C}   sky.png  ";
     let clean = sanitize_import_display_text(dirty, 240);
     assert_eq!(clean, "wall/night sky.png");
     assert_clean_single_line_invariants(&clean, 240);
@@ -124,7 +129,10 @@ fn sanitize_import_display_text_handles_all_65_controls_and_unicode_whitespace()
 
     // Non-control Unicode whitespace collapses to a single ASCII space and trims cleanly.
     assert_eq!(
-        sanitize_import_display_text("\u{00A0}\u{2003}alpha\u{2028}\u{2029}\u{3000}beta\u{00A0}", 64),
+        sanitize_import_display_text(
+            "\u{00A0}\u{2003}alpha\u{2028}\u{2029}\u{3000}beta\u{00A0}",
+            64
+        ),
         "alpha beta"
     );
     assert_eq!(
@@ -175,7 +183,11 @@ fn sanitize_import_display_text_matches_canonical_including_vt_ff_nel() {
     ];
     for (raw, cap) in parity_cases {
         let got = sanitize_import_display_text(raw, cap);
-        assert_eq!(got, sanitize_single_line(raw, cap), "parity mismatch for {raw:?} cap={cap}");
+        assert_eq!(
+            got,
+            sanitize_single_line(raw, cap),
+            "parity mismatch for {raw:?} cap={cap}"
+        );
         assert_clean_single_line_invariants(&got, cap);
         assert_eq!(
             sanitize_import_display_text(&got, cap),
@@ -217,13 +229,19 @@ fn import_and_dedupe_copy_formatters_preserve_single_language_purity() {
         };
         for (name, fmt) in ERROR_FORMATTERS {
             let msg = fmt(sample_err, loc);
-            assert_eq!(validate_single_language_copy(loc, &msg), Ok(()), "{name} ({loc:?})");
+            assert_eq!(
+                validate_single_language_copy(loc, &msg),
+                Ok(()),
+                "{name} ({loc:?})"
+            );
             assert!(!msg.contains('\u{202E}'));
             assert!(!msg.contains('\n'));
             assert!(!msg.contains('\t'));
             match loc {
                 UiLocale::ZhCn => assert!(msg.contains("文件路径异常 请检查权限 重试")),
-                UiLocale::EnUs => assert!(msg.contains("Invalid file path Check permissions retry")),
+                UiLocale::EnUs => {
+                    assert!(msg.contains("Invalid file path Check permissions retry"))
+                }
             }
         }
 
@@ -250,10 +268,17 @@ fn error_formatters_bound_long_inputs_and_handle_empty_or_invisible_only() {
             // Empty and invisible-only error strings remain single-language pure without panicking.
             for blank in ["", "   \r\n\t\x1b\u{202E}\u{FEFF}  "] {
                 let msg = fmt(blank, loc);
-                assert_eq!(validate_single_language_copy(loc, &msg), Ok(()), "{name} blank");
+                assert_eq!(
+                    validate_single_language_copy(loc, &msg),
+                    Ok(()),
+                    "{name} blank"
+                );
                 assert!(!msg.chars().any(char::is_control));
                 assert!(!msg.chars().any(is_bidi_or_invisible_format));
-                assert!(msg.ends_with(sep), "expected clean empty tail for {name}: {msg:?}");
+                assert!(
+                    msg.ends_with(sep),
+                    "expected clean empty tail for {name}: {msg:?}"
+                );
             }
 
             // Oversized ASCII / CJK strings truncate strictly to IMPORT_ERROR_MAX_CHARS.
@@ -262,10 +287,21 @@ fn error_formatters_bound_long_inputs_and_handle_empty_or_invisible_only() {
                 UiLocale::EnUs => "e".repeat(400),
             };
             let msg = fmt(&oversized, loc);
-            assert_eq!(validate_single_language_copy(loc, &msg), Ok(()), "{name} long");
+            assert_eq!(
+                validate_single_language_copy(loc, &msg),
+                Ok(()),
+                "{name} long"
+            );
             assert!(msg.ends_with('…'));
-            let tail = msg.split_once(sep).map(|(_, rest)| rest).unwrap_or_default();
-            assert_eq!(tail.chars().count(), IMPORT_ERROR_MAX_CHARS, "{name} tail len");
+            let tail = msg
+                .split_once(sep)
+                .map(|(_, rest)| rest)
+                .unwrap_or_default();
+            assert_eq!(
+                tail.chars().count(),
+                IMPORT_ERROR_MAX_CHARS,
+                "{name} tail len"
+            );
 
             // Oversized space-separated tokens never leave a space immediately before ellipsis.
             let spaced = match loc {
@@ -273,7 +309,11 @@ fn error_formatters_bound_long_inputs_and_handle_empty_or_invisible_only() {
                 UiLocale::EnUs => "error ".repeat(80),
             };
             let spaced_msg = fmt(&spaced, loc);
-            assert_eq!(validate_single_language_copy(loc, &spaced_msg), Ok(()), "{name} spaced");
+            assert_eq!(
+                validate_single_language_copy(loc, &spaced_msg),
+                Ok(()),
+                "{name} spaced"
+            );
             assert!(spaced_msg.ends_with('…'));
             assert!(!spaced_msg.ends_with(" …"));
             let spaced_tail = spaced_msg
@@ -292,18 +332,34 @@ fn error_formatters_bound_long_inputs_and_handle_empty_or_invisible_only() {
 #[test]
 fn sanitize_import_display_text_collapses_all_18_non_control_unicode_ws_and_interleaved_bidi() {
     for ws in ALL_18_NON_CONTROL_UNICODE_WS {
-        assert!(!ws.is_control() && !ws.is_ascii() && ws.is_whitespace(), "unexpected ws {ws:?}");
-        assert_eq!(sanitize_import_display_text(&ws.to_string().repeat(2), 32), "");
+        assert!(
+            !ws.is_control() && !ws.is_ascii() && ws.is_whitespace(),
+            "unexpected ws {ws:?}"
+        );
+        assert_eq!(
+            sanitize_import_display_text(&ws.to_string().repeat(2), 32),
+            ""
+        );
         assert_eq!(sanitize_import_display_text(&format!("{ws}w{ws}"), 32), "w");
         let collapsed = sanitize_import_display_text(&format!("a{ws}{ws}b"), 32);
-        assert_eq!(collapsed, "a b", "expected single space collapse for U+{:04X}", ws as u32);
+        assert_eq!(
+            collapsed, "a b",
+            "expected single space collapse for U+{:04X}",
+            ws as u32
+        );
         assert_eq!(collapsed, sanitize_single_line(&format!("a{ws}{ws}b"), 32));
         assert_clean_single_line_invariants(&collapsed, 32);
     }
 
     // Whitespace split by invisible Bidi/control chars still collapses to a single ASCII space.
-    assert_eq!(sanitize_import_display_text("a\u{00A0}\u{202E}\x07\t\u{2006}\u{FEFF}b", 64), "a b");
-    assert_eq!(sanitize_import_display_text("\u{202E}\x00 \u{3000}x\u{2069}\x7f\n", 64), "x");
+    assert_eq!(
+        sanitize_import_display_text("a\u{00A0}\u{202E}\x07\t\u{2006}\u{FEFF}b", 64),
+        "a b"
+    );
+    assert_eq!(
+        sanitize_import_display_text("\u{202E}\x00 \u{3000}x\u{2069}\x7f\n", 64),
+        "x"
+    );
 }
 
 #[test]
@@ -322,9 +378,16 @@ fn sanitize_import_display_text_boundary_codepoints_combining_marks_and_zwj() {
         '\u{10FFFF}',
     ] {
         let s = format!("p{keep}q");
-        assert_eq!(sanitize_import_display_text(&s, 64), s, "unexpected strip of {keep:?}");
+        assert_eq!(
+            sanitize_import_display_text(&s, 64),
+            s,
+            "unexpected strip of {keep:?}"
+        );
     }
-    assert_eq!(sanitize_import_display_text("cafe\u{0301}", 64), "cafe\u{0301}");
+    assert_eq!(
+        sanitize_import_display_text("cafe\u{0301}", 64),
+        "cafe\u{0301}"
+    );
     assert_eq!(
         sanitize_import_display_text("\u{1F469}\u{200D}\u{1F4BB}", 64),
         "\u{1F469}\u{1F4BB}"
@@ -342,7 +405,10 @@ fn sanitize_import_display_text_boundary_codepoints_combining_marks_and_zwj() {
         huge.push('🦀');
     }
     let once = sanitize_import_display_text(&huge, IMPORT_ERROR_MAX_CHARS);
-    assert_eq!(sanitize_import_display_text(&once, IMPORT_ERROR_MAX_CHARS), once);
+    assert_eq!(
+        sanitize_import_display_text(&once, IMPORT_ERROR_MAX_CHARS),
+        once
+    );
     assert_clean_single_line_invariants(&once, IMPORT_ERROR_MAX_CHARS);
     assert!(once.ends_with('…'));
 }
@@ -369,10 +435,20 @@ fn error_formatters_strip_all_17_bidi_65_controls_and_18_unicode_ws() {
 
         for (name, fmt) in ERROR_FORMATTERS {
             let msg = fmt(&dirty, loc);
-            assert_eq!(validate_single_language_copy(loc, &msg), Ok(()), "{name} ({loc:?})");
+            assert_eq!(
+                validate_single_language_copy(loc, &msg),
+                Ok(()),
+                "{name} ({loc:?})"
+            );
             assert!(!msg.chars().any(char::is_control), "{name} control leaked");
-            assert!(!msg.chars().any(is_bidi_or_invisible_format), "{name} bidi leaked");
-            let tail = msg.split_once(sep).map(|(_, rest)| rest).unwrap_or_default();
+            assert!(
+                !msg.chars().any(is_bidi_or_invisible_format),
+                "{name} bidi leaked"
+            );
+            let tail = msg
+                .split_once(sep)
+                .map(|(_, rest)| rest)
+                .unwrap_or_default();
             assert_eq!(tail, expected_tail, "{name} unexpected tail: {tail:?}");
             assert_clean_single_line_invariants(tail, IMPORT_ERROR_MAX_CHARS);
         }
@@ -405,12 +481,24 @@ fn import_outcome_messages_cover_all_8_combinations_distinctly() {
             UiLocale::ZhCn => {
                 assert!(msgs[1].contains("去重"));
                 assert!(msgs[3].contains("去重"));
-                assert!(msgs[2].contains("守护进程"));
+                // File import may succeed even when a running renderer
+                // actively rejects playback. Never invent a transport failure.
+                assert!(msgs[2].contains("已导入"));
+                assert!(
+                    msgs[2..]
+                        .iter()
+                        .all(|text| !text.contains("未连接") && !text.contains("已接收"))
+                );
             }
             UiLocale::EnUs => {
                 assert!(msgs[1].contains("deduplicated"));
                 assert!(msgs[3].contains("deduplicated"));
-                assert!(msgs[2].contains("unreachable"));
+                assert!(msgs[2].contains("imported"));
+                assert!(
+                    msgs[2..]
+                        .iter()
+                        .all(|text| !text.contains("unreachable") && !text.contains("accepted"))
+                );
             }
         }
     }
@@ -446,7 +534,10 @@ fn dedupe_confirm_copy_handles_count_and_byte_size_boundaries() {
                 assert_eq!(format_bytes_compact(bytes), expected_unit);
                 let (heading, body, accept) = format_dedupe_confirm_copy(count, bytes, loc);
                 let count_s = count.to_string();
-                assert!(heading.contains(&count_s), "heading missing {count_s}: {heading:?}");
+                assert!(
+                    heading.contains(&count_s),
+                    "heading missing {count_s}: {heading:?}"
+                );
                 assert!(body.contains(&count_s), "body missing {count_s}: {body:?}");
                 assert!(
                     body.contains(expected_unit),
@@ -483,12 +574,18 @@ fn dedupe_result_message_handles_zero_partial_all_failed_and_max_counts() {
             assert_eq!(validate_single_language_copy(loc, &msg), Ok(()));
             assert!(!msg.chars().any(char::is_control));
             assert!(!msg.chars().any(is_bidi_or_invisible_format));
-            assert!(msg.contains(&trashed.to_string()), "missing trashed count: {msg:?}");
+            assert!(
+                msg.contains(&trashed.to_string()),
+                "missing trashed count: {msg:?}"
+            );
             if failed == 0 {
                 let fail_msg = format_dedupe_result_message(trashed, 1, loc);
                 assert_ne!(msg, fail_msg);
             } else {
-                assert!(msg.contains(&failed.to_string()), "missing failed count: {msg:?}");
+                assert!(
+                    msg.contains(&failed.to_string()),
+                    "missing failed count: {msg:?}"
+                );
             }
         }
     }

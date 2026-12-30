@@ -154,12 +154,12 @@ pub(super) fn format_fd_count_badge(
 ) -> String {
     if truncated {
         match locale {
-            UiLocale::ZhCn => format!("{scanned_total}+ 项 FD"),
+            UiLocale::ZhCn => format!("{scanned_total}+ 项"),
             UiLocale::EnUs => format!("{scanned_total}+ FDs"),
         }
     } else {
         match locale {
-            UiLocale::ZhCn => format!("{scanned_total} 项 FD"),
+            UiLocale::ZhCn => format!("{scanned_total} 项"),
             UiLocale::EnUs => format!("{scanned_total} FDs"),
         }
     }
@@ -178,23 +178,18 @@ pub(super) fn format_device_paths_preview(paths: &[String]) -> Option<(String, S
     Some((preview, paths.join("\n")))
 }
 
-pub(super) fn format_empty_sockets_message(local_socket_count: usize, locale: UiLocale) -> String {
-    if local_socket_count > 0 {
-        match locale {
-            UiLocale::ZhCn => format!(
-                "无活跃 TCP / UDP 套接字（含 {local_socket_count} 个本地进程间套接字）"
-            ),
-            UiLocale::EnUs => format!(
-                "No active TCP / UDP sockets ({local_socket_count} local/Unix sockets)"
-            ),
-        }
+pub(super) fn format_empty_sockets_message(unresolved: usize, locale: UiLocale) -> String {
+    if unresolved == 0 {
+        tr(locale, "未发现网络端点。", "No network endpoints found.").to_owned()
+    } else if unresolved == 1 {
+        tr(locale, "有 1 个套接字未能匹配到网络端点。", "Could not match 1 socket handle to a network endpoint.").to_owned()
     } else {
-        tr(
+        let template = tr(
             locale,
-            "无活跃 TCP / UDP 套接字",
-            "No active TCP / UDP sockets",
-        )
-        .to_string()
+            "有 {count} 个套接字未能匹配到网络端点。",
+            "Could not match {count} socket handles to network endpoints.",
+        );
+        template.replace("{count}", &unresolved.to_string())
     }
 }
 

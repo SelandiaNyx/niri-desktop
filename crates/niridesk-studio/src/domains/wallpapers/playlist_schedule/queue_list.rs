@@ -10,11 +10,10 @@
 use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
-use std::time::Duration;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
-use niridesk_ipc::{DaemonRequest, IpcClient, UiLocale};
+use niridesk_ipc::{DaemonRequest, UiLocale};
 
 use crate::domains::{
     DomainCoordinator, clear_box_children, configure_ellipsize, safe_icon, set_pointer,
@@ -238,46 +237,16 @@ pub(super) fn build_queue_list_rebuilder(
                             ));
                             return;
                         }
-                        btn.set_sensitive(false);
-                        let btn_done = btn.downgrade();
-                        let sock = rt_a.socket_path.clone();
-                        let sh_done = sh_a.clone();
-                        let coord_done = coord_a.clone();
-                        let p_send = path_a.clone();
-                        let p_mark = path_a.clone();
-                        rt_a.spawn_on_main(
-                            async move {
-                                tokio::time::timeout(
-                                    Duration::from_millis(1200),
-                                    IpcClient::send_oneshot(
-                                        &sock,
-                                        DaemonRequest::WallpaperSet { path: p_send },
-                                    ),
-                                )
-                                .await
-                                .ok()
-                                .and_then(Result::ok)
+                        super::super::selection::choose(
+                            &rt_a,
+                            &coord_a,
+                            &sh_a,
+                            btn,
+                            None,
+                            DaemonRequest::WallpaperSet {
+                                path: path_a.clone(),
                             },
-                            move |resp| {
-                                if let Some(btn_done) = btn_done.upgrade() {
-                                    btn_done.set_sensitive(true);
-                                }
-                                if resp.is_some() {
-                                    *sh_done.active_applied_key.borrow_mut() = Some(p_mark);
-                                    sh_done.trigger_gallery_refresh();
-                                    coord_done.toast(tr(
-                                        loc,
-                                        "已切换至选中的播放列表壁纸。",
-                                        "Applied queued wallpaper.",
-                                    ));
-                                } else {
-                                    coord_done.toast(tr(
-                                        loc,
-                                        "桌面守护进程未响应，请确认会话已启动。",
-                                        "Shell daemon unreachable.",
-                                    ));
-                                }
-                            },
+                            loc,
                         );
                     });
                 }
@@ -318,7 +287,8 @@ pub(super) fn build_queue_list_rebuilder(
                                 {
                                     let mut st = sh_undo.wp_state.borrow_mut();
                                     let pos = idx.min(st.playlist.items.len());
-                                    if !st.playlist.items.iter().any(|x| x.path == entry_undo.path) {
+                                    if !st.playlist.items.iter().any(|x| x.path == entry_undo.path)
+                                    {
                                         st.playlist.items.insert(pos, entry_undo.clone());
                                     }
                                 }

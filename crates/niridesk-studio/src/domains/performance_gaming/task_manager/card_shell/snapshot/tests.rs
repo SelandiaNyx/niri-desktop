@@ -92,6 +92,7 @@ fn check_views(locale: UiLocale, runtime: &StudioRuntime) {
         pending_render: &state.pending_live_render,
         locale,
         self_pid: 400,
+        observations: &Default::default(),
     };
     // Deliberately inject the unprojected value here as a second line of
     // defense. Neither renderer should consult it, even for cross-scope counts.

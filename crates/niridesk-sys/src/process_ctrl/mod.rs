@@ -3,6 +3,7 @@
 //! complete and unprotected identity. Privileged code lives in niridesk-process.
 
 mod control;
+mod observation;
 mod proc_inspect;
 
 pub(crate) use control::helper_path;
@@ -12,6 +13,7 @@ pub use control::{
     verify_user_controllable_pid,
 };
 pub use niridesk_process::{ProcessTarget, TargetError, UserSignal};
+pub use observation::{ProcessInspection, ProcessObservation};
 pub use proc_inspect::{
     ProcStatusFields, ProcessDetailInfo, inspect_process_arguments, inspect_process_detail, parse_proc_cgroup_path,
     parse_proc_stat_nice, parse_proc_status_fields,

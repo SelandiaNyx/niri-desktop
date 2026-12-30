@@ -22,6 +22,7 @@ struct CliOptions {
     hwdec: String,
     crossfade_ms: u64,
     initial: Option<String>,
+    managed: bool,
     self_test: bool,
     help: bool,
     version: bool,
@@ -35,6 +36,7 @@ impl Default for CliOptions {
             hwdec: "vaapi".to_string(),
             crossfade_ms: DEFAULT_CROSSFADE_MS,
             initial: None,
+            managed: false,
             self_test: false,
             help: false,
             version: false,
@@ -66,6 +68,7 @@ where
             "-h" | "--help" => opts.help = true,
             "-V" | "--version" => opts.version = true,
             "--self-test" => opts.self_test = true,
+            "--managed-by-shell" => opts.managed = true,
             "--socket" => {
                 let raw = take_opt_value(&mut iter, "--socket", "<path>")?;
                 opts.socket = PathBuf::from(raw);
@@ -98,6 +101,9 @@ where
         }
     }
 
+    if opts.managed && (opts.initial.is_some() || opts.self_test) {
+        return Err("managed startup requires an empty renderer".to_string());
+    }
     Ok(opts)
 }
 
@@ -415,7 +421,16 @@ fn main() -> ExitCode {
         };
     }
 
+    let managed_parent = if opts.managed {
+        let Ok(parent) = niridesk_ipc::renderer::RendererPeer::parent() else {
+            return ExitCode::FAILURE;
+        };
+        Some(parent)
+    } else {
+        None
+    };
     let config = DaemonConfig {
+        managed_parent,
         socket_path: opts.socket,
         default_layer: opts.layer,
         default_hwdec: opts.hwdec,

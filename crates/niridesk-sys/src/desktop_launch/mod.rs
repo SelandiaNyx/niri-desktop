@@ -5,6 +5,9 @@
 
 mod affinity;
 mod reaper;
+// Long-lived native renderers use the same exit watcher. A ticket only
+// reaps a child handle. It grants no permission to signal that process.
+pub(crate) use reaper::Ticket as ReapTicket;
 #[cfg(test)]
 mod tests;
 

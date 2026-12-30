@@ -136,6 +136,26 @@ impl OutputSurfaceRenderer {
         self.has_curr_frame
     }
 
+    /// A managed receipt must not count the fallback clear path or a no-op
+    /// swap as visible video. Check the actual program and texture inputs.
+    pub(crate) fn can_present_video(&self, egl: &EglState) -> bool {
+        self.egl_surface != egl::EGL_NO_SURFACE
+            && self.has_curr_frame
+            && self
+                .curr_target
+                .as_ref()
+                .is_some_and(|target| target.tex != 0)
+            && egl
+                .programs
+                .as_ref()
+                .is_some_and(|programs| programs.crossfade_prog != 0)
+            && (!self.has_prev_frame
+                || self
+                    .prev_target
+                    .as_ref()
+                    .is_some_and(|target| target.tex != 0))
+    }
+
     pub fn has_prev_frame(&self) -> bool {
         self.has_prev_frame
     }
@@ -218,6 +238,16 @@ impl OutputSurfaceRenderer {
         self.has_prev_frame = self.prev_target.is_some();
         self.has_curr_frame = false;
         Ok(self.has_prev_frame)
+    }
+
+    /// A prepared video may already have drawn a frame when a different
+    /// target fails. The previous framebuffer is held until the entire
+    /// generation commits. Restore it even if the candidate drew correctly.
+    pub(crate) fn discard_prepared_frame(&mut self) {
+        if self.has_prev_frame && self.prev_target.is_some() {
+            self.has_curr_frame = false;
+            self.rollback_snapshot_on_error();
+        }
     }
 
     /// Restore `prev_target` back to `curr_target` if an incoming media transition fails.

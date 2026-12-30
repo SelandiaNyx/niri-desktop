@@ -15,6 +15,9 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 - On first sign-in the shell releases its fallback once Stage confirms that the default background is visible. If Stage exits, the shell restores its own background without interrupting a video wallpaper.
 - Switching from the default background to your first video or image now releases the old background layer while keeping the rail available.
 - Reject unavailable videos without losing the previous wallpaper when no preview exists. A wallpaper command waits for the worker to accept the selection and reports an unconfirmed result separately.
+- Wait for a decoded video frame and compositor callback on each target display before committing a managed wallpaper. Preserve the previous player on decode failure and leave independent services running.
+- Distinguish import from playback. Gallery and playlist controls wait for the matching desktop reply and never save a stale fallback on timeout.
+- Share one decoded image across independent GTK background layers. Keep the previous selection if decoding fails.
 - Pin the rail to a stable display by default. Each display now uses its own click targets, scale and frame callbacks. Reconnecting a monitor preserves the Stage session.
 - Keep a newer wallpaper when an earlier handoff arrives late. Silent audio no longer wakes the rail on a timer. Mixed-scale displays share cached labels without clearing the texture on each switch.
 
@@ -26,6 +29,7 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 - Typing immediately retires the previous results. Pressing Enter uses the current text, even during a fast edit. Clicking a retired row has no effect.
 - Open Task Manager to sample processes. List rows and search omit command arguments. Inspect your own process explicitly to see them until the view closes or refreshes.
 - Page through large process lists and jump to a specific process ID. Group controls require a verified user application scope or a single tree in one user service. The launcher drops stale selections and omits command arguments.
+- Bind task details to the selected process and its network namespace. Count duplicate handles once and distinguish unavailable readings from zero.
 
 ### Monitoring and recovery
 

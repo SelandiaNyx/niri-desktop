@@ -12,11 +12,12 @@ use niridesk_sys::{
     resolve_effective_fit_mode,
 };
 
+use super::decode::{MAX_WALLPAPER_FILE_BYTES, decode_wallpaper_texture_bounded};
 use super::paintable::{
     build_procedural_backdrop_texture, compute_ambient_blur_rect, resolve_crossfade_duration_ms,
     sanitize_wallpaper_rect, theme_fallback_rgb,
 };
-use super::surface::{MAX_WALLPAPER_FILE_BYTES, WallpaperSurface, decode_wallpaper_texture_bounded};
+use super::surface::WallpaperSurface;
 use crate::state::ShellModel;
 
 type DurationCase = (&'static str, f64, bool, bool, u32);

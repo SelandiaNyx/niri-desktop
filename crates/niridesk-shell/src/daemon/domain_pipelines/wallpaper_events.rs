@@ -5,13 +5,16 @@
 //! - **Concurrency invariant**: Verifies both the renderer owner and the monotonic
 //!   `niridesk-wallpaper` unmap sequence before suspending static textures after `650ms`.
 
+mod preview;
+
 use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gtk4::prelude::*;
-use niridesk_ipc::OsdPayload;
+use niridesk_ipc::{OsdPayload, WallpaperResult};
+use niridesk_design::tr;
 
 use super::super::{ShellCoordinator, remove_source_if_live};
 use super::super::theme_engine::{ThemeUpdateParams, schedule_deferred_theme_housekeeping};
@@ -21,7 +24,7 @@ use super::wallpaper_color::{
     permille_to_unit_f32, should_apply_damped_seed, should_persist_dynamic_seeds,
     step_wallpaper_color_damper, sync_adaptive_scrim_provider,
 };
-use crate::state::{BackendCommand, UiEvent};
+use crate::state::{BackendCommand, UiEvent, WallpaperChoice};
 
 thread_local! {
     /// Active 650ms static->external backdrop handoff timer on the GTK main loop thread.
@@ -35,57 +38,61 @@ pub(in crate::daemon) fn cancel_wallpaper_hide_timer() {
 }
 
 /// Handle wallpaper selection, display preference sync, and static<->external backdrop handoffs.
-pub(in crate::daemon) fn handle_wallpaper_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
+pub(in crate::daemon) fn handle_wallpaper_ui_event(
+    rc_coord: &Rc<RefCell<ShellCoordinator>>,
+    ev: UiEvent,
+) {
+    let (ev, prepared) = match ev {
+        UiEvent::WallpaperPrepared {
+            image_path,
+            texture,
+            credit,
+            fallback_notice,
+        } => (
+            UiEvent::WallpaperBackdropUpdated {
+                image_path: Some(image_path),
+                external_active: false,
+                fallback_notice,
+            },
+            Some((texture, credit)),
+        ),
+        ev => (ev, None),
+    };
     match ev {
         UiEvent::CycleWallpaper => {
             let mut guard = rc_coord.borrow_mut();
-            let request = guard.wallpaper.begin_request(true);
-            if guard.model.wallpaper_catalog.is_empty() {
-                if !guard.model.ephemeral {
-                    guard.backend.send(BackendCommand::WallpaperCycleNext);
-                }
-                return;
-            }
-            guard.model.wallpaper_idx =
-                (guard.model.wallpaper_idx + 1) % guard.model.wallpaper_catalog.len();
-            let path = guard.model.wallpaper_catalog[guard.model.wallpaper_idx]
-                .display()
-                .to_string();
             if !guard.model.ephemeral {
-                guard
-                    .backend
-                    .send(BackendCommand::WallpaperApplyPath { path, request, reply: None });
+                let request = guard.wallpaper.begin_request(true);
+                let choice = guard.model.next_wallpaper_choice();
+                guard.backend.send(BackendCommand::WallpaperSelect {
+                    choice,
+                    request,
+                    reply: None,
+                });
                 return;
             }
-            cancel_wallpaper_hide_timer();
-            bump_wallpaper_seq(&mut guard);
-            guard.wallpaper.set_renderer_active(false);
-            guard.model.snapshot.wallpaper_path = Some(path.clone());
-            let theme = guard.model.theme.clone();
-            guard.wallpaper.window.set_opacity(1.0);
-            guard.wallpaper.window.set_visible(true);
-            guard.wallpaper.apply_wallpaper(Some(&path), &theme, true);
-            guard.schedule_static_wallpaper_color_extraction(&path);
-            guard.present_osd(&OsdPayload::WallpaperChanged { path });
+            if guard.model.wallpaper_catalog.is_empty() {
+                return;
+            }
+            let index = (guard.model.wallpaper_idx + 1) % guard.model.wallpaper_catalog.len();
+            let path = guard.model.wallpaper_catalog[index].clone();
+            preview::queue(rc_coord, &mut guard, path, Some(index));
         }
         UiEvent::SetWallpaper(path) => {
             let mut guard = rc_coord.borrow_mut();
-            let request = guard.wallpaper.begin_request(false);
             if !guard.model.ephemeral {
+                let request = guard.wallpaper.begin_request(false);
                 // Keep the incumbent renderer, timer, color sample and public
                 // path until the worker accepts the new selection. All path
                 // checks and display preference reads belong to the worker.
                 guard
                     .backend
-                    .send(BackendCommand::WallpaperApplyPath { path, request, reply: None });
+                    .send(BackendCommand::WallpaperSelect { choice: WallpaperChoice::Path(path), request, reply: None });
                 return;
             }
 
             // Ephemeral previews have no renderer worker. The bounded
             // asynchronous decoder handles a missing or malformed image.
-            cancel_wallpaper_hide_timer();
-            bump_wallpaper_seq(&mut guard);
-            guard.model.snapshot.wallpaper_path = Some(path.clone());
             let is_raster = Path::new(&path)
                 .extension()
                 .and_then(|e| e.to_str())
@@ -97,15 +104,11 @@ pub(in crate::daemon) fn handle_wallpaper_ui_event(rc_coord: &Rc<RefCell<ShellCo
                     )
                 });
             if is_raster {
-                guard.wallpaper.set_renderer_active(false);
-                let theme_clone = guard.model.theme.clone();
-                guard.wallpaper.window.set_opacity(1.0);
-                guard.wallpaper.window.set_visible(true);
-                guard
-                    .wallpaper
-                    .apply_wallpaper(Some(&path), &theme_clone, true);
-                guard.schedule_static_wallpaper_color_extraction(&path);
+                preview::queue(rc_coord, &mut guard, path.into(), None);
             } else {
+                cancel_wallpaper_hide_timer();
+                bump_wallpaper_seq(&mut guard);
+                guard.model.snapshot.wallpaper_path = Some(path.clone());
                 guard.wallpaper_color_gen = guard.wallpaper_color_gen.wrapping_add(1);
                 guard.expected_wallpaper_color_path = Some(path);
             }
@@ -117,17 +120,20 @@ pub(in crate::daemon) fn handle_wallpaper_ui_event(rc_coord: &Rc<RefCell<ShellCo
                 guard.expected_wallpaper_color_path = Some(path);
             }
         }
-        UiEvent::WallpaperRequestFinished { request, success } => {
+        UiEvent::WallpaperRequestFinished { request, result } => {
             let mut guard = rc_coord.borrow_mut();
             let Some(announce) = guard.wallpaper.finish_request(request) else {
                 return;
             };
-            if !success {
-                let label = niridesk_design::tr(
-                    guard.model.locale(),
-                    "无法载入所选壁纸。已保留原背景。",
-                    "Could not load the selected wallpaper. Your background is unchanged.",
-                );
+            if result != WallpaperResult::Accepted {
+                let loc = guard.model.locale();
+                let label = match result {
+                    WallpaperResult::Blocked => tr(loc,"其他服务可能仍在使用背景。请先停止播放，再重试。","Another wallpaper service may still be active. Stop playback and try again."),
+                    WallpaperResult::Empty => tr(loc,"暂无可轮换的壁纸。","No wallpapers available for rotation."),
+                    WallpaperResult::Failed => tr(loc,"无法载入所选壁纸。","Could not load the selected wallpaper."),
+                    WallpaperResult::Preferences => tr(loc,"无法安全读取壁纸偏好。","Could not read wallpaper preferences safely."),
+                    _ => tr(loc,"无法确认壁纸是否切换。","Could not confirm the wallpaper change."),
+                };
                 guard.present_osd(&OsdPayload::Custom {
                     icon: crate::surfaces::wallpaper_icon_name().to_string(),
                     label: label.to_string(),
@@ -140,7 +146,7 @@ pub(in crate::daemon) fn handle_wallpaper_ui_event(rc_coord: &Rc<RefCell<ShellCo
         UiEvent::WallpaperReloadDisplay => {
             let guard = rc_coord.borrow();
             if !guard.model.ephemeral {
-                guard.backend.send(BackendCommand::WallpaperReloadDisplay);
+                guard.backend.send(BackendCommand::WallpaperReloadDisplay { reply: None });
             }
         }
         UiEvent::WallpaperDisplayUpdated(prefs) => {
@@ -211,16 +217,27 @@ pub(in crate::daemon) fn handle_wallpaper_ui_event(rc_coord: &Rc<RefCell<ShellCo
                     if let Some(ref p) = image_path {
                         let p_str = p.display().to_string();
                         guard.model.snapshot.wallpaper_path = Some(p_str.clone());
-                        guard.wallpaper.apply_wallpaper(Some(&p_str), &theme_clone, true);
+                        if let Some((texture, _credit)) = prepared {
+                            guard.wallpaper.apply_prepared(
+                                p_str.clone(),
+                                texture,
+                                &theme_clone,
+                                true,
+                            );
+                        } else {
+                            guard
+                                .wallpaper
+                                .apply_wallpaper(Some(&p_str), &theme_clone, true);
+                        }
                         guard.schedule_static_wallpaper_color_extraction(&p_str);
                     } else if was_hidden || !guard.wallpaper.has_active_paintable() {
                         guard
                             .wallpaper
                             .apply_wallpaper(None, &theme_clone, !was_hidden);
                     }
-                    if was_hidden {
-                        guard.wallpaper.window.set_visible(true);
-                    }
+                    // Other outputs can finish unmapping before the primary.
+                    // A new selection must cancel suspension on every screen.
+                    guard.wallpaper.show_outputs();
                     None
                 }
             };

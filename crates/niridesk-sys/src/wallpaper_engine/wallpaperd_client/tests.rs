@@ -14,16 +14,6 @@ use std::time::{Duration, Instant};
 use niridesk_ipc::wallpaper::MAX_CROSSFADE_MS as WALLPAPERD_MAX_CROSSFADE_MS;
 use niridesk_wallpaperd::HeadlessDaemonHarness;
 
-use super::sanitize::{
-    MAX_MEDIA_PATH_BYTES, MAX_SOCKET_PATH_BYTES, clamp_crossfade_ms, clamp_unit_align,
-    clamp_volume, clamp_zoom, safe_child_pid_t, sanitize_hwdec_pref, sanitize_hwdec_token,
-    validate_ipc_path, validate_runtime_socket_path,
-};
-use super::session::WallpaperdSession;
-use super::{
-    ActiveWallpaperdState, WallpaperdFitMode, WallpaperdLayer, to_wallpaperd_fit_mode,
-    to_wallpaperd_layer,
-};
 use super::super::WallpaperError;
 use super::super::scanner::{
     AspectCategory, WallpaperItem, WallpaperKind, WallpaperResolution, WallpaperSource,
@@ -32,6 +22,16 @@ use super::super::state::{
     WallpaperAudioConfig, WallpaperDisplayPrefs, WallpaperEnginePrefs, WallpaperFitMode,
 };
 use super::super::tests::{TempTestDir, build_current_thread_rt};
+use super::sanitize::{
+    MAX_MEDIA_PATH_BYTES, MAX_SOCKET_PATH_BYTES, clamp_crossfade_ms, clamp_unit_align,
+    clamp_volume, clamp_zoom, sanitize_hwdec_pref, sanitize_hwdec_token, validate_ipc_path,
+    validate_runtime_socket_path,
+};
+use super::session::WallpaperdSession;
+use super::{
+    ActiveWallpaperdState, WallpaperdFitMode, WallpaperdLayer, to_wallpaperd_fit_mode,
+    to_wallpaperd_layer,
+};
 
 fn make_video_item(id: &str, media_path: PathBuf) -> WallpaperItem {
     WallpaperItem {
@@ -60,7 +60,7 @@ fn make_active_state(pid: u32, video_path: PathBuf, paused: bool) -> ActiveWallp
         pid,
         item_key: "k".to_string(),
         video_path,
-        output_name: Some("DP-1".to_string()),
+        output_name: Some("SELFTEST-OUT-1".to_string()),
         effective_mode: WallpaperFitMode::Cover,
         layer: WallpaperdLayer::Background,
         backdrop_fallback: None,
@@ -180,7 +180,7 @@ fn all_33_ascii_controls_rejected_by_path_and_hwdec_validators() {
 }
 
 #[test]
-fn clamping_and_pid_guards_sanitize_non_finite_and_invalid_values() {
+fn clamping_sanitizes_non_finite_and_invalid_values() {
     assert_eq!(clamp_unit_align(f64::NAN), 0.0);
     assert_eq!(clamp_unit_align(f64::INFINITY), 0.0);
     assert_eq!(clamp_unit_align(f64::NEG_INFINITY), 0.0);
@@ -239,15 +239,6 @@ fn clamping_and_pid_guards_sanitize_non_finite_and_invalid_values() {
     assert_eq!(sanitize_hwdec_pref(&prefs), "no");
     prefs.hwdec = "nvdec".to_string();
     assert_eq!(sanitize_hwdec_pref(&prefs), "auto");
-
-    assert_eq!(safe_child_pid_t(0), None);
-    assert_eq!(safe_child_pid_t(1), None);
-    assert_eq!(safe_child_pid_t(std::process::id()), None);
-    assert_eq!(safe_child_pid_t(i32::MAX as u32), Some(i32::MAX));
-    assert_eq!(safe_child_pid_t((i32::MAX as u32) + 1), None);
-    assert_eq!(safe_child_pid_t(u32::MAX), None);
-    let other_pid = if std::process::id() == 2 { 3 } else { 2 };
-    assert_eq!(safe_child_pid_t(other_pid), Some(other_pid as libc::pid_t));
 }
 
 #[test]
@@ -396,8 +387,7 @@ fn session_accessors_and_poll_exited_handle_idle_alive_and_dead_pid() {
         assert!(session.is_active());
     }
 
-    // Spawn and immediately reap a short-lived child to get a real dead PID without touching
-    // `spawned_pid` (so `runtime_renderer_pid_path()` is never touched).
+    // Exercise the dead-PID fallback with a reaped test child.
     let mut child = Command::new("/bin/true").spawn().expect("spawn /bin/true");
     let dead_pid = child.id();
     let _ = child.wait().expect("wait /bin/true");
@@ -409,7 +399,7 @@ fn session_accessors_and_poll_exited_handle_idle_alive_and_dead_pid() {
     assert!(session.is_paused());
     assert_eq!(
         session.active_target(),
-        Some(("k".to_string(), Some("DP-1".to_string())))
+        Some(("k".to_string(), Some("SELFTEST-OUT-1".to_string())))
     );
     assert_eq!(session.poll_exited(), Some(Some(fallback)));
     assert!(!session.is_active());
@@ -498,7 +488,7 @@ fn invalid_socket_path_guards_live_control_and_subscriber_calls() {
         assert!(session.sub_task.is_none());
         let ok = session
             .apply_display_live(
-                Some("DP-1".to_string()),
+                Some("SELFTEST-OUT-1".to_string()),
                 &WallpaperDisplayPrefs::default(),
                 &WallpaperEnginePrefs::default(),
                 80,
@@ -527,7 +517,7 @@ fn headless_daemon_send_load_live_controls_and_external_shutdown() {
     fs::write(&video_path, b"mp4").expect("write dummy video");
 
     rt.block_on(async {
-        let harness = HeadlessDaemonHarness::start(sock_path.clone())
+        let harness = HeadlessDaemonHarness::start_managed(sock_path.clone())
             .await
             .expect("start headless niridesk-wallpaperd harness");
 
@@ -558,7 +548,7 @@ fn headless_daemon_send_load_live_controls_and_external_shutdown() {
         let active = session
             .send_load(
                 &item,
-                Some("DP-1"),
+                Some("SELFTEST-OUT-1"),
                 Some((1920, 1080)),
                 &display,
                 &engine,
@@ -595,7 +585,7 @@ fn headless_daemon_send_load_live_controls_and_external_shutdown() {
         }
         let ok = session
             .apply_display_live(
-                Some("DP-1".to_string()),
+                Some("SELFTEST-OUT-1".to_string()),
                 &display,
                 &engine,
                 180,
@@ -614,6 +604,25 @@ fn headless_daemon_send_load_live_controls_and_external_shutdown() {
                 .last_eof_advance_attempt
                 .is_none()
         );
+
+        // A second client can switch content without changing the daemon
+        // PID. Stale pause, audio, display and stop actions must not affect it.
+        let client = session.client();
+        let other = dir.path().join("independent.mp4");
+        fs::write(&other, b"fixture").unwrap();
+        let load = niridesk_ipc::wallpaper::LoadRequest::new(other.to_string_lossy());
+        assert!(client.load(load.clone()).await.is_err());
+        harness.stop().await;
+        let harness = HeadlessDaemonHarness::start(sock_path.clone())
+            .await
+            .unwrap();
+        client.load(load).await.unwrap();
+        let independent = client.status().await.unwrap();
+        assert!(!session.can_control().await);
+        session.apply_pause_state(true).await;
+        session.sync_audio(false, 17).await;
+        assert!(!session.shutdown(true).await);
+        assert_eq!(client.status().await.unwrap(), independent);
 
         // `shutdown(false)` clears local state without killing the externally owned harness.
         session.shutdown(false).await;

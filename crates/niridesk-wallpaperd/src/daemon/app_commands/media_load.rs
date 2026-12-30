@@ -15,7 +15,7 @@ use crate::mpv_player::{MpvInitConfig, MpvPlayer};
 pub(super) const MAX_MEDIA_PATH_BYTES: usize = 4096;
 pub(super) const MAX_CROSSFADE_MS: u64 = 5_000;
 
-pub(super) fn validate_wallpaper_media_path(raw: &str) -> Result<(), &'static str> {
+pub(in crate::daemon) fn validate_wallpaper_media_path(raw: &str) -> Result<(), &'static str> {
     if raw.len() > MAX_MEDIA_PATH_BYTES {
         return Err("wallpaper path exceeds 4096 bytes");
     }
@@ -184,8 +184,18 @@ impl DaemonApp {
 
         // Capture snapshot of currently displayed frame before replacing so there is NEVER a black flash.
         let had_prev = if let Some(ref mut rend) = out.renderer {
-            rend.snapshot_current_to_previous(&mut self.egl)
-                .unwrap_or(false)
+            if self.managed.is_some() {
+                let had = rend
+                    .snapshot_current_to_previous(&mut self.egl)
+                    .map_err(|_| "could not protect previous frame".to_string())?;
+                if out.active_path.is_some() && !had {
+                    return Err("previous frame unavailable".to_string());
+                }
+                had
+            } else {
+                rend.snapshot_current_to_previous(&mut self.egl)
+                    .unwrap_or(false)
+            }
         } else {
             false
         };

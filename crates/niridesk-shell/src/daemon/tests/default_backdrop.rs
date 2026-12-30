@@ -3,6 +3,8 @@
 //! No renderer, compositor control, account service or real media is used.
 
 use super::*;
+use crate::state::WallpaperChoice;
+use niridesk_ipc::WallpaperResult;
 
 #[test]
 fn first_run_releases_only_the_confirmed_default_and_recovers_on_stage_exit() {
@@ -113,52 +115,84 @@ fn first_run_releases_only_the_confirmed_default_and_recovers_on_stage_exit() {
         hidden();
         // Submitting a path cannot report success before the matching
         // renderer reply. A rejected request and a lost worker are distinct.
-        for outcome in [Some(false), Some(true), None] {
-            let (tx, mut rx) = tokio::sync::oneshot::channel();
-            let mut slot = Some(tx);
-            let immediate = ipc_dispatch::handle_ipc_call(
-                &coord,
+        for (call, outcome) in [
+            (
                 DaemonRequest::WallpaperSet {
                     path: "/media/fixture.mp4".into(),
                 },
-                &mut slot,
-            );
+                Some(WallpaperResult::Failed),
+            ),
+            (
+                DaemonRequest::WallpaperSet {
+                    path: "/media/fixture.mp4".into(),
+                },
+                Some(WallpaperResult::Accepted),
+            ),
+            (
+                DaemonRequest::WallpaperSet {
+                    path: "/media/fixture.mp4".into(),
+                },
+                None,
+            ),
+            (DaemonRequest::WallpaperCycle, Some(WallpaperResult::Empty)),
+            (
+                DaemonRequest::WallpaperCycle,
+                Some(WallpaperResult::Blocked),
+            ),
+            (
+                DaemonRequest::WallpaperReloadDisplay,
+                Some(WallpaperResult::DisplayAccepted),
+            ),
+            (
+                DaemonRequest::WallpaperReloadDisplay,
+                Some(WallpaperResult::Preferences),
+            ),
+            (DaemonRequest::WallpaperReloadDisplay, None),
+        ] {
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            let mut slot = Some(tx);
+            let immediate = ipc_dispatch::handle_ipc_call(&coord, call.clone(), &mut slot);
             assert!(immediate.is_none() && slot.is_none());
             assert!(matches!(
                 rx.try_recv(),
                 Err(tokio::sync::oneshot::error::TryRecvError::Empty)
             ));
-            let (request, worker) = loop {
-                if let BackendCommand::WallpaperApplyPath {
-                    request,
-                    reply: Some(worker),
-                    ..
-                } = commands.try_recv().unwrap()
-                {
-                    break (request, worker);
+            let (pending, worker) = loop {
+                match commands.try_recv().unwrap() {
+                    BackendCommand::WallpaperSelect {
+                        choice,
+                        request,
+                        reply: Some(worker),
+                    } => {
+                        let cycle = matches!(choice, WallpaperChoice::Next { .. });
+                        assert_eq!(cycle, matches!(call, DaemonRequest::WallpaperCycle));
+                        break (Some((request, cycle)), worker);
+                    }
+                    BackendCommand::WallpaperReloadDisplay {
+                        reply: Some(worker),
+                    } => {
+                        assert!(matches!(call, DaemonRequest::WallpaperReloadDisplay));
+                        break (None, worker);
+                    }
+                    _ => {}
                 }
             };
-            if let Some(accepted) = outcome {
-                worker.send(accepted).unwrap();
+            if let Some(result) = outcome {
+                worker.send(result).unwrap();
             } else {
                 drop(worker);
             }
             let result = glib::MainContext::default().block_on(rx).unwrap();
-            match outcome {
-                Some(true) => assert!(
-                    matches!(result,DaemonResponse::Ack{message} if message=="wallpaper_accepted")
-                ),
-                Some(false) => assert!(
-                    matches!(result,DaemonResponse::Error{message,..} if message=="wallpaper_rejected")
-                ),
-                None => assert!(
-                    matches!(result,DaemonResponse::Error{message,..} if message=="wallpaper_unconfirmed")
-                ),
-            }
             assert_eq!(
-                coord.borrow_mut().wallpaper.finish_request(request),
-                Some(false)
+                result,
+                outcome.unwrap_or(WallpaperResult::Unconfirmed).response()
             );
+            if let Some((request, announce)) = pending {
+                assert_eq!(
+                    coord.borrow_mut().wallpaper.finish_request(request),
+                    Some(announce)
+                );
+            }
         }
         eprintln!("WALLPAPER_REPLY_VERIFIED");
         // A failed selection must not remap GTK, cancel the incumbent's
@@ -167,7 +201,7 @@ fn first_run_releases_only_the_confirmed_default_and_recovers_on_stage_exit() {
         let mut request = || {
             event(UiEvent::SetWallpaper("fixture.mp4".into()));
             while let Ok(command) = commands.try_recv() {
-                if let BackendCommand::WallpaperApplyPath { request, .. } = command {
+                if let BackendCommand::WallpaperSelect { request, .. } = command {
                     return request;
                 }
             }
@@ -178,12 +212,12 @@ fn first_run_releases_only_the_confirmed_default_and_recovers_on_stage_exit() {
         assert_ne!(older, newer);
         event(UiEvent::WallpaperRequestFinished {
             request: older,
-            success: false,
+            result: WallpaperResult::Failed,
         });
         assert!(coord.borrow_mut().wallpaper.finish_request(older).is_none());
         event(UiEvent::WallpaperRequestFinished {
             request: newer,
-            success: false,
+            result: WallpaperResult::Blocked,
         });
         assert!(coord.borrow_mut().wallpaper.finish_request(newer).is_none());
         assert!(coord.borrow().model.snapshot.wallpaper_path.is_none());
@@ -214,7 +248,7 @@ fn first_run_releases_only_the_confirmed_default_and_recovers_on_stage_exit() {
         let pending = request();
         event(UiEvent::WallpaperRequestFinished {
             request: pending,
-            success: false,
+            result: WallpaperResult::Failed,
         });
         assert_eq!(
             coord.borrow().model.snapshot.wallpaper_path.as_deref(),
@@ -245,6 +279,42 @@ fn first_run_releases_only_the_confirmed_default_and_recovers_on_stage_exit() {
         active(false);
         assert!(is_gtk());
         coord.borrow_mut().model.ephemeral = true;
+        let wait_preview = || {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while coord.borrow().wallpaper.request_pending() && std::time::Instant::now() < until {
+                if !glib::MainContext::default().iteration(false) {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+            assert!(!coord.borrow().wallpaper.request_pending());
+        };
+        let good = dir.path().join("valid.png");
+        let bad = dir.path().join("damaged.png");
+        let bytes = glib::Bytes::from_static(&[11, 65, 217, 255]);
+        let image = gdk4::MemoryTexture::new(1, 1, gdk4::MemoryFormat::R8g8b8a8, &bytes, 4);
+        std::fs::write(&good, image.save_to_png_bytes()).unwrap();
+        std::fs::write(&bad, b"invalid").unwrap();
+        let select =
+            |path: &std::path::Path| event(UiEvent::SetWallpaper(path.display().to_string()));
+        select(&good);
+        select(&bad);
+        wait_preview();
+        assert!(coord.borrow().model.snapshot.wallpaper_path.is_none());
+        select(&good);
+        wait_preview();
+        assert_eq!(
+            coord.borrow().model.snapshot.wallpaper_path.as_deref(),
+            good.to_str()
+        );
+        assert!(!coord.borrow().wallpaper.is_using_procedural());
+        select(&bad);
+        wait_preview();
+        assert_eq!(
+            coord.borrow().model.snapshot.wallpaper_path.as_deref(),
+            good.to_str()
+        );
+        assert!(!coord.borrow().wallpaper.is_using_procedural());
+        eprintln!("WALLPAPER_PREVIEW_VERIFIED");
         coord.borrow_mut().wallpaper.suspend_for_external();
         eprintln!("DEFAULT_BACKDROP_VERIFIED");
     });

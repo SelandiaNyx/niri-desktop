@@ -154,8 +154,7 @@ pub fn classify_cpu_topology_entries(
         let is_eff = if !pmu_e_set.is_empty() {
             // Propagate E-core classification to SMT siblings whether both PMU masks are present
             // or only E/LP-E masks (`cpu_atom`/`cpu_lowpower`) are populated.
-            pmu_e_set.contains(&s.cpu_id)
-                || (is_smt_sibling && pmu_e_set.contains(&primary_sib))
+            pmu_e_set.contains(&s.cpu_id) || (is_smt_sibling && pmu_e_set.contains(&primary_sib))
         } else if let Some(cutoff) = freq_cutoff_khz {
             s.max_freq_khz.is_some_and(|f| f < cutoff)
         } else {
@@ -240,11 +239,17 @@ fn read_sysfs_cpulist(path: &Path) -> Vec<u32> {
 
 /// Zero-spawn Linux sysfs detector for host CPU P-Cores, E-Cores, and Hyper-Threading (SMT) threads.
 pub fn detect_cpu_topology() -> CpuTopologyInfo {
-    let model_name = read_cpu_model_name(Path::new("/proc/cpuinfo"));
+    detect_in(Path::new("/sys/devices"), Path::new("/proc/cpuinfo"))
+}
 
-    let pmu_p = read_sysfs_cpulist(Path::new("/sys/devices/cpu_core/cpus"));
-    let mut pmu_e = read_sysfs_cpulist(Path::new("/sys/devices/cpu_atom/cpus"));
-    let lp = read_sysfs_cpulist(Path::new("/sys/devices/cpu_lowpower/cpus"));
+// Keep the two kernel roots explicit so tests can exercise incomplete and
+// hot-plugged layouts without requiring any particular host CPU or privileges.
+pub(super) fn detect_in(devices: &Path, cpuinfo: &Path) -> CpuTopologyInfo {
+    let model_name = read_cpu_model_name(cpuinfo);
+
+    let pmu_p = read_sysfs_cpulist(&devices.join("cpu_core/cpus"));
+    let mut pmu_e = read_sysfs_cpulist(&devices.join("cpu_atom/cpus"));
+    let lp = read_sysfs_cpulist(&devices.join("cpu_lowpower/cpus"));
     if !lp.is_empty() {
         pmu_e.extend(lp);
         pmu_e.sort_unstable();
@@ -252,7 +257,7 @@ pub fn detect_cpu_topology() -> CpuTopologyInfo {
     }
 
     let mut samples = Vec::new();
-    if let Ok(entries) = fs::read_dir("/sys/devices/system/cpu") {
+    if let Ok(entries) = fs::read_dir(devices.join("system/cpu")) {
         for entry in entries.flatten().take(MAX_CPU_DIRS * 2) {
             if samples.len() >= MAX_CPU_DIRS {
                 break;

@@ -76,6 +76,19 @@ pub struct ShellModel {
 }
 
 impl ShellModel {
+    /// Derive a candidate from the last published backdrop, never from an
+    /// unconfirmed request. No filesystem access or speculative cursor advance.
+    pub(crate) fn next_wallpaper_choice(&self) -> super::WallpaperChoice {
+        let files = &self.wallpaper_catalog;
+        let current = self.snapshot.wallpaper_path.as_deref()
+            .and_then(|path| files.iter().position(|p| p == std::path::Path::new(path)))
+            .unwrap_or(self.wallpaper_idx);
+        let catalog = (!files.is_empty())
+            .then(|| files[(current + 1) % files.len()].to_str().map(String::from))
+            .flatten();
+        super::WallpaperChoice::Next { catalog }
+    }
+
     pub fn new(ephemeral: bool, store: StateStore, user_state: UserDesktopState) -> Self {
         Self::prepare(ephemeral, &store, user_state)
     }

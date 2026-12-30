@@ -19,6 +19,9 @@ impl DaemonApp {
         let mut fallback_loads: Vec<(u32, String)> = Vec::new();
 
         for key in keys {
+            if self.reserved(key) {
+                continue;
+            }
             let Some(out) = self.outputs.get_mut(&key) else {
                 continue;
             };
@@ -152,10 +155,17 @@ impl DaemonApp {
         let now = Instant::now();
         let keys: Vec<u32> = self.outputs.keys().copied().collect();
         for key in keys {
+            if self.reserved(key) {
+                continue;
+            }
             let Some(out) = self.outputs.get_mut(&key) else {
                 continue;
             };
-            if !out.configured || out.closed || !out.frame_ready {
+            if (self.managed.is_some() && out.active_path.is_none())
+                || !out.configured
+                || out.closed
+                || !out.frame_ready
+            {
                 continue;
             }
 
@@ -257,15 +267,20 @@ impl DaemonApp {
     pub(super) fn compute_poll_timeout_ms(&self) -> i32 {
         // Active crossfades tick via compositor frame callbacks, with a 16ms safety ceiling
         // in case a compositor throttles hidden background callbacks.
-        if self.outputs.values().any(|o| o.crossfade.is_animating()) {
+        if self
+            .outputs
+            .iter()
+            .any(|(&key, o)| !self.reserved(key) && o.crossfade.is_animating())
+        {
             return 16;
         }
         // If any unpaused video has a pending mpv callback/event already queued, return immediately.
-        if self
-            .outputs
-            .values()
-            .any(|o| !o.paused && o.mpv.as_ref().is_some_and(MpvPlayer::has_pending_work))
-        {
+        if self.outputs.iter().any(|(&key, o)| {
+            !self.reserved(key)
+                && o.frame_ready
+                && !o.paused
+                && o.mpv.as_ref().is_some_and(MpvPlayer::has_pending_work)
+        }) {
             return 0;
         }
         // Completely idle (paused or static settled image): block indefinitely until Wayland/IPC/mpv wakes us!
@@ -273,6 +288,7 @@ impl DaemonApp {
     }
 
     pub(super) fn teardown_all(&mut self) {
+        self.cancel_reservation(false);
         let keys: Vec<u32> = self.outputs.keys().copied().collect();
         for key in keys {
             if let Some(mut out) = self.outputs.remove(&key) {

@@ -8,7 +8,7 @@
 //!   - `tests.rs`: Focused unit tests for display clamping, media path, and `hwdec` validation.
 
 mod controls;
-mod media_load;
+pub(super) mod media_load;
 
 #[cfg(test)]
 mod tests;
@@ -51,6 +51,8 @@ pub(super) struct DaemonApp {
 
     /// Last global (`output: None`) load request so hotplugged monitors inherit the wallpaper.
     pub(super) default_media: Option<LoadRequest>,
+    pub(super) managed: Option<super::managed::Session>,
+    pub(super) pending: Option<super::managed::Pending>,
     pub(super) should_shutdown: bool,
 }
 
@@ -63,6 +65,11 @@ impl DaemonApp {
     ) -> Self {
         let default_media = config.initial_wallpaper.clone();
         Self {
+            managed: config
+                .managed_parent
+                .clone()
+                .map(super::managed::Session::new),
+            pending: None,
             config,
             egl,
             wakeup_write_fd,
@@ -176,6 +183,7 @@ impl DaemonApp {
     }
 
     pub(super) fn remove_output(&mut self, global_name: u32) {
+        self.cancel_for_output(global_name);
         if let Some(mut out) = self.outputs.remove(&global_name) {
             let name = out.output_name.clone();
             out.teardown(&mut self.egl);
@@ -198,7 +206,14 @@ impl DaemonApp {
         }
     }
 
-    pub(super) fn handle_ipc_command(&mut self, req: IpcRequest) -> IpcResponse {
+    pub(super) fn handle_ipc_command(
+        &mut self,
+        req: IpcRequest,
+        caller: Option<&niridesk_ipc::renderer::RendererPeer>,
+    ) -> IpcResponse {
+        if !self.allow_command(&req, caller) {
+            return super::managed::refused();
+        }
         match req {
             IpcRequest::Ping => IpcResponse::Pong {
                 pid: std::process::id(),
@@ -228,6 +243,7 @@ impl DaemonApp {
             IpcRequest::SetLayer { layer, output } => {
                 self.handle_set_layer(layer, output.as_deref())
             }
+            IpcRequest::Managed { request } => self.manage(request, caller),
             IpcRequest::Subscribe => IpcResponse::Subscribed,
         }
     }

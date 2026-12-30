@@ -52,7 +52,7 @@ fn niridesk_wallpaperd_primary_load_pause_live_updates_eof_and_teardown_work_end
     let filter = WallpaperLibraryFilter::default();
 
     rt.block_on(async {
-        let harness = niridesk_wallpaperd::HeadlessDaemonHarness::start(sock_path.clone())
+        let harness = niridesk_wallpaperd::HeadlessDaemonHarness::start_managed(sock_path.clone())
             .await
             .expect("start headless niridesk-wallpaperd harness");
 
@@ -74,8 +74,8 @@ fn niridesk_wallpaperd_primary_load_pause_live_updates_eof_and_teardown_work_end
         init_state.audio.muted = false;
         init_state.engine.speed = 1.25;
         init_state.engine.layer = "background".to_string();
-        // Per-output override should apply specifically when targeting `DP-6`.
-        init_state.set_output_fit_mode("DP-6", Some(WallpaperFitMode::Cover));
+        // Per-output override should apply specifically to the synthetic harness output.
+        init_state.set_output_fit_mode("SELFTEST-OUT-1", Some(WallpaperFitMode::Cover));
 
         let mut ctrl = WallpaperBackendController::new(&state_path, init_state);
         ctrl.set_wallpaperd_socket_path(&sock_path);
@@ -83,7 +83,7 @@ fn niridesk_wallpaperd_primary_load_pause_live_updates_eof_and_teardown_work_end
         let eof_notify = ctrl.wallpaperd_eof_notifier();
 
         let action = ctrl
-            .apply_wallpaper_for_output(&item_a, Some("DP-6"), Some((3840, 2160)), None)
+            .apply_wallpaper_for_output(&item_a, Some("SELFTEST-OUT-1"), Some((3840, 2160)), None)
             .await
             .expect("apply video_a via niridesk-wallpaperd");
         match action {
@@ -136,7 +136,7 @@ fn niridesk_wallpaperd_primary_load_pause_live_updates_eof_and_teardown_work_end
         assert!(!st_resumed.outputs[0].paused);
         assert!(st_resumed.outputs[0].frame_callbacks_active);
 
-        ctrl.state_mut().clear_output_override("DP-6");
+        ctrl.state_mut().clear_output_override("SELFTEST-OUT-1");
         ctrl.state_mut().display.mode = "contain".to_string();
         ctrl.state_mut().audio.volume = 40;
         ctrl.state_mut().audio.muted = true;
@@ -171,7 +171,7 @@ fn niridesk_wallpaperd_primary_load_pause_live_updates_eof_and_teardown_work_end
 
         assert!(ctrl.poll_playlist_due(9_999_999, &library, &filter).is_none());
         let notified = eof_notify.notified();
-        harness.emit_video_eof("DP-6", video_a.to_string_lossy().as_ref());
+        harness.emit_video_eof("SELFTEST-OUT-1", video_a.to_string_lossy().as_ref());
         tokio::time::timeout(Duration::from_secs(2), notified)
             .await
             .expect("VideoEof must wake notifier instantaneously");
@@ -184,7 +184,7 @@ fn niridesk_wallpaperd_primary_load_pause_live_updates_eof_and_teardown_work_end
         let next = ctrl.select_next_wallpaper(&library, &filter).unwrap().clone();
         assert_eq!(next.media_path, video_b);
         let act_b = ctrl
-            .apply_wallpaper_for_output(&next, Some("DP-6"), Some((3840, 2160)), None)
+            .apply_wallpaper_for_output(&next, Some("SELFTEST-OUT-1"), Some((3840, 2160)), None)
             .await
             .expect("load video_b via niridesk-wallpaperd");
         assert!(
@@ -197,7 +197,7 @@ fn niridesk_wallpaperd_primary_load_pause_live_updates_eof_and_teardown_work_end
             Some(video_b.to_string_lossy().as_ref())
         );
 
-        harness.emit_video_eof("DP-6", video_a.to_string_lossy().as_ref());
+        harness.emit_video_eof("SELFTEST-OUT-1", video_a.to_string_lossy().as_ref());
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert!(!ctrl.poll_video_playback_finished().await);
 
@@ -208,10 +208,23 @@ fn niridesk_wallpaperd_primary_load_pause_live_updates_eof_and_teardown_work_end
             "externally owned daemon must not be terminated on shell exit"
         );
 
-        let _ = ctrl
-            .apply_wallpaper_for_output(&item_b, Some("DP-6"), Some((3840, 2160)), None)
-            .await
-            .unwrap();
+        // A same-owner Shell may claim the installed managed generation.
+        ctrl.apply_wallpaper_for_output(&item_b, Some("SELFTEST-OUT-1"), Some((3840, 2160)), None)
+            .await.unwrap();
+        ctrl.shutdown_on_exit().await;
+        harness.stop().await;
+        // A manual service may occupy the exact same socket and PID. It
+        // remains independent even when playing the same file.
+        let harness = niridesk_wallpaperd::HeadlessDaemonHarness::start(sock_path.clone()).await.unwrap();
+        let client = ctrl.wallpaperd_client();
+        client.load(niridesk_ipc::wallpaper::LoadRequest::new(video_b.to_string_lossy())).await.unwrap();
+        let manual = client.status().await.unwrap();
+        let previous = ctrl.state().clone();
+        assert!(matches!(
+            ctrl.apply_wallpaper_for_output(&item_b, Some("SELFTEST-OUT-1"), Some((3840, 2160)), None)
+                .await,
+            Err(super::super::WallpaperError::RendererBusy)
+        ));
         let mut img_item = make_test_item(
             "img1",
             WallpaperKind::Image,
@@ -220,43 +233,30 @@ fn niridesk_wallpaperd_primary_load_pause_live_updates_eof_and_teardown_work_end
         );
         img_item.title = "Static".into();
         img_item.file_size_bytes = 8;
-        let img_act = ctrl
-            .apply_wallpaper_for_output(&img_item, Some("DP-6"), Some((3840, 2160)), None)
-            .await
-            .unwrap();
-        assert_eq!(
-            img_act,
-            WallpaperRenderAction::NativeGtkCrossfade {
-                image_path: preview_png.clone(),
-            }
-        );
-        assert!(!ctrl.is_using_wallpaperd());
+        assert!(matches!(
+            ctrl.apply_wallpaper_for_output(&img_item, Some("SELFTEST-OUT-1"), Some((3840, 2160)), None)
+                .await,
+            Err(super::super::WallpaperError::RendererBusy)
+        ));
+        assert_eq!(ctrl.state(), &previous);
+        assert_eq!(ctrl.wallpaperd_client().status().await.unwrap(), manual);
+        ctrl.shutdown_on_exit().await;
         harness.stop().await;
 
         let owned_sock = unique.path().join("owned-wallpaperd.sock");
-        let owned_harness = niridesk_wallpaperd::HeadlessDaemonHarness::start(owned_sock.clone())
+        let owned_harness = niridesk_wallpaperd::HeadlessDaemonHarness::start_managed(owned_sock.clone())
             .await
             .expect("start second headless harness");
         ctrl.set_wallpaperd_socket_path(&owned_sock);
         let _ = ctrl
-            .apply_wallpaper_for_output(&item_a, Some("DP-6"), Some((3840, 2160)), None)
+            .apply_wallpaper_for_output(&item_a, Some("SELFTEST-OUT-1"), Some((3840, 2160)), None)
             .await
             .unwrap();
-        ctrl.wallpaperd.spawned_by_self = true;
-        ctrl.wallpaperd.spawned_pid = None;
         ctrl.shutdown_on_exit().await;
         assert!(!ctrl.wallpaperd_spawned_by_self());
         assert!(!ctrl.is_using_wallpaperd());
-        for _ in 0..30 {
-            if !owned_sock.exists() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-        assert!(
-            !owned_sock.exists(),
-            "self-spawned niridesk-wallpaperd shutdown must unlink socket cleanly"
-        );
+        assert!(owned_sock.exists());
+        assert!(ctrl.wallpaperd_client().ping().await.is_ok());
         owned_harness.stop().await;
     });
 }

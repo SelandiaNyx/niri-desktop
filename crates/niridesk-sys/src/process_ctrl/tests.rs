@@ -237,30 +237,83 @@ fn sanitizes_canonical_17_bidi_and_rejects_malformed_uid_nice_and_cgroup_travers
 
 #[test]
 fn read_proc_cmdline_rejects_symlinks_and_strips_bidi() {
-    let base = std::env::temp_dir().join(format!(
-        "niridesk-proc-ctrl-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&base).unwrap();
+    let dir = crate::fs_safe::sockets::SocketWorkspace::new().unwrap();
+    let base = dir.path();
     let reg = base.join("cmdline");
     let link = base.join("cmdline-link");
     std::fs::write(&reg, b"/usr/bin/app\0--flag=\xE2\x80\xAEok\x07\0").unwrap();
     std::os::unix::fs::symlink(&reg, &link).unwrap();
 
-    assert_eq!(proc_inspect::read_proc_cmdline(&reg), "/usr/bin/app --flag=ok");
-    assert_eq!(proc_inspect::read_proc_cmdline(&link), "");
+    assert_eq!(
+        proc_inspect::read_proc_cmdline(&reg).unwrap(),
+        "/usr/bin/app --flag=ok"
+    );
+    assert!(proc_inspect::read_proc_cmdline(&link).is_err());
+    assert!(proc_inspect::read_proc_cmdline(base).is_err());
+}
 
-    let _ = std::fs::remove_dir_all(&base);
+#[test]
+fn empty_argument_preview_is_bounded_and_never_crosses_identities() {
+    use super::proc_inspect::argument_preview;
+    use niridesk_process::TargetError;
+    use std::cell::Cell;
+    let reads = Cell::new(0);
+    let read = || {
+        reads.set(reads.get() + 1);
+        Ok(if reads.get() == 1 {
+            String::new()
+        } else {
+            "available".to_owned()
+        })
+    };
+    assert_eq!(argument_preview(|| Ok(()), read).unwrap(), "available");
+    assert_eq!(reads.get(), 2);
+    for changed in 1..=4 {
+        reads.set(0);
+        let mut step = 0;
+        let verify = || {
+            step += 1;
+            if step == changed {
+                Err(TargetError::Changed)
+            } else {
+                Ok(())
+            }
+        };
+        assert!(matches!(
+            argument_preview(verify, read),
+            Err(TargetError::Changed)
+        ));
+        assert_eq!(reads.get(), [0, 1, 1, 2][changed - 1]);
+    }
+    reads.set(0);
+    let denied = || {
+        reads.set(reads.get() + 1);
+        Err(std::io::Error::from_raw_os_error(libc::EACCES))
+    };
+    assert!(matches!(
+        argument_preview(|| Ok(()), denied),
+        Err(TargetError::Denied)
+    ));
+    assert_eq!(reads.get(), 1);
+    reads.set(0);
+    assert_eq!(
+        argument_preview(
+            || Ok(()),
+            || {
+                reads.set(reads.get() + 1);
+                Ok(String::new())
+            }
+        )
+        .unwrap(),
+        ""
+    );
+    assert_eq!(reads.get(), 2);
 }
 
 const ALL_17_BIDI: [char; 17] = [
-    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
-    '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
-    '\u{2068}', '\u{2069}', '\u{FEFF}',
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
+    '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    '\u{FEFF}',
 ];
 
 #[test]
@@ -297,7 +350,11 @@ fn parses_proc_stat_nice_utf8_empty_comm_and_exact_bounds() {
         "9 (x) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 0 1.5 1\n",
         "9 (x) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 0 abc 1\n",
     ] {
-        assert_eq!(parse_proc_stat_nice(bad), None, "expected None for stat {bad:?}");
+        assert_eq!(
+            parse_proc_stat_nice(bad),
+            None,
+            "expected None for stat {bad:?}"
+        );
     }
 }
 
@@ -357,7 +414,10 @@ fn parses_cgroup_boundaries_utf8_and_fails_closed_on_hostile_v2() {
     // Exact length limit: 4096 accepted, 4097 rejected.
     let exact_ok = format!("/{}", "a".repeat(4095));
     assert_eq!(exact_ok.len(), 4096);
-    assert_eq!(parse_proc_cgroup_path(&format!("0::{exact_ok}\n")), exact_ok);
+    assert_eq!(
+        parse_proc_cgroup_path(&format!("0::{exact_ok}\n")),
+        exact_ok
+    );
     let too_long = format!("/{}", "a".repeat(4096));
     assert_eq!(too_long.len(), 4097);
     assert_eq!(parse_proc_cgroup_path(&format!("0::{too_long}\n")), "");
@@ -399,7 +459,10 @@ fn parses_cgroup_boundaries_utf8_and_fails_closed_on_hostile_v2() {
 #[test]
 fn sanitizes_all_17_bidi_and_control_chars_individually() {
     for ch in ALL_17_BIDI {
-        assert!(is_bidi_format_char(ch), "expected Bidi predicate for {ch:?}");
+        assert!(
+            is_bidi_format_char(ch),
+            "expected Bidi predicate for {ch:?}"
+        );
         let wrapped = format!("proc{ch}name");
         assert_eq!(sanitize_display_text(&wrapped), "procname");
         assert_eq!(sanitize_multiline_text(&wrapped), "procname");

@@ -25,6 +25,7 @@ pub use net_disk_sampler::{
     discover_physical_whole_disks_in, parse_proc_diskstats, parse_proc_net_dev,
 };
 pub use process_inspect::{inspect_process_resources, inspect_process_resources_in};
+pub(crate) use process_inspect::inspect_resources_at;
 pub use process_sockets::{
     FdCategory, OpenFdBreakdown, OpenFdEntry, ProcNetSocketEntry, ProcessFdAccess,
     ProcessIoAccess, ProcessIoCounters, ProcessResourceInspection, SocketProtocol, SocketState,

@@ -29,3 +29,4 @@ impl Drop for TempRoot {
 
 mod net_and_disk;
 mod rates_and_edges;
+mod task_inspection;

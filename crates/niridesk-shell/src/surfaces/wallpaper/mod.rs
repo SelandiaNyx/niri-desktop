@@ -13,11 +13,13 @@
 //! - Idle/async/timeout closures hold `glib::WeakRef` handles so suspended or destroyed windows
 //!   never leak.
 
+mod decode;
 mod paintable;
 mod surface;
 
 #[cfg(test)]
 mod tests;
 
+pub(crate) use decode::decode_wallpaper_texture_bounded;
 pub use paintable::AdaptedWallpaperPaintable;
 pub use surface::WallpaperSurface;

@@ -5,7 +5,7 @@
 //!   crossfade slots.
 //! - Suspends/unrealizes GTK4 wallpaper DMA-BUFs cleanly once an external renderer takes over.
 //! - Loads image files off-thread via single-open bounded `fs_safe::read_bytes_bounded_strict`
-//!   (`64 MiB` cap) + `gdk4::Texture::from_bytes`.
+//!   with bounded decode and a shared immutable texture.
 //!
 //! # Safety & Invariants
 //! - Async futures, idle callbacks, and crossfade cleanup timers capture `glib::WeakRef` handles
@@ -16,38 +16,31 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
+use super::decode::decode_wallpaper_texture_bounded;
 use gtk4::prelude::*;
-use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use niridesk_design::{ResolvedTheme, tr};
 use niridesk_ipc::UiLocale;
 use niridesk_sys::WallpaperDisplayPrefs;
-use niridesk_sys::fs_safe::read_bytes_bounded_strict;
 
 use super::paintable::{
     AdaptedWallpaperPaintable, build_procedural_backdrop_texture, resolve_crossfade_duration_ms,
     theme_fallback_rgb,
 };
 use crate::state::ShellModel;
-use crate::surfaces::init_layer_window;
-use crate::wayland_bridge::install_click_through_guard;
 
 const MAX_WALLPAPER_CACHE: usize = 1;
-pub(super) const MAX_WALLPAPER_FILE_BYTES: usize = 64 * 1024 * 1024;
 
-/// Single-open zero-TOCTOU bounded wallpaper decoder (`64 MiB` cap).
-/// Follows valid user wallpaper symlinks while rejecting directories, FIFOs, and oversized files.
-pub(super) fn decode_wallpaper_texture_bounded(path: &Path) -> Option<gdk4::Texture> {
-    let bytes = read_bytes_bounded_strict(path, MAX_WALLPAPER_FILE_BYTES, false).ok()?;
-    gdk4::Texture::from_bytes(&glib::Bytes::from_owned(bytes)).ok()
-}
-
+mod outputs;
 mod ownership;
 
 use ownership::BackdropOwner;
 
 pub struct WallpaperSurface {
     owner: BackdropOwner,
+    outputs: outputs::Outputs,
+    locale: Cell<UiLocale>,
     request_id: u64,
+    preview_budget: std::sync::Arc<tokio::sync::Semaphore>,
     announce_request: Option<bool>,
     pub window: gtk4::ApplicationWindow,
     pub(super) stack: gtk4::Stack,
@@ -64,56 +57,20 @@ pub struct WallpaperSurface {
 impl WallpaperSurface {
     pub fn new(app: &gtk4::Application, model: &ShellModel) -> Self {
         let loc = model.locale();
-        let window = gtk4::ApplicationWindow::new(app);
-        window.set_title(Some(tr(
-            loc,
-            "NiriDesk 壁纸背景层",
-            "NiriDesk Wallpaper Backdrop",
-        )));
-        init_layer_window(
-            &window,
-            "niridesk-wallpaper",
-            Layer::Background,
-            KeyboardMode::None,
-        );
-        install_click_through_guard(&window);
-
-        if crate::wayland_bridge::layer_shell_supported() {
-            window.set_exclusive_zone(-1);
-            for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
-                window.set_anchor(edge, true);
-                window.set_margin(edge, 0);
-            }
-        }
-
-        let stack = gtk4::Stack::new();
-        stack.set_transition_type(gtk4::StackTransitionType::Crossfade);
-        stack.set_transition_duration(420);
-        stack.set_hexpand(true);
-        stack.set_vexpand(true);
-
-        let pic_a = gtk4::Picture::new();
-        pic_a.set_content_fit(gtk4::ContentFit::Fill);
-        pic_a.set_can_shrink(true);
-        pic_a.set_hexpand(true);
-        pic_a.set_vexpand(true);
-
-        let pic_b = gtk4::Picture::new();
-        pic_b.set_content_fit(gtk4::ContentFit::Fill);
-        pic_b.set_can_shrink(true);
-        pic_b.set_hexpand(true);
-        pic_b.set_vexpand(true);
-
-        stack.add_named(&pic_a, Some("slot_a"));
-        stack.add_named(&pic_b, Some("slot_b"));
-        stack.set_visible_child_name("slot_a");
-
-        window.set_child(Some(&stack));
+        let outputs::Canvas {
+            window,
+            stack,
+            pic_a,
+            pic_b,
+        } = outputs::Canvas::new(app, loc);
 
         let initial_display = model.wallpaper_display.clone();
         let mut surface = Self {
             owner: BackdropOwner::Gtk,
+            outputs: outputs::Outputs::default(),
+            locale: Cell::new(loc),
             request_id: 0,
+            preview_budget: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             announce_request: None,
             window,
             stack,
@@ -126,6 +83,7 @@ impl WallpaperSurface {
             last_path: None,
             using_procedural: Rc::new(Cell::new(true)),
         };
+        surface.sync_outputs();
         surface.apply_wallpaper(
             model.snapshot.wallpaper_path.as_deref(),
             &model.theme,
@@ -135,6 +93,7 @@ impl WallpaperSurface {
     }
 
     pub fn set_locale(&self, loc: UiLocale) {
+        self.locale.set(loc);
         self.window.set_title(Some(tr(
             loc,
             "NiriDesk 壁纸背景层",
@@ -167,23 +126,7 @@ impl WallpaperSurface {
         self.texture_cache.borrow_mut().clear();
         self.last_path = None;
         self.using_procedural.set(true);
-        let seq_for_unmap = Rc::clone(&self.load_seq);
-        let seq_for_reclaim = Rc::clone(&self.load_seq);
-        let win_w = self.window.downgrade();
-        // Route hiding through `unmap_window_when_frame_idle` with `load_seq` generation guarding
-        // so rapid resume (`apply_wallpaper`) cancels a stale suspend and `set_visible(false)` is
-        // never invoked while a frame is incomplete or `GDK_FRAME_PREPARING`.
-        crate::surfaces::unmap_window_when_frame_idle(
-            self.window.clone(),
-            move || seq_for_unmap.get() == seq,
-            move || {
-                let Some(win) = win_w.upgrade() else {
-                    return;
-                };
-                win.set_opacity(1.0);
-                schedule_safe_wallpaper_unrealize(win.downgrade(), seq_for_reclaim, seq, 0);
-            },
-        );
+        self.suspend_outputs(seq);
     }
 
     /// Update fit mode, alignment, zoom, blur backdrop, or background color immediately
@@ -198,6 +141,44 @@ impl WallpaperSurface {
             }
             pic.queue_draw();
         }
+    }
+
+    /// Install exactly the pixels approved by the worker. Explicitly bypass
+    /// a path-only cache hit so replacing a file in place still updates every
+    /// monitor. Cancel older local previews before changing either stack slot.
+    pub(crate) fn apply_prepared(
+        &mut self,
+        path: String,
+        texture: gdk4::Texture,
+        theme: &ResolvedTheme,
+        animate: bool,
+    ) {
+        let seq = self.load_seq.get().wrapping_add(1);
+        self.load_seq.set(seq);
+        self.last_path = Some(path.clone());
+        self.using_procedural.set(false);
+        let prefs = self.display_prefs.borrow().clone();
+        let duration = resolve_crossfade_duration_ms(&prefs, animate, theme.reduced_motion);
+        let wrapped = AdaptedWallpaperPaintable::new(
+            texture.clone(),
+            prefs,
+            theme_fallback_rgb(theme),
+            false,
+        );
+        let mut cache = self.texture_cache.borrow_mut();
+        cache.clear();
+        cache.push((path, texture));
+        drop(cache);
+        commit_paintable_swap(
+            &self.stack,
+            &self.pic_a,
+            &self.pic_b,
+            &self.active_slot_is_a,
+            &self.load_seq,
+            seq,
+            &wrapped,
+            duration,
+        );
     }
 
     /// Load `path` off-thread into the inactive `GtkPicture` slot and GPU-crossfade over `420ms`

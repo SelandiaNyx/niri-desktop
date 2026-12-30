@@ -19,14 +19,15 @@ use super::popover_inspect::{
 };
 use super::ProcRefreshWeakSlot;
 use crate::domains::{BadgeKind, DomainCoordinator, app_icon_widget, build_list, configure_ellipsize, make_pill_button, set_badge_state, set_pointer};
-use crate::i18n_helpers::{format_bytes_compact, localize_process_label};
+use crate::i18n_helpers::localize_process_label;
 use crate::runtime::StudioRuntime;
 
-// Single internal call site (`process_rows.rs`); wires 14 distinct process/topology/runtime/slot handles into the popover.
+// Single internal call site. Observations never replace the control target.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_process_manage_popover(
     menu_btn: &gtk4::MenuButton,
     proc: &ProcessEntry,
+    observation: Option<niridesk_sys::process_ctrl::ProcessObservation>,
     icon_spec: Option<&str>,
     display_title: &str,
     is_user_controllable: bool,
@@ -125,8 +126,7 @@ pub(super) fn build_process_manage_popover(
     title_lbl.set_halign(gtk4::Align::Start);
     configure_ellipsize(&title_lbl, 28);
 
-    let init_sub = proc.name.trim();
-    let sub_lbl = gtk4::Label::new(Some(init_sub));
+    let sub_lbl = gtk4::Label::new(Some("—"));
     sub_lbl.add_css_class("nd-caption");
     sub_lbl.add_css_class("nd-user-content");
     sub_lbl.set_halign(gtk4::Align::Start);
@@ -187,7 +187,7 @@ pub(super) fn build_process_manage_popover(
     configure_ellipsize(&cgroup_val, 38);
 
     pid_val.set_text(&proc.pid.to_string());
-    rss_val.set_text(&format_bytes_compact(proc.rss_kib.saturating_mul(1024)));
+    rss_val.set_text("—");
 
     detail_grid.attach(&pid_k, 0, 0, 1, 1);
     detail_grid.attach(&pid_val, 1, 0, 1, 1);
@@ -339,7 +339,6 @@ pub(super) fn build_process_manage_popover(
     let target_pid = proc.pid;
     let disp_name = localize_process_label(&proc.name, "", target_pid, loc);
 
-
     let reload_detail = build_reload_detail_fn(PopoverInspectWidgets {
         rt,
         coord,
@@ -367,11 +366,11 @@ pub(super) fn build_process_manage_popover(
         pause_btn: &pause_btn,
         resume_btn: &resume_btn,
         target_pid,
-        target: proc.target,
+        observation,
         loc,
     });
 
-    reload_detail();
+    // The first read starts when the popover is actually mapped.
     {
         let rel = Rc::clone(&reload_detail);
         pop_refresh_btn.connect_clicked(move |_| rel());

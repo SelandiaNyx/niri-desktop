@@ -36,8 +36,9 @@ impl ShellCoordinator {
     /// intentionally suspended static wallpaper while an external renderer owns the background.
     pub fn handle_monitors_changed(&mut self) {
         let target_mon = gdk4::Display::default().and_then(|d| resolve_primary_gdk_monitor(&d));
+        self.wallpaper.sync_outputs();
+        self.wallpaper.show_outputs();
         if target_mon.is_some() {
-            sync_window_monitor(&self.wallpaper.window, target_mon.as_ref());
             self.rail.sync_monitor(target_mon.as_ref());
             self.rail_tooltip.sync_monitor(target_mon.as_ref());
             // Rebind all secondary overlays/drawers on hotplug so none stay pinned to a vanished monitor.
@@ -53,12 +54,6 @@ impl ShellCoordinator {
                 &self.polkit.window,
             ] {
                 sync_window_monitor(win, target_mon.as_ref());
-            }
-            if !self.wallpaper.renderer_active() {
-                if !self.wallpaper.window.is_visible() {
-                    self.wallpaper.window.set_visible(true);
-                }
-                self.wallpaper.window.queue_draw();
             }
             self.rail.set_rail_visible(self.model.snapshot.rail_visible);
             if self.rail.apply_geometry_and_edge(&self.model, false) {

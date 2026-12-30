@@ -15,7 +15,7 @@ use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::{DaemonRequest, IpcClient, UiLocale};
 use niridesk_sys::wallpaper_engine::pick_next_anti_repeat;
-use niridesk_sys::{PlaylistOrder, WallpaperLibraryFilter, WallpaperStateFile};
+use niridesk_sys::{PlaylistOrder, WallpaperStateFile};
 
 use crate::domains::{DomainCoordinator, confirm_destructive};
 use crate::runtime::StudioRuntime;
@@ -74,6 +74,18 @@ pub(super) fn wire_playlist_card_actions(
         let sh = shared.clone();
         let coord_n = coord.clone();
         next_now_btn.connect_clicked(move |btn| {
+            if !rt.read_only_mode {
+                super::super::selection::choose(
+                    &rt,
+                    &coord_n,
+                    &sh,
+                    btn,
+                    None,
+                    DaemonRequest::WallpaperCycle,
+                    loc,
+                );
+                return;
+            }
             let (lib_items, cur_key, pl_snap, rating_filter) = {
                 let items = sh.library_items.borrow().clone();
                 let st = sh.wp_state.borrow();
@@ -104,7 +116,7 @@ pub(super) fn wire_playlist_card_actions(
                 None
             };
 
-            if rt.read_only_mode {
+            {
                 let candidate_preview = picked_key.or_else(|| {
                     let candidates =
                         collect_rotation_candidate_keys(&lib_items, &pl_snap.items, &rating_filter);
@@ -138,84 +150,7 @@ pub(super) fn wire_playlist_card_actions(
                         "No candidate wallpapers available to switch.",
                     ));
                 }
-                return;
             }
-
-            btn.set_sensitive(false);
-            let btn_done = btn.downgrade();
-            let ctrl = Arc::clone(&rt.wallpaper_ctrl);
-            let sock = rt.socket_path.clone();
-            let sh_done = sh.clone();
-            let coord_done = coord_n.clone();
-            let lib_async = lib_items;
-            coord_n.spawn_scoped(
-                &rt,
-                async move {
-                    let next_path = {
-                        let mut guard = ctrl.lock().await;
-                        let chosen = match picked_key {
-                            Some(k) => Some(k),
-                            None => guard
-                                .select_next_wallpaper(&lib_async, &WallpaperLibraryFilter::default())
-                                .map(|it| it.canonical_key.clone()),
-                        };
-                        if let Some(ref p) = chosen {
-                            guard.state_mut().playlist.push_recent_history(p, 32);
-                            let _ = guard.save_state();
-                        }
-                        chosen
-                    };
-                    let Some(path) = next_path else {
-                        return Ok::<Option<String>, String>(None);
-                    };
-                    tokio::time::timeout(
-                        Duration::from_millis(1200),
-                        IpcClient::send_oneshot(
-                            &sock,
-                            DaemonRequest::WallpaperSet { path: path.clone() },
-                        ),
-                    )
-                    .await
-                    .map_err(|_| "timeout".to_string())?
-                    .map_err(|e| e.to_string())?;
-                    Ok(Some(path))
-                },
-                move |res| {
-                    if let Some(b) = btn_done.upgrade() {
-                        b.set_sensitive(true);
-                    }
-                    match res {
-                        Ok(Some(path)) => {
-                            {
-                                let mut st = sh_done.wp_state.borrow_mut();
-                                st.playlist.push_recent_history(&path, 32);
-                            }
-                            *sh_done.active_applied_key.borrow_mut() = Some(path);
-                            sh_done.trigger_gallery_refresh();
-                            sh_done.trigger_outputs_refresh();
-                            coord_done.toast(tr(
-                                loc,
-                                "已切换到下一张壁纸。",
-                                "Switched to the next wallpaper.",
-                            ));
-                        }
-                        Ok(None) => {
-                            coord_done.toast(tr(
-                                loc,
-                                "当前没有可切换的候选壁纸。",
-                                "No candidate wallpapers available to switch.",
-                            ));
-                        }
-                        Err(_) => {
-                            coord_done.toast(tr(
-                                loc,
-                                "桌面守护进程未响应，未能切换壁纸。",
-                                "Shell daemon unreachable; could not switch wallpaper.",
-                            ));
-                        }
-                    }
-                },
-            );
         });
     }
 
@@ -254,7 +189,11 @@ pub(super) fn wire_playlist_card_actions(
                     reb();
                 }
                 sh_ok.trigger_gallery_refresh();
-                coord_ok.toast(tr(loc, "已清空壁纸播放列表。", "Cleared wallpaper playlist."));
+                coord_ok.toast(tr(
+                    loc,
+                    "已清空壁纸播放列表。",
+                    "Cleared wallpaper playlist.",
+                ));
             });
         });
     }

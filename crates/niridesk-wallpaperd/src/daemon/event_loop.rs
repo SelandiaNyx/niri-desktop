@@ -18,6 +18,9 @@ use super::{DaemonApp, DaemonConfig, DaemonError, create_wakeup_pipe, drain_wake
 
 /// Run the full native Wayland + libmpv + EGL/GLES 3.2 + NDJSON IPC wallpaper daemon.
 pub fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
+    if config.managed_parent.is_some() && config.initial_wallpaper.is_some() {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
+    }
     let conn = Connection::connect_to_env()?;
     let wl_display_ptr = conn.backend().display_ptr().cast::<c_void>();
 
@@ -162,6 +165,10 @@ pub fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
 
     let mut loop_err: Option<DaemonError> = None;
     while !app.should_shutdown && !*shutdown_tx.borrow() {
+        app.expire_reservation();
+        if app.should_shutdown {
+            break;
+        }
         // 1. Limit each batch so sustained traffic cannot starve Wayland.
         // An abandoned command that timed out in the queue must not apply.
         for _ in 0..32 {
@@ -169,7 +176,7 @@ pub fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
             if cmd.reply_tx.is_closed() {
                 continue;
             }
-            let resp = app.handle_ipc_command(cmd.request);
+            let resp = app.handle_ipc_command(cmd.request, cmd.caller.as_ref());
             let _ = cmd.reply_tx.send(resp);
             if app.should_shutdown || *shutdown_tx.borrow() {
                 break;
@@ -180,6 +187,7 @@ pub fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
         }
 
         // 2. Drain libmpv events (EOF, dimension reconfig, errors) before rendering.
+        app.advance_reservation(&qh);
         app.process_mpv_events();
 
         // 3. Render ready outputs (paused/static settled outputs skip frame callbacks for ~0% load).
@@ -222,7 +230,7 @@ pub fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
         };
 
         // 5. Block cleanly in `poll(2)` until Wayland, IPC, or libmpv wakes us.
-        let timeout_ms = app.compute_poll_timeout_ms();
+        let timeout_ms = app.managed_timeout(app.compute_poll_timeout_ms());
         let mut pfds = [
             libc::pollfd {
                 fd: wl_fd,

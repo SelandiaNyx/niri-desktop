@@ -8,7 +8,8 @@
 //! - `tests`: protocol round-trip and private socket bind unit tests.
 
 pub use niridesk_protocol::wallpaper::{
-    DEFAULT_CROSSFADE_MS, MAX_CROSSFADE_MS, MediaKind, WallpaperFitMode, WallpaperLayer,
+    DEFAULT_CROSSFADE_MS, MANAGED_VERSION, MAX_CROSSFADE_MS, ManagedChange, ManagedPhase,
+    ManagedRequest, ManagedState, MediaKind, WallpaperFitMode, WallpaperLayer,
 };
 
 mod client;

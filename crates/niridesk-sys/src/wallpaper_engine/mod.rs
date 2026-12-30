@@ -25,6 +25,7 @@
 //! `niridesk-ctl`, and external callers require zero import changes.
 
 pub mod controller;
+mod instance;
 pub mod policies;
 pub mod scanner;
 pub mod scene_props;
@@ -38,7 +39,7 @@ mod tests;
 
 use std::env;
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 pub use stage_client::{
@@ -67,6 +68,15 @@ pub enum WallpaperError {
 
     #[error("invalid wallpaper configuration: {0}")]
     InvalidConfig(String),
+
+    #[error("another wallpaper instance is using the background")]
+    RendererBusy,
+
+    #[error("wallpaper decoding or presentation failed")]
+    RendererRejected,
+
+    #[error("wallpaper presentation was not confirmed")]
+    RendererUnconfirmed,
 }
 
 fn is_valid_binary_name(bin: &str) -> bool {
@@ -158,75 +168,6 @@ pub(crate) fn is_process_alive(pid: u32) -> bool {
         return true;
     }
     std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
-}
-
-pub(crate) fn remove_stale_non_symlink_socket(path: &Path) {
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && !meta.file_type().is_symlink()
-    {
-        let _ = fs::remove_file(path);
-    }
-}
-
-pub(crate) fn secure_runtime_dir() -> PathBuf {
-    let euid = crate::fs_safe::effective_uid();
-    if let Some(dir) = env::var_os("XDG_RUNTIME_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        && dir.is_absolute()
-        && fs::symlink_metadata(&dir)
-            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir() && m.uid() == euid)
-    {
-        return dir;
-    }
-    // Preserve verified `$XDG_RUNTIME_DIR` directly above for PID-file continuity across live
-    // upgrades; when unset/invalid, delegate fallback creation/ownership checks to `fs_safe`.
-    if let Ok(dir) = crate::fs_safe::private_runtime_or_temp_dir("") {
-        return dir;
-    }
-    PathBuf::from(format!("/run/user/{euid}/niridesk"))
-}
-
-pub(crate) fn runtime_renderer_pid_path() -> PathBuf {
-    secure_runtime_dir().join("niridesk-wallpaper-renderer.pid")
-}
-
-pub(crate) fn write_runtime_renderer_pid(pid: u32) {
-    if pid > 1 {
-        let _ = atomic_write_private(&runtime_renderer_pid_path(), format!("{pid}\n").as_bytes());
-    }
-}
-
-pub(crate) fn reap_stale_managed_renderer_pid() {
-    let pid_file = runtime_renderer_pid_path();
-    let Ok(raw) = crate::fs_safe::read_string_bounded_strict(&pid_file, 64, true) else {
-        return;
-    };
-    let _ = fs::remove_file(&pid_file);
-    let Ok(pid) = raw.trim().parse::<u32>() else {
-        return;
-    };
-    let Ok(pid_i32) = i32::try_from(pid) else {
-        return;
-    };
-    if pid_i32 <= 1 || pid == std::process::id() {
-        return;
-    }
-    let cmdline_path = PathBuf::from(format!("/proc/{pid}/cmdline"));
-    let Ok(cmdline_bytes) =
-        crate::fs_safe::read_bytes_bounded_strict(&cmdline_path, 64 * 1024, false)
-    else {
-        return;
-    };
-    let cmdline = String::from_utf8_lossy(&cmdline_bytes);
-    if cmdline.contains("niridesk-wallpaperd") {
-        // Never SIGSTOP `niridesk-wallpaperd`; SIGTERM triggers clean Wayland/EGL teardown & socket unlink.
-        // SAFETY: `pid_i32` is strictly within `2..=i32::MAX` (never `-1`/group) and its `/proc/<pid>/cmdline`
-        // identifies an orphaned managed `niridesk-wallpaperd` process.
-        unsafe {
-            let _ = libc::kill(pid_i32, libc::SIGTERM);
-        }
-    }
 }
 
 pub use controller::{WallpaperBackendController, WallpaperPauseState, WallpaperRenderAction};

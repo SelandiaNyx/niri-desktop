@@ -1,4 +1,6 @@
-//! Per-process I/O counters, `/proc/net/*` socket table decoders, and FD symlink categorization.
+//! Per-process I/O counters, socket table decoders and FD types. A process
+//! query reads only the target's network namespace and keeps only requested
+//! socket inodes. The system listener API continues to use /proc/net.
 //!
 //! - **What this file owns**: `ProcessIoCounters`, `ProcessIoAccess`, `SocketProtocol`,
 //!   `SocketState`, `ProcNetSocketEntry`, `FdCategory`, `OpenFdEntry`, `OpenFdBreakdown`,
@@ -122,6 +124,7 @@ pub struct OpenFdEntry {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenFdBreakdown {
     pub scanned_total: usize,
+    /// The descriptor list is incomplete (cap, denied link or concurrent change).
     pub truncated: bool,
     pub regular_files: usize,
     pub pipes: usize,
@@ -153,28 +156,45 @@ pub struct ProcessResourceInspection {
     pub fds: ProcessFdAccess,
 }
 
-/// Parse `/proc/<pid>/io` key-value lines cleanly.
+/// The compatibility parser exposes any recognized counters. A live panel
+/// needs all seven kernel fields, including real zeros, exactly once.
 pub fn parse_proc_pid_io(raw: &str) -> ProcessIoCounters {
+    io_fields(raw).0
+}
+
+pub(super) fn complete_io(raw: &str) -> Option<ProcessIoCounters> {
+    let (values, complete) = io_fields(raw);
+    complete.then_some(values)
+}
+
+fn io_fields(raw: &str) -> (ProcessIoCounters, bool) {
     let mut out = ProcessIoCounters::default();
+    let mut seen = 0_u8;
+    let mut valid = true;
     for line in raw.lines() {
-        let Some((k, v)) = line.split_once(':') else {
+        let Some((key, value)) = line.split_once(':') else {
             continue;
         };
-        let Ok(val) = v.trim().parse::<u64>() else {
-            continue;
+        let (bit, counter) = match key.trim() {
+            "rchar" => (1, &mut out.rchar),
+            "wchar" => (2, &mut out.wchar),
+            "syscr" => (4, &mut out.syscr),
+            "syscw" => (8, &mut out.syscw),
+            "read_bytes" => (16, &mut out.read_bytes),
+            "write_bytes" => (32, &mut out.write_bytes),
+            "cancelled_write_bytes" => (64, &mut out.cancelled_write_bytes),
+            _ => continue,
         };
-        match k.trim() {
-            "rchar" => out.rchar = val,
-            "wchar" => out.wchar = val,
-            "syscr" => out.syscr = val,
-            "syscw" => out.syscw = val,
-            "read_bytes" => out.read_bytes = val,
-            "write_bytes" => out.write_bytes = val,
-            "cancelled_write_bytes" => out.cancelled_write_bytes = val,
-            _ => {}
+        let value = value.trim();
+        valid &= seen & bit == 0 && value.bytes().all(|b| b.is_ascii_digit());
+        seen |= bit;
+        if let Ok(number) = value.parse() {
+            *counter = number;
+        } else {
+            valid = false;
         }
     }
-    out
+    (out, valid && seen == 0x7f)
 }
 
 fn is_ascii_hex_str(s: &str) -> bool {
@@ -242,46 +262,134 @@ fn decode_socket_state(hex_code: &str, proto: SocketProtocol) -> SocketState {
 /// Hard row cap when parsing a single `/proc/net/*` table directly or from disk.
 const MAX_PROC_NET_SOCKET_ROWS: usize = 16_384;
 
-/// Parse one `/proc/net/{tcp,tcp6,udp,udp6}` table into socket entries keyed by `inode`.
+/// Only the first ten columns are common to TCP and UDP. Delay endpoint
+/// decoding until the inode is known to belong to an inspected descriptor.
+struct SocketRow<'a> {
+    slot: &'a str,
+    local: &'a str,
+    remote: &'a str,
+    status: &'a str,
+    uid: &'a str,
+    inode: &'a str,
+}
+
+impl<'a> SocketRow<'a> {
+    fn parse(line: &'a str) -> Option<Self> {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("sl ") || !trimmed.contains(':') {
+            return None;
+        }
+        let mut cols = trimmed.split_whitespace();
+        Some(Self {
+            slot: cols.next()?,
+            local: cols.next()?,
+            remote: cols.next()?,
+            status: cols.next()?,
+            uid: cols.nth(3)?,
+            inode: cols.nth(1)?,
+        })
+    }
+
+    fn decode(&self, protocol: SocketProtocol, uid: u32, inode: u64) -> Option<ProcNetSocketEntry> {
+        let v6 = matches!(protocol, SocketProtocol::Tcp6 | SocketProtocol::Udp6);
+        Some(ProcNetSocketEntry {
+            protocol,
+            local_endpoint: decode_proc_net_endpoint(self.local, v6)?,
+            remote_endpoint: decode_proc_net_endpoint(self.remote, v6)?,
+            state: decode_socket_state(self.status, protocol),
+            uid,
+            inode,
+        })
+    }
+}
+
+const TABLES: [(&str, SocketProtocol); 4] = [
+    ("tcp", SocketProtocol::Tcp),
+    ("tcp6", SocketProtocol::Tcp6),
+    ("udp", SocketProtocol::Udp),
+    ("udp6", SocketProtocol::Udp6),
+];
+
+/// Parse one /proc/net table for system-level listeners. Preserve the
+/// existing first-entry policy and permissive UID fallback in this API.
 pub fn parse_proc_net_sockets_into(
     raw: &str,
     protocol: SocketProtocol,
     out: &mut HashMap<u64, ProcNetSocketEntry>,
 ) {
-    let is_v6 = matches!(protocol, SocketProtocol::Tcp6 | SocketProtocol::Udp6);
-    for line in raw.lines().take(MAX_PROC_NET_SOCKET_ROWS) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("sl ") || !trimmed.contains(':') {
-            continue;
-        }
-        let cols: Vec<&str> = trimmed.split_whitespace().take(10).collect();
-        if cols.len() < 10 {
-            continue;
-        }
-        let Ok(inode) = cols[9].parse::<u64>() else {
+    for row in raw
+        .lines()
+        .take(MAX_PROC_NET_SOCKET_ROWS)
+        .filter_map(SocketRow::parse)
+    {
+        let Ok(inode) = row.inode.parse() else {
             continue;
         };
-        if inode == 0 {
-            continue;
+        if inode != 0
+            && let Some(socket) = row.decode(protocol, row.uid.parse().unwrap_or(0), inode)
+        {
+            out.entry(inode).or_insert(socket);
         }
-        let Some(local_endpoint) = decode_proc_net_endpoint(cols[1], is_v6) else {
-            continue;
-        };
-        let Some(remote_endpoint) = decode_proc_net_endpoint(cols[2], is_v6) else {
-            continue;
-        };
-        let uid = cols[7].parse::<u32>().unwrap_or(0);
-        let state = decode_socket_state(cols[3], protocol);
-
-        out.entry(inode).or_insert(ProcNetSocketEntry {
-            protocol,
-            local_endpoint,
-            remote_endpoint,
-            state,
-            uid,
-            inode,
-        });
     }
+}
+
+/// /proc/net points to the inspector's own namespace. The selected task
+/// can be in a different one. Read only its tables, never fall back to
+/// the inspector's peers, and keep at most one entry per requested inode.
+/// Missing or inaccessible tables leave sockets unresolved.
+pub(super) fn task_sockets(
+    pid_dir: &Path,
+    wanted: &std::collections::HashSet<u64>,
+) -> HashMap<u64, ProcNetSocketEntry> {
+    let mut sockets = HashMap::new();
+    let net = pid_dir.join("net");
+    if wanted.is_empty() || !net.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return sockets;
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (file, protocol) in TABLES {
+        let Ok(raw) = crate::fs_safe::read_string_bounded_strict(
+            &net.join(file),
+            MAX_PROC_NET_TABLE_BYTES,
+            true,
+        ) else {
+            continue;
+        };
+        for row in raw
+            .lines()
+            .take(MAX_PROC_NET_SOCKET_ROWS)
+            .filter_map(SocketRow::parse)
+        {
+            if !row.inode.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(inode) = row.inode.parse::<u64>() else {
+                continue;
+            };
+            if inode == 0 || !wanted.contains(&inode) {
+                continue;
+            }
+            // A duplicate, even in a different protocol table, is
+            // ambiguous. Do not guess which peer the FD belongs to.
+            if !seen.insert(inode) {
+                sockets.remove(&inode);
+                continue;
+            }
+            if row
+                .slot
+                .strip_suffix(':')
+                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                && row.uid.bytes().all(|b| b.is_ascii_digit())
+                && row.status.len() == 2
+                && is_ascii_hex_str(row.status)
+                && let Ok(uid) = row.uid.parse::<u32>()
+                && let Some(socket) = row.decode(protocol, uid, inode)
+            {
+                sockets.insert(inode, socket);
+            }
+        }
+    }
+    sockets
 }
 
 /// Byte ceiling per `/proc/net/{tcp,tcp6,udp,udp6}` table (accommodates thousands of sockets).
@@ -291,12 +399,7 @@ const MAX_PROC_NET_TABLE_BYTES: usize = 1024 * 1024;
 pub fn load_proc_net_socket_table_in(proc_root: &Path) -> HashMap<u64, ProcNetSocketEntry> {
     let mut table = HashMap::new();
     let net_dir = proc_root.join("net");
-    for (file, proto) in [
-        ("tcp", SocketProtocol::Tcp),
-        ("tcp6", SocketProtocol::Tcp6),
-        ("udp", SocketProtocol::Udp),
-        ("udp6", SocketProtocol::Udp6),
-    ] {
+    for (file, proto) in TABLES {
         if let Ok(raw) = crate::fs_safe::read_string_bounded_strict(
             &net_dir.join(file),
             MAX_PROC_NET_TABLE_BYTES,

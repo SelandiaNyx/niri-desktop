@@ -5,7 +5,7 @@
 //!   a Cargo dependency (preventing `-lEGL -lGLESv2 -lwayland-egl` leakage into `niridesk-lock` or
 //!   `niridesk-ctl`).
 //! - Submodules:
-//!   - `helpers`: `is_stage_supported_image`, `to_stage_display_prefs`, PID reaper & bounded NDJSON
+//!   - `helpers`: `is_stage_supported_image`, `to_stage_display_prefs`, bounded NDJSON
 //!     framing helpers.
 //!   - `client`: async Tokio [`StageClient`] & [`StageSubscriber`].
 //!   - `session`: [`ActiveStageState`], [`StageSession`] state & metadata/control IPC wrappers.
@@ -16,7 +16,7 @@
 //!   (`state.rs`), or top-level cross-renderer switching (`controller.rs`).
 //!
 //! # Safety & Invariants
-//! - Dedicated PID file (`niridesk-stage-renderer.pid`) separate from `niridesk-wallpaper-renderer.pid`.
+//! - Socket identity is bound to a live pidfd. Only launched children may receive shutdown.
 //! - Never sends `SIGSTOP` to `niridesk-stage`; only clean IPC `Shutdown` (or `SIGTERM` fallback
 //!   for self-spawned daemons).
 
@@ -24,6 +24,8 @@ mod client;
 mod helpers;
 mod session;
 mod session_spawn;
+#[cfg(test)]
+mod tests;
 
 pub use niridesk_ipc::stage::{
     MAX_STAGE_IPC_LINE_BYTES, MAX_STAGE_TRAY_ICON_PX, StageDisplayPrefs, StageEvent,
@@ -34,6 +36,6 @@ pub use niridesk_ipc::stage::{
 };
 
 pub use self::client::{StageClient, StageSubscriber};
-pub(crate) use self::helpers::{reap_stale_stage_pid, to_stage_display_prefs};
+pub(crate) use self::helpers::to_stage_display_prefs;
 pub use self::helpers::is_stage_supported_image;
 pub(crate) use self::session::StageSession;

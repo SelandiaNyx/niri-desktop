@@ -94,10 +94,10 @@ impl Queue {
 
 /// The only shared state is process ownership. No GTK, database, per-app
 /// settings or executable path survives in this process-wide dispatcher.
-pub(super) struct Ticket(Option<Arc<Queue>>);
+pub(crate) struct Ticket(Option<Arc<Queue>>);
 
 impl Ticket {
-    pub(super) fn reserve() -> io::Result<Self> {
+    pub(crate) fn reserve() -> io::Result<Self> {
         static WATCHER: Mutex<Option<Arc<Queue>>> = Mutex::new(None);
         let mut slot = WATCHER.lock().unwrap_or_else(|e| e.into_inner());
         let queue = match slot.as_ref() {
@@ -117,7 +117,7 @@ impl Ticket {
         Ok(Self(Some(queue)))
     }
 
-    pub(super) fn watch(mut self, child: Child) {
+    pub(crate) fn watch(mut self, child: Child) {
         let Some(queue) = self.0.take() else { return };
         let handle = pidfd_open(Pid::from_child(&child), PidfdFlags::empty()).ok();
         queue

@@ -74,7 +74,9 @@ fn is_safe_proc_cgroup_path(path: &str) -> bool {
     !path.is_empty()
         && path.len() <= MAX_CGROUP_PATH_BYTES
         && path.starts_with('/')
-        && !path.chars().any(|c| c.is_control() || is_bidi_format_char(c))
+        && !path
+            .chars()
+            .any(|c| c.is_control() || is_bidi_format_char(c))
         && path
             .trim_matches('/')
             .split('/')
@@ -171,7 +173,11 @@ pub fn parse_proc_stat_nice(stat_txt: &str) -> Option<i32> {
         return None;
     }
     // After `) `, field 0 is `state` (proc(5) #3), so index 16 is `nice` (proc(5) #19).
-    let nice = after_paren.split_whitespace().nth(16)?.parse::<i32>().ok()?;
+    let nice = after_paren
+        .split_whitespace()
+        .nth(16)?
+        .parse::<i32>()
+        .ok()?;
     (-20..=19).contains(&nice).then_some(nice)
 }
 
@@ -194,8 +200,7 @@ pub fn parse_proc_cgroup_path(cgroup_txt: &str) -> String {
         }
         if fallback.is_none() {
             let mut parts = line.splitn(3, ':');
-            if let (Some(_id), Some(_ctrl), Some(path)) =
-                (parts.next(), parts.next(), parts.next())
+            if let (Some(_id), Some(_ctrl), Some(path)) = (parts.next(), parts.next(), parts.next())
             {
                 let p = path.trim();
                 if is_safe_proc_cgroup_path(p) {
@@ -207,48 +212,60 @@ pub fn parse_proc_cgroup_path(cgroup_txt: &str) -> String {
     fallback.unwrap_or_default()
 }
 
-pub(super) fn read_proc_cmdline(cmdline_path: &Path) -> String {
-    // Open once with O_NONBLOCK | O_NOFOLLOW and verify regular file; intentionally truncate
-    // via `.take(...)` instead of rejecting >4 KiB cmdlines so Chromium/JVM rows stay readable.
-    let Ok(file) = fs::OpenOptions::new()
+pub(super) fn read_proc_cmdline(cmdline_path: &Path) -> std::io::Result<String> {
+    // Open once, reject links and special files. A permission denial must
+    // never look like a valid process with an empty argument vector.
+    let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-        .open(cmdline_path)
-    else {
-        return String::new();
-    };
-    let Ok(meta) = file.metadata() else {
-        return String::new();
-    };
-    if !meta.is_file() {
-        return String::new();
+        .open(cmdline_path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::ErrorKind::InvalidData.into());
     }
     let mut buf = Vec::with_capacity(512);
-    if file
-        .take(MAX_CMDLINE_BYTES as u64)
-        .read_to_end(&mut buf)
-        .is_err()
-        || buf.is_empty()
-    {
-        return String::new();
-    }
+    file.take(MAX_CMDLINE_BYTES as u64).read_to_end(&mut buf)?;
     let joined = buf
         .split(|&b| b == 0)
         .filter(|s| !s.is_empty())
         .map(|s| String::from_utf8_lossy(s).into_owned())
         .collect::<Vec<_>>()
         .join(" ");
-    sanitize_display_text(&joined)
+    Ok(sanitize_display_text(&joined))
 }
 
-/// A PID alone must never reveal arguments. Recheck after reading so a process
-/// that exits, changes image, or loses its credentials cannot expose a replacement.
-/// The returned preview may be truncated. Never use it to construct a command.
+/// Only an explicit reveal request can read arguments. The procfs directory
+/// descriptor pins the original task across both reads, including PID reuse.
+/// The bounded display preview must never be used to construct a command.
 pub fn inspect_process_arguments(target: ProcessTarget) -> Result<String, TargetError> {
-    target.verify()?;
-    let preview = read_proc_cmdline(Path::new(&format!("/proc/{}/cmdline", target.pid())));
-    target.verify()?;
-    Ok(preview)
+    use std::os::fd::AsRawFd;
+    let directory = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(format!("/proc/{}", target.pid()))?;
+    let cmdline = PathBuf::from(format!("/proc/self/fd/{}/cmdline", directory.as_raw_fd()));
+    argument_preview(|| target.verify(), || read_proc_cmdline(&cmdline))
+}
+
+pub(super) fn argument_preview(
+    mut verify: impl FnMut() -> Result<(), TargetError>,
+    mut read: impl FnMut() -> std::io::Result<String>,
+) -> Result<String, TargetError> {
+    verify()?;
+    let first = read();
+    verify()?;
+    // procfs can return zero bytes before a freshly spawned task has its
+    // arguments available. Give the same verified task one more read on
+    // this worker only. Never retry a permission error or a changed task.
+    if matches!(&first,Ok(s) if s.is_empty())
+        || matches!(&first,Err(e) if e.kind()==std::io::ErrorKind::WouldBlock)
+    {
+        std::thread::yield_now();
+        verify()?;
+        let next = read();
+        verify()?;
+        return next.map_err(TargetError::from);
+    }
+    first.map_err(TargetError::from)
 }
 
 /// Inspect detailed `/proc/<pid>` metadata (`status`, `stat`, `cgroup`, `exe`).

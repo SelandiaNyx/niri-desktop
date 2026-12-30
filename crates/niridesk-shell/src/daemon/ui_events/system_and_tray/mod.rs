@@ -65,6 +65,7 @@ pub(super) fn handle_system_and_tray_event(
         | UiEvent::WallpaperVideoPlaying(_)
         | UiEvent::WallpaperRequestFinished { .. }
         | UiEvent::WallpaperDisplayUpdated(_)
+        | UiEvent::WallpaperPrepared { .. }
         | UiEvent::WallpaperBackdropUpdated { .. }
         | UiEvent::WallpaperColorFieldReady { .. }) => {
             handle_wallpaper_ui_event(rc_coord, ev);

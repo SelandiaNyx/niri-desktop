@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::os::unix::fs::DirEntryExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -15,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use niridesk_process::{ProcessTarget, UserSignal};
 
 use super::sanitize_single_line_text;
+use crate::process_ctrl::ProcessObservation;
 use crate::system_ops::SystemOpsError;
 
 const MAX_PROC_SCAN_ENTRIES: usize = 16_384;
@@ -158,7 +160,7 @@ impl ProcessSampler {
     }
 
     fn collect_all_processes(&mut self) -> Vec<ProcessEntry> {
-        self.collect_while(|| true, |_| {}).unwrap_or_default()
+        self.collect_while(|| true, |_, _| {}).unwrap_or_default()
     }
 
     /// A visible task page can use bounded argv hints for matching a desktop
@@ -170,8 +172,19 @@ impl ProcessSampler {
         active: impl FnMut() -> bool,
         mut classify: impl FnMut(&ProcessEntry),
     ) -> Option<Vec<ProcessEntry>> {
-        self.collect_while(active, |row| {
-            classify(row);
+        self.sample_observed_tasks(active, |row, _| classify(row))
+    }
+
+    /// Attach read-only process identity without an additional syscall or
+    /// keeping one file descriptor per task. The projection sees argv only
+    /// on the worker, before the displayed row is stripped of arguments.
+    pub fn sample_observed_tasks(
+        &mut self,
+        active: impl FnMut() -> bool,
+        mut classify: impl FnMut(&ProcessEntry, ProcessObservation),
+    ) -> Option<Vec<ProcessEntry>> {
+        self.collect_while(active, |row, observation| {
+            classify(row, observation);
             row.cmdline = String::new();
         })
     }
@@ -179,7 +192,7 @@ impl ProcessSampler {
     fn collect_while(
         &mut self,
         mut active: impl FnMut() -> bool,
-        mut project: impl FnMut(&mut ProcessEntry),
+        mut project: impl FnMut(&mut ProcessEntry, ProcessObservation),
     ) -> Option<Vec<ProcessEntry>> {
         if !active() {
             return None;
@@ -230,19 +243,25 @@ impl ProcessSampler {
                 scratch_path.clear();
                 scratch_path.push(&proc_dir);
                 scratch_path.push("status");
-                let Some((uid, rss_kib)) =
+                let Some((ids, rss_kib)) =
                     read_proc_status_with_buf(&scratch_path, &mut status_buf)
                 else {
                     continue;
                 };
 
+                let uid = ids[0];
                 let owned = uid == current_uid;
                 let target = if owned {
                     ProcessTarget::from_sample(pid, start_ticks, &status_buf).ok()
                 } else {
                     None
                 };
-                next_ticks.insert(pid, (start_ticks, proc_ticks));
+                // A snapshot joins display identities and observations by PID.
+                // Never pair a second directory entry with the first row.
+                let std::collections::hash_map::Entry::Vacant(ticks) = next_ticks.entry(pid) else {
+                    continue;
+                };
+                ticks.insert((start_ticks, proc_ticks));
                 let cpu_percent = if dt_secs >= 0.02
                     && self.clk_tck.is_finite()
                     && self.clk_tck > 0.0
@@ -308,7 +327,8 @@ impl ProcessSampler {
                     cgroup_path,
                     uses_drm_gpu,
                 };
-                project(&mut row);
+                let observation = ProcessObservation::sampled(pid, ids, start_ticks, item.ino(), target);
+                project(&mut row, observation);
                 entries.push(row);
             }
         }
@@ -387,7 +407,7 @@ fn read_proc_smaps_rollup_pss_with_buf(smaps_path: &Path, buf: &mut String) -> O
     parse_proc_smaps_rollup_pss_kib(buf)
 }
 
-fn read_proc_status_with_buf(status_path: &Path, buf: &mut String) -> Option<(u32, u64)> {
+fn read_proc_status_with_buf(status_path: &Path, buf: &mut String) -> Option<([u32; 4], u64)> {
     use std::io::Read;
 
     buf.clear();
@@ -396,12 +416,12 @@ fn read_proc_status_with_buf(status_path: &Path, buf: &mut String) -> Option<(u3
         .take(MAX_PROC_STATUS_BYTES)
         .read_to_string(buf)
         .ok()?;
-    let mut uid = None;
+    let mut ids = None;
     let mut rss_kib = 0_u64;
     let mut saw_rss = false;
     for line in buf.lines() {
         if let Some(rest) = line.strip_prefix("Uid:") {
-            uid = rest.split_whitespace().next()?.parse::<u32>().ok();
+            ids = ProcessObservation::user_ids(rest);
         } else if let Some(rest) = line.strip_prefix("VmRSS:") {
             rss_kib = rest
                 .split_whitespace()
@@ -410,11 +430,11 @@ fn read_proc_status_with_buf(status_path: &Path, buf: &mut String) -> Option<(u3
                 .unwrap_or(0);
             saw_rss = true;
         }
-        if uid.is_some() && saw_rss {
+        if ids.is_some() && saw_rss {
             break;
         }
     }
-    Some((uid?, rss_kib))
+    Some((ids?, rss_kib))
 }
 
 fn read_proc_cmdline_with_buf(cmdline_path: &Path, buf: &mut Vec<u8>) -> Option<String> {

@@ -194,7 +194,7 @@ fn inspects_process_io_fds_bound_256_and_resolves_tcp_udp_sockets() {
     let proc_root = &tmp.0;
     let pid_dir = proc_root.join("4242");
     let fd_dir = pid_dir.join("fd");
-    let net_dir = proc_root.join("net");
+    let net_dir = pid_dir.join("net");
     fs::create_dir_all(&fd_dir).unwrap();
     fs::create_dir_all(&net_dir).unwrap();
 
@@ -316,7 +316,7 @@ fn handles_eacces_permission_boundary_in_temp_fixture() {
     let io_path = pid_dir.join("io");
     let fd_dir = pid_dir.join("fd");
     fs::create_dir_all(&fd_dir).unwrap();
-    fs::write(&io_path, "read_bytes: 100\n").unwrap();
+    fs::write(&io_path, "rchar: 0\nwchar: 0\nsyscr: 0\nsyscw: 0\nread_bytes: 100\nwrite_bytes: 0\ncancelled_write_bytes: 0\n").unwrap();
     let readable = inspect_process_resources_in(1, &tmp.0);
     assert!(matches!(readable.io, ProcessIoAccess::Available(_)));
     assert!(matches!(readable.fds, ProcessFdAccess::Available(_)));

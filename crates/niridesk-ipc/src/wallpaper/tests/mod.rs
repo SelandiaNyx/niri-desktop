@@ -2,6 +2,8 @@
 //! binding, async server loop, and `WallpaperdClient` / `WallpaperdSubscriber`.
 
 mod limits_and_security;
+mod managed;
+mod peer;
 mod protocol_and_paths;
 
 use niridesk_fs::sockets::SocketWorkspace;
@@ -34,7 +36,7 @@ const _: () = {
 
 fn sample_daemon_status(socket_path: &str) -> DaemonStatus {
     DaemonStatus {
-        pid: 4242,
+        pid: std::process::id(),
         version: "0.1.0".to_string(),
         socket_path: socket_path.to_string(),
         headless: true,

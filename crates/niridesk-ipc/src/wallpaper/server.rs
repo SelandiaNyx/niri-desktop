@@ -196,6 +196,12 @@ pub(super) async fn write_ndjson<W: AsyncWriteExt + Unpin, T: Serialize>(
     let mut bytes = serde_json::to_vec(value)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
     bytes.push(b'\n');
+    if bytes.len() > MAX_IPC_LINE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "oversized wallpaper IPC frame",
+        ));
+    }
     tokio::time::timeout(IPC_CLIENT_WRITE_TIMEOUT, async {
         writer.write_all(&bytes).await?;
         writer.flush().await
@@ -211,6 +217,7 @@ async fn handle_ipc_connection(
     mut shutdown_rx: watch::Receiver<bool>,
     wakeup_fd: Option<Arc<fs::File>>,
 ) {
+    let caller = crate::renderer::RendererPeer::accepted(&stream).ok();
     let (read_half, mut writer) = stream.into_split();
     let mut reader = BufReader::new(read_half);
     let mut line_buf = Vec::with_capacity(512);
@@ -308,11 +315,13 @@ async fn handle_ipc_connection(
                 }
             }
             other => {
+                let managed = matches!(&other, IpcRequest::Managed { request } if request.expected().is_some());
                 let (reply_tx, reply_rx) = oneshot::channel();
                 // Limit pending work even when the render loop is waiting on
                 // a decoder. Failed requests must never be enqueued for later.
                 if let Err(err) = cmd_tx.try_send(IncomingIpcCommand {
                     request: other,
+                    caller: caller.clone(),
                     reply_tx,
                 }) {
                     let message = match err {
@@ -330,7 +339,16 @@ async fn handle_ipc_connection(
                 }
                 trigger_wakeup_fd(wakeup_fd.as_deref());
 
-                let resp = match tokio::time::timeout(Duration::from_secs(5), reply_rx).await {
+                // Managed mutations have one full-duplex exchange per
+                // connection. Cancellation must close the reply channel
+                // while a command is still queued on the Wayland thread.
+                // Legacy NDJSON clients retain their pipelining semantics.
+                let reply = tokio::select! {
+                    biased;
+                    _ = reader.fill_buf(), if managed => return,
+                    reply = tokio::time::timeout(Duration::from_secs(5), reply_rx) => reply,
+                };
+                let resp = match reply {
                     Ok(Ok(resp)) => resp,
                     Ok(Err(_)) => IpcResponse::Error {
                         message: "daemon dropped reply channel".to_string(),

@@ -1,5 +1,7 @@
 //! Headless IPC harness (for isolated integration tests) and `niridesk-wallpaperd` daemon tests.
 
+mod managed;
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -26,6 +28,16 @@ pub struct HeadlessDaemonHarness {
 impl HeadlessDaemonHarness {
     /// Start a headless wallpaper daemon on `socket_path` with a virtual 4K @ 1.25x output `"SELFTEST-OUT-1"`.
     pub async fn start(socket_path: PathBuf) -> Result<Self, IpcError> {
+        Self::start_with_role(socket_path, false).await
+    }
+
+    /// Explicit simulated frames for managed client tests. Never infer
+    /// this behavior from headless status or from a particular socket name.
+    pub async fn start_managed(socket_path: PathBuf) -> Result<Self, IpcError> {
+        Self::start_with_role(socket_path, true).await
+    }
+
+    async fn start_with_role(socket_path: PathBuf, managed: bool) -> Result<Self, IpcError> {
         let listener = bind_private_socket(&socket_path).await?;
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<IncomingIpcCommand>(32);
         let (event_tx, _event_rx) = broadcast::channel::<WallpaperEvent>(64);
@@ -67,6 +79,7 @@ impl HeadlessDaemonHarness {
                 frame_callbacks_active: false,
             };
 
+            let mut managed = managed.then(managed::VirtualRenderer::new);
             while let Some(cmd) = cmd_rx.recv().await {
                 if cmd.reply_tx.is_closed() { continue; }
                 let mut should_stop = false;
@@ -85,46 +98,16 @@ impl HeadlessDaemonHarness {
                         crossfade_ms: DEFAULT_CROSSFADE_MS,
                         outputs: vec![output.clone()],
                     }),
+                    IpcRequest::Managed { request } => match managed.as_mut() {
+                        Some(actor) => actor.handle(request, &mut output, &loop_events),
+                        None => super::managed::refused(),
+                    },
+                    IpcRequest::Load(_) | IpcRequest::Shutdown if managed.is_some() => {
+                        super::managed::refused()
+                    }
                     IpcRequest::Load(load) => {
-                        let kind = classify_media_path(Path::new(&load.path));
-                        output.active_path = Some(load.path.clone());
-                        output.media_kind = Some(kind);
-                        if let Some(fit) = load.fit_mode {
-                            output.requested_fit_mode = fit;
-                        }
-                        if let Some(finite) = load.finite_playback {
-                            output.finite_playback = finite;
-                        }
-                        if let Some(paused) = load.paused {
-                            output.paused = paused;
-                        }
-                        if let Some(muted) = load.muted {
-                            output.muted = muted;
-                        }
-                        if let Some(vol) = load.volume {
-                            output.volume = vol.min(100);
-                        }
-                        if let Some(speed) = load.speed
-                            && speed.is_finite()
-                        {
-                            output.speed = speed.clamp(0.25, 4.0);
-                        }
-                        if let Some(layer) = load.layer {
-                            output.layer = layer;
-                        }
-                        output.effective_fit_mode = resolve_effective_fit_mode(
-                            output.requested_fit_mode,
-                            Some((3840, 2160)),
-                            Some((output.physical_width, output.physical_height)),
-                        );
-                        output.frame_callbacks_active = kind == MediaKind::Video && !output.paused;
-                        let _ = loop_events.send(WallpaperEvent::MediaLoaded {
-                            output: output.name.clone(),
-                            path: load.path.clone(),
-                            kind,
-                            width: 3840,
-                            height: 2160,
-                        });
+                        managed::install(&mut output, &load);
+                        managed::announce(&output, &loop_events);
                         IpcResponse::Ok {
                             message: format!("loaded '{}' (headless)", load.path),
                         }

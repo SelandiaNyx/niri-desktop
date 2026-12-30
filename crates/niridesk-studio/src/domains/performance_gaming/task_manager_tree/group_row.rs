@@ -295,6 +295,7 @@ pub(super) fn build_expandable_group_widget(
         let pop_cnt_c = Rc::clone(ctx.active_popovers);
         let pend_c = Rc::clone(ctx.pending_render);
         let self_pid = ctx.self_pid;
+        let observations = std::sync::Arc::clone(ctx.observations);
 
         Rc::new(move || {
             let (Some(hdr_w), Some(chev_w), Some(kids_w)) =
@@ -316,6 +317,7 @@ pub(super) fn build_expandable_group_widget(
                         pending_render: &pend_c,
                         locale,
                         self_pid,
+                        observations: &observations,
                     };
                     populate_group_children(&kids_w, &nodes_rc, &group_title, &lazy_ctx);
                 }

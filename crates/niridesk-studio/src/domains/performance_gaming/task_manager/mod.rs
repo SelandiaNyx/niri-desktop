@@ -47,6 +47,10 @@ enum ProcViewMode {
     FlatList,
 }
 
+pub(super) type Observations = std::sync::Arc<
+    std::collections::HashMap<i32, niridesk_sys::process_ctrl::ProcessObservation>,
+>;
+
 pub(in crate::domains::performance_gaming) struct ProcessRowContext<'a> {
     pub rt: &'a StudioRuntime,
     pub status_lbl: &'a gtk4::Label,
@@ -58,6 +62,7 @@ pub(in crate::domains::performance_gaming) struct ProcessRowContext<'a> {
     pub pending_render: &'a Rc<Cell<bool>>,
     pub locale: UiLocale,
     pub self_pid: i32,
+    pub observations: &'a Observations,
 }
 
 pub(super) struct ProcessViewOptions<'a> {

@@ -98,6 +98,7 @@ fn with_view(test: fn(View<'_>)) {
                 pending_render: &state.pending_live_render,
                 locale: UiLocale::EnUs,
                 self_pid: 400,
+                observations: &Default::default(),
             },
         });
     });

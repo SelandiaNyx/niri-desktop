@@ -28,8 +28,8 @@ pub(super) fn append(pop_list: &gtk4::Box, loc: UiLocale) -> ResourceWidgets {
     let io_fd_head = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let io_fd_title = gtk4::Label::new(Some(tr(
         loc,
-        "磁盘读写与文件描述符 FD",
-        "Disk I/O & Open FD Breakdown",
+        "磁盘读写与打开的文件",
+        "Disk I/O and Open Files",
     )));
     io_fd_title.add_css_class("nd-row-title");
     io_fd_title.set_halign(gtk4::Align::Start);
@@ -54,7 +54,7 @@ pub(super) fn append(pop_list: &gtk4::Box, loc: UiLocale) -> ResourceWidgets {
     let (disk_io_k, disk_io_val) =
         make_detail_kv_labels(tr(loc, "磁盘读 / 写", "Disk Read / Write"), true, false);
     let (char_io_k, char_io_val) =
-        make_detail_kv_labels(tr(loc, "字符读 / 写", "Char Read / Write"), true, false);
+        make_detail_kv_labels(tr(loc, "程序读 / 写", "App Read / Write"), true, false);
     io_grid.attach(&disk_io_k, 0, 0, 1, 1);
     io_grid.attach(&disk_io_val, 1, 0, 1, 1);
     io_grid.attach(&char_io_k, 2, 0, 1, 1);
@@ -88,21 +88,17 @@ pub(super) fn append(pop_list: &gtk4::Box, loc: UiLocale) -> ResourceWidgets {
     io_fd_card.append(&io_fd_note_lbl);
     pop_list.append(&io_fd_card);
 
-    // Active TCP/UDP Sockets row
+    // Matched sockets include listeners and bound ports, not only live connections.
     let sockets_card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     sockets_card.add_css_class("nd-row");
 
     let sock_head = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let sock_title = gtk4::Label::new(Some(tr(
-        loc,
-        "活跃 TCP / UDP 套接字",
-        "Active TCP / UDP Sockets",
-    )));
+    let sock_title = gtk4::Label::new(Some(tr(loc, "TCP / UDP 网络端点", "TCP / UDP Endpoints")));
     sock_title.add_css_class("nd-row-title");
     sock_title.set_halign(gtk4::Align::Start);
     sock_title.set_hexpand(true);
 
-    let sock_count_badge = gtk4::Label::new(Some("0"));
+    let sock_count_badge = gtk4::Label::new(Some("—"));
     sock_count_badge.add_css_class("nd-badge");
     sock_count_badge.add_css_class("nd-tabular");
     sock_head.append(&sock_title);

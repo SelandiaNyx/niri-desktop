@@ -5,16 +5,15 @@
 //! - **Safety boundaries**: `EACCES`/`EPERM` cleanly yield `PermissionDenied`; FD scans cap at
 //!   `MAX_PROCESS_FD_INSPECT` (`256`, `truncated = true`) and `MAX_PROCESS_FD_DIR_SCAN` (`4096`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use super::net_disk_sampler::sanitize_single_line;
 use super::process_sockets::{
     FdCategory, OpenFdBreakdown, OpenFdEntry, ProcessFdAccess, ProcessIoAccess,
-    ProcessResourceInspection, categorize_fd_target, load_proc_net_socket_table_in,
-    parse_proc_pid_io,
+    ProcessResourceInspection, categorize_fd_target, complete_io, task_sockets,
 };
 use super::types::{
     MAX_DEVICE_PATHS_LISTED, MAX_NOTABLE_FILES_LISTED, MAX_PROCESS_FD_DIR_SCAN,
@@ -43,15 +42,23 @@ pub fn inspect_process_resources_in(pid: i32, proc_root: &Path) -> ProcessResour
     }
 
     let pid_dir = proc_root.join(pid.to_string());
-    let io_access =
-        match crate::fs_safe::read_string_bounded_strict(&pid_dir.join("io"), MAX_PROC_IO_BYTES, false)
-        {
-            Ok(raw) => ProcessIoAccess::Available(parse_proc_pid_io(&raw)),
-            Err(err) if is_permission_err(&err) => ProcessIoAccess::PermissionDenied,
-            Err(_) => ProcessIoAccess::NotFound,
-        };
+    inspect_resources_at(pid, &pid_dir)
+}
 
-    let fds_access = inspect_pid_fds_in(&pid_dir, proc_root);
+/// Studio holds a descriptor for a particular task directory. Do not open
+/// another process by its numeric PID while that observation is active.
+pub(crate) fn inspect_resources_at(pid: i32, pid_dir: &Path) -> ProcessResourceInspection {
+    let io_access = match crate::fs_safe::read_string_bounded_strict(
+        &pid_dir.join("io"),
+        MAX_PROC_IO_BYTES,
+        true,
+    ) {
+        Ok(raw) => complete_io(&raw).map_or(ProcessIoAccess::NotFound, ProcessIoAccess::Available),
+        Err(err) if is_permission_err(&err) => ProcessIoAccess::PermissionDenied,
+        Err(_) => ProcessIoAccess::NotFound,
+    };
+
+    let fds_access = inspect_pid_fds_in(pid_dir);
 
     ProcessResourceInspection {
         pid,
@@ -65,7 +72,7 @@ fn is_permission_err(err: &io::Error) -> bool {
         || matches!(err.raw_os_error(), Some(libc::EACCES | libc::EPERM))
 }
 
-fn inspect_pid_fds_in(pid_dir: &Path, proc_root: &Path) -> ProcessFdAccess {
+fn inspect_pid_fds_in(pid_dir: &Path) -> ProcessFdAccess {
     let fd_dir = pid_dir.join("fd");
     let entries = match fs::read_dir(&fd_dir) {
         Ok(rd) => rd,
@@ -73,65 +80,68 @@ fn inspect_pid_fds_in(pid_dir: &Path, proc_root: &Path) -> ProcessFdAccess {
         Err(_) => return ProcessFdAccess::NotFound,
     };
 
-    let mut fd_candidates: Vec<(i32, PathBuf)> = Vec::new();
+    // Bound the directory iteration too, even on malformed directory
+    // entries. A racing close or a denied link makes the sample partial.
     let mut truncated = false;
-
-    for entry in entries.flatten() {
-        let Some(fd_num) = entry
-            .file_name()
-            .to_str()
-            .and_then(|s| s.parse::<i32>().ok())
-            .filter(|&n| n >= 0)
-        else {
-            continue;
-        };
-        if fd_candidates.len() >= MAX_PROCESS_FD_DIR_SCAN {
+    let mut saw_perm_denied = false;
+    let mut candidates = Vec::new();
+    for (index, entry) in entries.enumerate() {
+        if index >= MAX_PROCESS_FD_DIR_SCAN {
             truncated = true;
             break;
         }
-        fd_candidates.push((fd_num, entry.path()));
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                saw_perm_denied |= is_permission_err(&err);
+                truncated = true;
+                continue;
+            }
+        };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.bytes().all(|b| b.is_ascii_digit()) || (name.starts_with('0') && name.len() > 1) {
+            continue;
+        }
+        if let Ok(fd) = name.parse::<i32>() {
+            candidates.push(fd);
+        }
     }
-
-    fd_candidates.sort_by_key(|(fd, _)| *fd);
-    if fd_candidates.len() > MAX_PROCESS_FD_INSPECT {
+    candidates.sort_unstable();
+    if candidates.len() > MAX_PROCESS_FD_INSPECT {
         truncated = true;
-        fd_candidates.truncate(MAX_PROCESS_FD_INSPECT);
+        candidates.truncate(MAX_PROCESS_FD_INSPECT);
     }
 
-    let mut raw_links: Vec<(i32, String)> = Vec::with_capacity(fd_candidates.len());
-    let mut saw_perm_denied = false;
-    let mut saw_socket = false;
-
-    for (fd_num, path) in fd_candidates {
-        match fs::read_link(&path) {
-            Ok(target_path) => {
-                let target = target_path.to_string_lossy().into_owned();
-                if target.starts_with("socket:[") {
-                    saw_socket = true;
+    let mut wanted = HashSet::new();
+    let mut raw_links = Vec::with_capacity(candidates.len());
+    for fd in candidates {
+        match fs::read_link(fd_dir.join(fd.to_string())) {
+            Ok(path) => {
+                let target = path.to_string_lossy().into_owned();
+                let (category, inode) = categorize_fd_target(&target);
+                if let Some(inode) = inode.filter(|i| *i != 0) {
+                    wanted.insert(inode);
                 }
-                raw_links.push((fd_num, target));
+                raw_links.push((fd, target, category, inode));
             }
-            Err(err) if is_permission_err(&err) => {
-                saw_perm_denied = true;
-            }
-            Err(_) => {
-                // FD closed concurrently between `read_dir` and `read_link`.
+            Err(err) => {
+                saw_perm_denied |= is_permission_err(&err);
+                truncated = true;
             }
         }
     }
-
     if raw_links.is_empty() && saw_perm_denied {
         return ProcessFdAccess::PermissionDenied;
     }
+    if raw_links.is_empty() && truncated {
+        return ProcessFdAccess::NotFound;
+    }
 
-    let socket_table = if saw_socket {
-        load_proc_net_socket_table_in(proc_root)
-    } else {
-        HashMap::new()
-    };
-
+    let socket_table = task_sockets(pid_dir, &wanted);
     let mut breakdown = OpenFdBreakdown {
-        scanned_total: raw_links.len(),
         truncated,
         ..OpenFdBreakdown::default()
     };
@@ -139,8 +149,16 @@ fn inspect_pid_fds_in(pid_dir: &Path, proc_root: &Path) -> ProcessFdAccess {
     let mut seen_files = HashSet::new();
     let mut seen_sockets = HashSet::new();
 
-    for (fd, raw_target) in raw_links {
-        let (category, socket_inode) = categorize_fd_target(&raw_target);
+    for (fd, raw_target, category, socket_inode) in raw_links {
+        // The task is pinned, but it can reuse its own FD numbers at any
+        // time. Check a socket again after the potentially slow table read.
+        if category == FdCategory::Socket
+            && !fs::read_link(fd_dir.join(fd.to_string()))
+                .is_ok_and(|now| now == Path::new(&raw_target))
+        {
+            breakdown.truncated = true;
+            continue;
+        }
         let socket = socket_inode.and_then(|ino| socket_table.get(&ino).cloned());
         let target = sanitize_single_line(&raw_target, MAX_FD_TARGET_CHARS).unwrap_or_default();
 
@@ -196,6 +214,11 @@ fn inspect_pid_fds_in(pid_dir: &Path, proc_root: &Path) -> ProcessFdAccess {
             socket_inode,
             socket,
         });
+    }
+
+    breakdown.scanned_total = breakdown.entries.len();
+    if breakdown.scanned_total == 0 && breakdown.truncated {
+        return ProcessFdAccess::NotFound;
     }
 
     breakdown.resolved_sockets.sort_by(|a, b| {

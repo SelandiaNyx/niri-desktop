@@ -21,7 +21,6 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
 
-use gtk4::prelude::WidgetExt;
 use niridesk_design::{
     ColorFieldDamper, ColorFieldDampingConfig, ResolvedTheme, StageUiResidencePolicy,
     generate_shell_gtk4_css,
@@ -185,7 +184,7 @@ impl ShellCoordinator {
         let polkit = PolkitDialogSurface::new(app, &model, ui_tx.clone());
         let passkey = PasskeyPromptSurface::new(app, &model, ui_tx.clone());
 
-        wallpaper.window.set_visible(true);
+        wallpaper.show_outputs();
         rail.set_rail_visible(model.snapshot.rail_visible);
 
         let applied_display_css_provider = css_provider.clone();

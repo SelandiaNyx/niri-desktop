@@ -79,6 +79,7 @@ pub(super) struct WallpaperDomainShared {
     pub library_items: Rc<RefCell<Vec<WallpaperItem>>>,
     pub wp_state: Rc<RefCell<WallpaperStateFile>>,
     pub selected_key: Rc<RefCell<Option<String>>>,
+    pub(super) selecting: Rc<Cell<bool>>,
     pub active_applied_key: Rc<RefCell<Option<String>>>,
     pub thumb_cache: Rc<RefCell<ThumbCache>>,
     pub hero_badge: gtk4::Label,
@@ -123,6 +124,7 @@ impl WallpaperDomainShared {
             library_items: Rc::new(RefCell::new(initial.wallpaper_library.items.clone())),
             wp_state: Rc::new(RefCell::new(initial.wallpaper_state.clone())),
             selected_key: Rc::new(RefCell::new(initial_sel)),
+            selecting: Rc::new(Cell::new(false)),
             active_applied_key: Rc::new(RefCell::new(
                 initial
                     .wallpaper_state

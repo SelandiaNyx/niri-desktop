@@ -339,50 +339,8 @@ fn read_bounded_project_json_exact_2mb_boundary_and_special_files() {
 }
 
 #[test]
-fn remove_stale_non_symlink_socket_preserves_symlinks_and_directories() {
-    use std::os::unix::fs::symlink;
-
-    use super::remove_stale_non_symlink_socket;
-
-    let dir = TempTestDir::new("nd-wp-rm-sock");
-    let stale_file = dir.path().join("stale.sock");
-    fs::write(&stale_file, b"stale").unwrap();
-    remove_stale_non_symlink_socket(&stale_file);
-    assert!(!stale_file.exists());
-
-    // Safe no-op on missing file.
-    remove_stale_non_symlink_socket(&stale_file);
-
-    // Must not unlink symlinks or touch their target.
-    let target = dir.path().join("target.txt");
-    fs::write(&target, b"keep").unwrap();
-    let link = dir.path().join("link.sock");
-    symlink(&target, &link).unwrap();
-    remove_stale_non_symlink_socket(&link);
-    assert!(fs::symlink_metadata(&link).is_ok());
-    assert_eq!(fs::read(&target).unwrap(), b"keep");
-
-    // Must not remove directories.
-    let subdir = dir.path().join("subdir");
-    fs::create_dir_all(&subdir).unwrap();
-    remove_stale_non_symlink_socket(&subdir);
-    assert!(subdir.is_dir());
-}
-
-#[test]
-fn runtime_pid_and_socket_paths_stay_anchored_under_secure_runtime_dir() {
-    use super::{runtime_renderer_pid_path, secure_runtime_dir, stage_client::default_stage_socket_path};
-
-    let rt_dir = secure_runtime_dir();
-    let wp_pid = runtime_renderer_pid_path();
-
-    assert!(rt_dir.is_absolute());
-    assert_eq!(wp_pid.parent(), Some(rt_dir.as_path()));
-    assert_eq!(
-        wp_pid.file_name().and_then(|n| n.to_str()),
-        Some("niridesk-wallpaper-renderer.pid")
-    );
-    let stage_sock = default_stage_socket_path();
+fn stage_socket_resolver_returns_an_absolute_path() {
+    let stage_sock = super::stage_client::default_stage_socket_path();
     assert!(stage_sock.is_absolute());
     assert_eq!(
         stage_sock.file_name().and_then(|n| n.to_str()),
@@ -586,7 +544,7 @@ fn apply_video_via_wallpaperd_uses_live_mute_state_on_load() {
     let item = make_test_item("clip", WallpaperKind::Video, &video_path, None);
 
     rt.block_on(async {
-        let harness = niridesk_wallpaperd::HeadlessDaemonHarness::start(sock_path.clone())
+        let harness = niridesk_wallpaperd::HeadlessDaemonHarness::start_managed(sock_path.clone())
             .await
             .expect("start headless niridesk-wallpaperd harness");
 
@@ -597,9 +555,17 @@ fn apply_video_via_wallpaperd_uses_live_mute_state_on_load() {
         ctrl.set_wallpaperd_socket_path(&sock_path);
         ctrl.set_stage_enabled(false);
 
+        let output = ctrl
+            .wallpaperd_client()
+            .status()
+            .await
+            .unwrap()
+            .outputs
+            .remove(0)
+            .name;
         // Mutate live config without calling `sync_smart_mute` / `apply_display_live`.
         ctrl.state_mut().audio.muted = true;
-        ctrl.apply_wallpaper_for_output(&item, Some("DP-1"), Some((1920, 1080)), None)
+        ctrl.apply_wallpaper_for_output(&item, Some(&output), Some((1920, 1080)), None)
             .await
             .expect("load muted video via niridesk-wallpaperd");
         let st_muted = ctrl.wallpaperd_client().status().await.unwrap();
@@ -610,7 +576,7 @@ fn apply_video_via_wallpaperd_uses_live_mute_state_on_load() {
 
         // Flip back to unmuted without intermediate sync calls and confirm `Load` sends `false`.
         ctrl.state_mut().audio.muted = false;
-        ctrl.apply_wallpaper_for_output(&item, Some("DP-1"), Some((1920, 1080)), None)
+        ctrl.apply_wallpaper_for_output(&item, Some(&output), Some((1920, 1080)), None)
             .await
             .expect("load unmuted video via niridesk-wallpaperd");
         let st_unmuted = ctrl.wallpaperd_client().status().await.unwrap();

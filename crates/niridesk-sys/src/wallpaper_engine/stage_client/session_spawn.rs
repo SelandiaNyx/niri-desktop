@@ -8,13 +8,13 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::{Instant, timeout_at};
 
 use niridesk_ipc::stage::{StageDisplayPrefs, StageEvent, StageRole};
 
-use super::super::{WallpaperError, is_process_alive, remove_stale_non_symlink_socket};
-use super::helpers::{runtime_stage_pid_path, write_runtime_stage_pid};
+use super::super::WallpaperError;
+use super::super::instance::{RendererInstance, missing_socket};
 use super::session::{ActiveStageState, StageSession};
 
 const STAGE_READY_TIMEOUT: Duration = Duration::from_millis(2500);
@@ -61,11 +61,20 @@ impl StageSession {
             )));
         }
         let probe_client = self.client().with_timeout(Duration::from_millis(350));
-        if let Ok((pid, role)) = probe_client.ping().await {
-            self.active_role = Some(role);
-            self.rail_pid = Some(pid);
-            self.rail_running = role == StageRole::Full;
-            return Ok(pid);
+        match probe_client.ping_peer().await {
+            Ok((peer, role)) => {
+                let pid = peer.pid();
+                self.instance
+                    .get_or_insert_with(|| RendererInstance::attached(peer));
+                self.active_role = Some(role);
+                self.rail_pid = Some(pid);
+                self.rail_running = role == StageRole::Full;
+                return Ok(pid);
+            }
+            Err(WallpaperError::Io(err)) if self.instance.is_none() && missing_socket(&err) => {}
+            // Timeout, permission failure and a mismatched Pong are all
+            // distinct from a vacant socket. Never launch over a live peer.
+            Err(_) => return Err(WallpaperError::RendererBusy),
         }
 
         let Some(bin) = self.resolve_binary() else {
@@ -112,47 +121,29 @@ impl StageSession {
             });
         }
 
-        let mut child = cmd.spawn()?;
-        let spawned_pid = child.id();
-        let exited_early = Arc::new(AtomicBool::new(false));
-        let exited_flag = Arc::clone(&exited_early);
-        let _ = std::thread::Builder::new()
-            .name("niridesk-stage-reap".to_string())
-            .spawn(move || {
-                let _ = child.wait();
-                exited_flag.store(true, Ordering::SeqCst);
-            });
-
+        let instance = RendererInstance::launch(&mut cmd)?;
         let deadline = Instant::now() + STAGE_READY_TIMEOUT;
-        let ready_client = self.client().with_timeout(Duration::from_millis(200));
-        while Instant::now() < deadline {
-            if let Ok((pid, role)) = ready_client.ping().await {
-                self.spawned_by_self = true;
-                self.spawned_pid = Some(pid);
+        let client = self
+            .client()
+            .with_peer(instance.peer())
+            .with_timeout(Duration::from_millis(200));
+        while instance.alive() && Instant::now() < deadline {
+            // A different process can win the bind race. Even an otherwise
+            // well-formed reply from that endpoint cannot grant ownership.
+            if let Ok(Ok((pid, role))) = timeout_at(deadline, client.ping()).await {
+                self.instance = Some(instance);
                 self.active_role = Some(role);
                 self.rail_pid = Some(pid);
                 self.rail_running = role == StageRole::Full;
-                write_runtime_stage_pid(pid);
                 return Ok(pid);
             }
-            if exited_early.load(Ordering::SeqCst) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(40)).await;
+            tokio::time::sleep_until(deadline.min(Instant::now() + Duration::from_millis(40)))
+                .await;
         }
-
-        if !exited_early.load(Ordering::SeqCst) && spawned_pid > 1 {
-            // SAFETY: Terminate unresponsive self-spawned `niridesk-stage` cleanly.
-            unsafe {
-                let _ = libc::kill(spawned_pid as i32, libc::SIGTERM);
-            }
-        }
+        // The launch guard stops only our own child, including cancellation.
         Err(WallpaperError::Io(io::Error::new(
             io::ErrorKind::TimedOut,
-            format!(
-                "niridesk-stage did not answer Ping at {}",
-                self.socket.display()
-            ),
+            "Stage did not confirm its own process",
         )))
     }
 
@@ -168,7 +159,13 @@ impl StageSession {
             self.desired_edge = edge.to_string();
         }
         let pid = self.ensure_running().await?;
-        self.ensure_subscriber().await;
+        if !self.ensure_subscriber().await {
+            self.rail_running = false;
+            if self.active.is_none() {
+                self.shutdown(false).await;
+            }
+            return Err(WallpaperError::RendererBusy);
+        }
         if !self.rail_running {
             return Err(WallpaperError::InvalidConfig(format!(
                 "connected niridesk-stage role {:?} does not host the optical rail",
@@ -192,17 +189,20 @@ impl StageSession {
         Ok(pid)
     }
 
-    pub(crate) async fn ensure_subscriber(&mut self) {
+    pub(crate) async fn ensure_subscriber(&mut self) -> bool {
+        if self.instance.is_none() {
+            return false;
+        }
         if self
             .sub_task
             .as_ref()
             .is_some_and(|handle| !handle.is_finished())
         {
-            return;
+            return true;
         }
         let client = self.client().with_timeout(Duration::from_secs(2));
         let Ok(mut subscriber) = client.subscribe().await else {
-            return;
+            return false;
         };
 
         let latest_color_field = Arc::clone(&self.latest_color_field);
@@ -233,6 +233,7 @@ impl StageSession {
                 }
             }
         }));
+        true
     }
 
     /// Ensure `niridesk-stage` and its event subscriber are running, then send `LoadWallpaper`.
@@ -245,14 +246,20 @@ impl StageSession {
         output_name: Option<&str>,
         display: StageDisplayPrefs,
     ) -> Result<u32, WallpaperError> {
-        let was_spawned_before = self.spawned_by_self;
+        let was_spawned_before = self.spawned_by_self();
         let pid = self.ensure_running().await?;
-        self.ensure_subscriber().await;
+        if !self.ensure_subscriber().await {
+            if self.active.is_none() && !was_spawned_before {
+                self.shutdown(false).await;
+            }
+            return Err(WallpaperError::RendererBusy);
+        }
 
+        self.check_image().await?;
         if let Err(err) = self.client().load_wallpaper(image_path, display).await {
             // Do not leave a freshly auto-spawned wallpaper-only daemon idling with no loaded wallpaper.
             if !was_spawned_before
-                && self.spawned_by_self
+                && self.spawned_by_self()
                 && self.active.is_none()
                 && !self.rail_running
             {
@@ -321,57 +328,27 @@ impl StageSession {
         self.shutdown(include_external_active).await;
     }
 
-    pub(crate) async fn shutdown(&mut self, include_external_active: bool) {
-        if let Some(task) = self.sub_task.take() {
-            task.abort();
-        }
-        let spawned_by_self = self.spawned_by_self;
-        let spawned_pid = self.spawned_pid;
-        let active = self.active.take();
-        let was_rail_running = self.rail_running;
+    pub(crate) async fn shutdown(&mut self, _include_external_active: bool) {
+        self.reset_events();
+        self.active = None;
         self.rail_running = false;
         self.rail_pid = None;
         self.active_role = None;
         self.rail_exit_pending = false;
-        let should_send_shutdown = self.enabled
-            && (spawned_by_self
-                || (include_external_active && (active.is_some() || was_rail_running)));
 
-        if should_send_shutdown {
-            let client = self.client().with_timeout(Duration::from_millis(450));
-            let _ = client.shutdown().await;
-
-            if spawned_by_self {
-                if let Some(pid) = spawned_pid
-                    && pid > 1
-                    && pid != std::process::id()
-                {
-                    let deadline = Instant::now() + Duration::from_millis(350);
-                    while Instant::now() < deadline && is_process_alive(pid) {
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                    }
-                    if is_process_alive(pid) {
-                        // Never SIGSTOP `niridesk-stage`; SIGTERM triggers clean EGL teardown.
-                        // SAFETY: `pid` is our own self-spawned `niridesk-stage` process (`> 1`, != self).
-                        unsafe {
-                            let _ = libc::kill(pid as i32, libc::SIGTERM);
-                        }
-                        let term_deadline = Instant::now() + Duration::from_millis(200);
-                        while Instant::now() < term_deadline && is_process_alive(pid) {
-                            tokio::time::sleep(Duration::from_millis(20)).await;
-                        }
-                    }
-                    if !is_process_alive(pid) {
-                        remove_stale_non_symlink_socket(&self.socket);
-                    }
-                }
-                let _ = fs::remove_file(runtime_stage_pid_path());
+        let client = self.client().with_timeout(Duration::from_millis(450));
+        if let Some(mut instance) = self.instance.take()
+            && instance.owns()
+        {
+            if instance.alive() {
+                let _ = client.shutdown().await;
+            }
+            if !instance.finish().await {
+                tracing::warn!("Stage exit could not be confirmed");
+                self.instance = Some(instance);
             }
         }
-
-        if spawned_by_self {
-            self.spawned_by_self = false;
-            self.spawned_pid = None;
-        }
+        // Never unlink a shared path after waiting. It could already name
+        // a different service. The actual server owns its socket cleanup.
     }
 }

@@ -279,6 +279,14 @@ pub enum UiEvent {
     },
     OcrCaptureFinished(Result<OcrOutcome, String>),
     ColorPickFinished(Result<Option<(u8, u8, u8)>, String>),
+    /// A pre-decoded immutable frame. The permit bounds queued images until
+    /// the main thread has consumed the event or discarded its entire queue.
+    WallpaperPrepared {
+        image_path: PathBuf,
+        texture: gdk4::Texture,
+        credit: Arc<tokio::sync::OwnedSemaphorePermit>,
+        fallback_notice: Option<(String, String)>,
+    },
     WallpaperBackdropUpdated {
         image_path: Option<PathBuf>,
         external_active: bool,
@@ -300,7 +308,7 @@ pub enum UiEvent {
     /// A failed request must never displace a newer selection.
     WallpaperRequestFinished {
         request: u64,
-        success: bool,
+        result: niridesk_ipc::WallpaperResult,
     },
     WallpaperReloadDisplay,
     WallpaperDisplayUpdated(WallpaperDisplayPrefs),

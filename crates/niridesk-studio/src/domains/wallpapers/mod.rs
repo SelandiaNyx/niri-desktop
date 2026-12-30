@@ -22,6 +22,7 @@ mod helpers;
 mod output_policies;
 mod playlist_schedule;
 mod scene_controls;
+mod selection;
 mod shared;
 
 #[cfg(test)]

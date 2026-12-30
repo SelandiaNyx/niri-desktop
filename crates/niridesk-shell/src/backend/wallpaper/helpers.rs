@@ -37,18 +37,27 @@ pub(super) async fn sync_wp_controller_prefs_from_disk_if_changed(
     last_mtime: &mut Option<SystemTime>,
 ) {
     let disk_path = WallpaperStateFile::default_path();
-    if !file_mtime_if_changed(&disk_path, last_mtime).await {
-        return;
+    // Stage the timestamp locally. A failed parse must not make a broken
+    // preference file look current to a later explicit reload.
+    let mut candidate = *last_mtime;
+    if file_mtime_if_changed(&disk_path, &mut candidate).await && reload_from(ctrl, disk_path).await
+    {
+        *last_mtime = candidate;
     }
-    let Ok(fresh) = tokio::task::spawn_blocking(move || WallpaperStateFile::load_from(&disk_path))
-        .await
-        .unwrap_or_else(|_| {
-            Err(niridesk_sys::WallpaperError::Io(std::io::Error::other(
-                "join error",
-            )))
-        })
+}
+
+/// User requests must read a coherent snapshot even if an editor preserved
+/// the mtime. A missing file has documented defaults. Invalid JSON, unsafe
+/// paths and read errors leave the current display and selection untouched.
+pub(super) async fn reload_preferences(ctrl: &mut WallpaperBackendController) -> bool {
+    reload_from(ctrl, WallpaperStateFile::default_path()).await
+}
+
+async fn reload_from(ctrl: &mut WallpaperBackendController, disk_path: std::path::PathBuf) -> bool {
+    let Ok(Ok(fresh)) =
+        tokio::task::spawn_blocking(move || WallpaperStateFile::load_from(&disk_path)).await
     else {
-        return;
+        return false;
     };
     let st = ctrl.state_mut();
     st.roots = fresh.roots;
@@ -73,6 +82,7 @@ pub(super) async fn sync_wp_controller_prefs_from_disk_if_changed(
     } else {
         st.extra.remove("scene_properties");
     }
+    true
 }
 
 /// Fast, allocation-minimal in-memory lookup against a scanned [`WallpaperLibrarySnapshot`].
@@ -125,10 +135,7 @@ pub(super) fn resolve_wallpaper_item_from_disk(
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let kind = if matches!(
-            ext.as_str(),
-            "mp4" | "webm" | "mkv" | "mov" | "m4v" | "avi"
-        ) {
+        let kind = if matches!(ext.as_str(), "mp4" | "webm" | "mkv" | "mov" | "m4v" | "avi") {
             WallpaperKind::Video
         } else {
             WallpaperKind::Image
@@ -229,6 +236,23 @@ mod tests {
     use niridesk_sys::{WallpaperKind, WallpaperLibrarySnapshot, WallpaperStateFile};
 
     use super::{resolve_wallpaper_item_for_path, resolve_wallpaper_item_from_disk};
+
+    #[tokio::test]
+    async fn explicit_reload_rejects_corruption_and_reads_repaired_data_with_the_same_time() {
+        let dir = niridesk_sys::fs_safe::sockets::SocketWorkspace::new().unwrap();
+        let file = dir.path().join("wallpaper.json");
+        let mut ctrl = super::WallpaperBackendController::new(&file, WallpaperStateFile::default());
+        ctrl.state_mut().manual_paused = true;
+        fs::write(&file, b"{bad").unwrap();
+        let time = fs::metadata(&file).unwrap().modified().unwrap();
+        assert!(!super::reload_from(&mut ctrl, file.clone()).await);
+        assert!(ctrl.state().manual_paused);
+        assert_eq!(fs::read(&file).unwrap(), b"{bad");
+        fs::write(&file, br#"{"manual_paused":false}"#).unwrap();
+        fs::File::open(&file).unwrap().set_modified(time).unwrap();
+        assert!(super::reload_from(&mut ctrl, file).await);
+        assert!(!ctrl.state().manual_paused);
+    }
 
     #[test]
     fn accepted_video_publishes_preview_and_confirmed_media_separately() {

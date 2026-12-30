@@ -326,7 +326,7 @@ fn inspect_process_fd_cap_exact_256_257_sorting_dedup_and_sanitization() {
     }
 
     // Dedup sockets/files/devices, device_paths cap (16), deleted strip, case-insensitive anon_inodes, target char cap (512).
-    let net_dir = proc_root.join("net");
+    let net_dir = proc_root.join("300/net");
     let fd_dir_meta = proc_root.join("300").join("fd");
     fs::create_dir_all(&net_dir).unwrap();
     fs::create_dir_all(&fd_dir_meta).unwrap();
@@ -355,6 +355,7 @@ fn inspect_process_fd_cap_exact_256_257_sorting_dedup_and_sanitization() {
     assert!(matches!(&res_meta.fds, ProcessFdAccess::Available(_)));
     if let ProcessFdAccess::Available(b) = res_meta.fds {
         assert_eq!(b.scanned_total, 29);
+        assert!(b.truncated);
         assert!(b.entries.iter().all(|e| e.fd != 999));
         assert_eq!(b.sockets, 2);
         assert_eq!(b.resolved_sockets.len(), 1);

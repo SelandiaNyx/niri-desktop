@@ -97,7 +97,19 @@ fn gtk_retires_the_first_default_but_leaves_hidden_or_untracked_stage_alone() {
             bg.hidden = false;
             bg.image = Some("untracked.png".to_string());
         }
-        ctrl.apply_wallpaper(&item, None, None).await.unwrap();
+        let previous = ctrl.state().clone();
+        assert!(matches!(
+            ctrl.apply_wallpaper(&item, None, None).await,
+            Err(super::super::super::WallpaperError::RendererBusy)
+        ));
+        let png = dir.path().join("new.png");
+        fs::write(&png, b"test").unwrap();
+        let img = make_test_item("new", WallpaperKind::Image, &png, None);
+        assert!(matches!(
+            ctrl.apply_wallpaper(&img, None, None).await,
+            Err(super::super::super::WallpaperError::RendererBusy)
+        ));
+        assert_eq!(ctrl.state(), &previous);
         assert_eq!(
             server.backdrop.lock().unwrap().image.as_deref(),
             Some("untracked.png")
@@ -113,10 +125,11 @@ fn only_an_accepted_first_video_load_retires_the_default() {
     build_current_thread_rt().block_on(async {
         let dir = TempTestDir::new("video-default");
         let (mut ctrl, server) = full(&dir).await;
-        let video =
-            niridesk_wallpaperd::HeadlessDaemonHarness::start(dir.path().join("video.sock"))
-                .await
-                .unwrap();
+        let video = niridesk_wallpaperd::HeadlessDaemonHarness::start_managed(
+            dir.path().join("video.sock"),
+        )
+        .await
+        .unwrap();
         let path = dir.path().join("fixture.mp4");
         let item = make_test_item("fixture", WallpaperKind::Video, &path, None);
         let before = ctrl.state().clone();
@@ -145,10 +158,7 @@ fn rejected_video_without_a_preview_preserves_default_stage_image_gtk_and_live_m
     build_current_thread_rt().block_on(async {
         let dir = TempTestDir::new("rejected-video");
         let (mut ctrl, server) = full(&dir).await;
-        let video =
-            niridesk_wallpaperd::HeadlessDaemonHarness::start(dir.path().join("video.sock"))
-                .await
-                .unwrap();
+        let mut video = None;
 
         // A regular file can still be declined during the renderer load
         // (this control character is not valid on the wire).
@@ -158,6 +168,15 @@ fn rejected_video_without_a_preview_preserves_default_stage_image_gtk_and_live_m
         let state_file = dir.path().join("wallpaper.json");
 
         for source in ["default", "scene.png", "image.svg", "active.mp4"] {
+            if source == "active.mp4" {
+                video = Some(
+                    niridesk_wallpaperd::HeadlessDaemonHarness::start_managed(
+                        dir.path().join("video.sock"),
+                    )
+                    .await
+                    .unwrap(),
+                );
+            }
             if source != "default" {
                 let path = dir.path().join(source);
                 fs::write(&path, b"fixture").unwrap();
@@ -196,7 +215,56 @@ fn rejected_video_without_a_preview_preserves_default_stage_image_gtk_and_live_m
             assert_eq!(requests(), before);
         }
         ctrl.shutdown_on_exit().await;
-        video.stop().await;
+        video.unwrap().stop().await;
+        server.stop();
+    });
+}
+
+#[test]
+fn gtk_must_be_prepared_before_retirement_but_a_stage_image_gets_first_refusal() {
+    build_current_thread_rt().block_on(async {
+        let dir = TempTestDir::new("gtk-before-retire");
+        let (mut ctrl, server) = full(&dir).await;
+        let original = ctrl.state().clone();
+        let image = dir.path().join("fixture.svg");
+        fs::write(&image, b"broken").unwrap();
+        let item = make_test_item("broken", WallpaperKind::Image, &image, Some(image.clone()));
+        let result = ctrl
+            .apply_with_image_preparation(&item, None, None, None, async |path| {
+                assert_eq!(path, image);
+                Err(super::super::super::WallpaperError::RendererRejected)
+            })
+            .await;
+        assert!(matches!(
+            result,
+            Err(super::super::super::WallpaperError::RendererRejected)
+        ));
+        assert_eq!(ctrl.state(), &original);
+        assert!(!server.backdrop.lock().unwrap().hidden);
+        check_commands(&server, 0);
+
+        let supported = dir.path().join("native.webp");
+        fs::write(&supported, b"synthetic Stage image").unwrap();
+        let item = make_test_item(
+            "native",
+            WallpaperKind::Image,
+            &supported,
+            Some(supported.clone()),
+        );
+        let result = ctrl
+            .apply_with_image_preparation(&item, None, None, None, async |_| {
+                panic!("GTK must not gate a native Stage load")
+            })
+            .await;
+        assert!(matches!(
+            result,
+            Ok(WallpaperRenderAction::NativeStage { .. })
+        ));
+        assert_eq!(
+            server.backdrop.lock().unwrap().image.as_ref(),
+            supported.to_str().map(str::to_owned).as_ref()
+        );
+        ctrl.shutdown_on_exit().await;
         server.stop();
     });
 }

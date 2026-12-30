@@ -85,7 +85,6 @@ pub(super) struct GalleryUi {
     pub(super) tile_widgets: TileWidgetMap,
     pub(super) tile_pics: Rc<RefCell<Vec<gtk4::Picture>>>,
     pub(super) gallery_seq: Rc<Cell<u64>>,
-    pub(super) apply_busy: Rc<Cell<bool>>,
     pub(super) insp_pic_seq: Rc<Cell<u64>>,
 }
 
@@ -139,7 +138,7 @@ pub(in crate::domains::wallpapers) fn build_gallery_card(
         empty_gallery_box: gp.empty_box, empty_lbl: gp.empty_lbl, clear_filters_btn: gp.clear_filters_btn,
         load_more_btn: gp.load_more_btn, filtered_keys: Rc::new(RefCell::new(Vec::new())),
         tile_widgets: Rc::new(RefCell::new(HashMap::new())), tile_pics: Rc::new(RefCell::new(Vec::new())),
-        gallery_seq: Rc::new(Cell::new(0_u64)), apply_busy: Rc::new(Cell::new(false)), insp_pic_seq: Rc::new(Cell::new(0_u64)),
+        gallery_seq: Rc::new(Cell::new(0_u64)), insp_pic_seq: Rc::new(Cell::new(0_u64)),
     };
     let grid = wire_grid_and_inspector(&ui, runtime, coord, shared, loc);
     wire_import_and_filters(&ui, &grid, runtime, coord, shared, loc);

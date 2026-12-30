@@ -93,6 +93,7 @@ async fn saturated_queue_refuses_commands_but_preserves_control_and_shutdown() {
     let (reply_tx, _rx) = tokio::sync::oneshot::channel();
     tx.try_send(IncomingIpcCommand {
         request: IpcRequest::Status,
+        caller: None,
         reply_tx,
     })
     .unwrap();

@@ -61,7 +61,6 @@ pub(super) fn build_inspector_updater(
     let pl_btn_insp_w = ui.playlist_btn.downgrade();
     let pl_icon_insp_w = ui.playlist_icon.downgrade();
     let apply_btn_w = ui.apply_wp_btn.downgrade();
-    let apply_busy_ref = Rc::clone(&ui.apply_busy);
     let insp_status_w = ui.insp_status.downgrade();
     let last_insp_key: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
 
@@ -163,7 +162,7 @@ pub(super) fn build_inspector_updater(
         insp_pic.set_visible(true);
         insp_badges.set_visible(true);
         item_fit_dd_w.set_sensitive(true);
-        apply_btn.set_sensitive(!apply_busy_ref.get());
+        apply_btn.set_sensitive(true);
         fav_btn.set_sensitive(true);
         pl_btn_insp.set_sensitive(true);
 

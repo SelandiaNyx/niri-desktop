@@ -1,210 +1,235 @@
-//! Async `/proc/<pid>` detail and resource loader for the per-process manage popover.
-//!
-//! - **Owns**: `build_reload_detail_fn`, dispatching `inspect_process_detail` and
-//!   `inspect_process_resources` on Tokio's blocking pool via `DomainCoordinator::spawn_scoped`
-//!   and updating detail labels and preset pill active states on completion.
-//! - **Does NOT own**: Disk I/O / FD / socket widget population (`resources_ui`), pure
-//!   formatters (`formatters`), or mutating process actions (`popover_actions`).
-//! - **Safety**: Guards completion callbacks with `root.downgrade()` so destroyed popovers
-//!   never receive stale updates; keeps GTK main thread free of synchronous `/proc` I/O.
+//! Dispatch on-demand process inspection only while the popover is mapped.
+//! Retire old generations before changing visible labels. Exactly one worker
+//! can run per popover, and a burst of refreshes queues one final read.
+//! Process identity checks and all procfs reads live on the blocking pool.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{
-    ProcessDetailInfo, ProcessFdAccess, ProcessIoAccess, ProcessResourceInspection,
-    inspect_process_detail, inspect_process_resources, parse_linux_cpulist,
-};
+use niridesk_sys::process_ctrl::{ProcessInspection, ProcessObservation, TargetError};
 
-use super::formatters::format_nice_value;
+use super::PopoverInspectWidgets;
 use super::resources_ui::{ResourceTargets, apply_process_resources};
-use super::{AffinityPresetButtons, PopoverInspectWidgets};
-use crate::domains::{BadgeKind, set_badge_state, set_pill_active};
-use crate::i18n_helpers::format_bytes_compact;
+use crate::domains::{BadgeKind, DomainCoordinator, set_badge_state};
+use crate::runtime::StudioRuntime;
+use details::DetailTargets;
 
-struct DetailTargets {
-    detail_badge: gtk4::Label,
-    sub_lbl: gtk4::Label,
-    pid_val: gtk4::Label,
-    ppid_val: gtk4::Label,
-    threads_val: gtk4::Label,
-    nice_val: gtk4::Label,
-    state_val: gtk4::Label,
-    rss_val: gtk4::Label,
-    cpus_val: gtk4::Label,
-    cgroup_val: gtk4::Label,
-    prio_btns: Rc<RefCell<Vec<(i32, gtk4::Button)>>>,
-    aff_btns: AffinityPresetButtons,
-    pause_btn: gtk4::Button,
-    resume_btn: gtk4::Button,
+mod details;
+#[cfg(test)]
+mod tests;
+
+#[derive(Default)]
+struct Requests {
+    busy: Cell<bool>,
+    pending: Cell<bool>,
+    serial: Cell<u64>,
 }
 
-fn apply_process_detail(
-    targets: &DetailTargets,
-    res: Result<ProcessDetailInfo, String>,
+enum Completion {
+    Apply,
+    Retry,
+    Ignore,
+}
+
+impl Requests {
+    fn retire(&self) {
+        self.serial.set(self.serial.get().wrapping_add(1));
+        self.pending.set(false);
+        // A started read still occupies the lane across a quick hide/show.
+    }
+
+    fn begin(&self) -> Option<u64> {
+        self.retire();
+        if self.busy.replace(true) {
+            self.pending.set(true);
+            None
+        } else {
+            Some(self.serial.get())
+        }
+    }
+
+    fn finish(&self, serial: u64) -> Completion {
+        self.busy.set(false);
+        if self.pending.replace(false) {
+            Completion::Retry
+        } else if self.serial.get() == serial {
+            Completion::Apply
+        } else {
+            Completion::Ignore
+        }
+    }
+}
+
+struct Loader {
+    rt: StudioRuntime,
+    coord: DomainCoordinator,
+    generation: u64,
+    root: gtk4::glib::WeakRef<gtk4::Box>,
+    detail: DetailTargets,
+    resources: ResourceTargets,
+    observation: Option<ProcessObservation>,
     loc: UiLocale,
-) {
-    match res {
-        Ok(info) => {
-            let is_stopped = info.state.trim_start().starts_with(['T', 't']);
-            if is_stopped {
-                set_badge_state(
-                    &targets.detail_badge,
-                    BadgeKind::Warn,
-                    tr(loc, "已暂停", "Paused"),
-                );
-            } else {
-                set_badge_state(
-                    &targets.detail_badge,
-                    BadgeKind::Ok,
-                    tr(loc, "运行中", "Active"),
-                );
-            }
-            set_pill_active(&targets.pause_btn, is_stopped);
-            set_pill_active(&targets.resume_btn, false);
+    requests: Requests,
+    permit: RefCell<Option<Arc<()>>>,
+}
 
-            if let Some(ref exe) = info.exe_path
-                && !exe.trim().is_empty()
-            {
-                targets.sub_lbl.set_text(exe);
-                targets.sub_lbl.set_tooltip_text(Some(exe));
-            }
+impl Loader {
+    fn visible(&self) -> bool {
+        self.coord.generation() == self.generation
+            && self.root.upgrade().is_some_and(|root| root.is_mapped())
+            && !self.rt.gallery
+            && !self.rt.read_only_mode
+    }
 
-            targets.pid_val.set_text(&info.pid.to_string());
-            targets.ppid_val.set_text(&info.ppid.to_string());
-            targets.threads_val.set_text(&info.threads.to_string());
-            targets.nice_val.set_text(&format_nice_value(info.nice));
-            targets.state_val.set_text(&info.state);
-            targets
-                .rss_val
-                .set_text(&format_bytes_compact(info.vm_rss_kib.saturating_mul(1024)));
-
-            let cpus_txt = if info.cpus_allowed_list.is_empty() {
-                "—"
-            } else {
-                &info.cpus_allowed_list
-            };
-            targets.cpus_val.set_text(cpus_txt);
-            targets.cpus_val.set_tooltip_text(Some(cpus_txt));
-
-            let cg_txt = if info.cgroup_path.is_empty() {
-                "—"
-            } else {
-                &info.cgroup_path
-            };
-            targets.cgroup_val.set_text(cg_txt);
-            targets.cgroup_val.set_tooltip_text(Some(cg_txt));
-
-            for (preset_nice, b) in targets.prio_btns.borrow().iter() {
-                set_pill_active(b, *preset_nice == info.nice);
-            }
-            let cur_cpus = parse_linux_cpulist(&info.cpus_allowed_list);
-            for (_, preset_cpus, b) in targets.aff_btns.borrow().iter() {
-                set_pill_active(b, !cur_cpus.is_empty() && cur_cpus == *preset_cpus);
-            }
+    fn reset(&self, text: &str) {
+        self.permit.take();
+        self.detail.clear();
+        self.resources.clear();
+        for label in [&self.detail.detail_badge, &self.resources.io_fd_badge] {
+            set_badge_state(label, BadgeKind::Neutral, text);
         }
-        Err(err) => {
-            set_badge_state(
-                &targets.detail_badge,
-                BadgeKind::Err,
-                tr(loc, "不可用", "Unavailable"),
-            );
-            targets.state_val.set_text(&err);
+    }
+
+    fn retire(&self) {
+        self.requests.retire();
+        self.reset("—");
+    }
+
+    fn request(self: &Rc<Self>) {
+        if !self.visible() {
+            return;
         }
+        let loc = self.loc;
+        let Some(observation) = self.observation else {
+            self.unavailable(tr(
+                loc,
+                "无法核验进程，请刷新列表。",
+                "Cannot identify this process. Refresh the list.",
+            ));
+            return;
+        };
+        let serial = self.requests.begin();
+        // Revoke queued work immediately. For an in-progress read, discard
+        // the entire response before dispatching the one latest request.
+        if serial.is_some() || self.permit.borrow().is_some() {
+            self.reset(tr(loc, "读取中…", "Loading…"));
+        }
+        let Some(serial) = serial else {
+            return;
+        };
+        let permit = Arc::new(());
+        let active = Arc::downgrade(&permit);
+        self.permit.replace(Some(permit));
+        let weak = Rc::downgrade(self);
+        self.coord.spawn_scoped(
+            &self.rt,
+            crate::domains::process_actions::process_job(loc, move || {
+                if active.strong_count() == 0 {
+                    return Err(TargetError::Changed);
+                }
+                observation.inspect()
+            }),
+            move |result| {
+                if let Some(loader) = weak.upgrade() {
+                    loader.finish(serial, result);
+                }
+            },
+        );
+    }
+
+    fn finish(self: &Rc<Self>, serial: u64, result: Result<ProcessInspection, String>) {
+        self.permit.take();
+        let completion = self.requests.finish(serial);
+        if !self.visible() {
+            return;
+        }
+        match completion {
+            Completion::Retry => self.request(),
+            Completion::Ignore => (),
+            Completion::Apply => match result {
+                Ok(info) => {
+                    self.detail.apply(&info, self.loc);
+                    apply_process_resources(&self.resources, &info.resources, self.loc);
+                }
+                Err(err) => self.unavailable(&err),
+            },
+        }
+    }
+
+    fn unavailable(&self, error: &str) {
+        self.reset(tr(self.loc, "不可用", "Unavailable"));
+        set_badge_state(
+            &self.detail.detail_badge,
+            BadgeKind::Err,
+            tr(self.loc, "不可用", "Unavailable"),
+        );
+        self.detail.state_val.set_text(error);
+        self.detail.state_val.set_tooltip_text(Some(error));
     }
 }
 
 pub(in crate::domains::performance_gaming::task_manager) fn build_reload_detail_fn(
     w: PopoverInspectWidgets<'_>,
 ) -> Rc<dyn Fn()> {
-    let rt_c = w.rt.clone();
-    let coord_c = w.coord.clone();
-    let root_w = w.root.downgrade();
-    let detail_seed = Rc::new(DetailTargets {
-        detail_badge: w.detail_badge.clone(),
-        sub_lbl: w.sub_lbl.clone(),
-        pid_val: w.pid_val.clone(),
-        ppid_val: w.ppid_val.clone(),
-        threads_val: w.threads_val.clone(),
-        nice_val: w.nice_val.clone(),
-        state_val: w.state_val.clone(),
-        rss_val: w.rss_val.clone(),
-        cpus_val: w.cpus_val.clone(),
-        cgroup_val: w.cgroup_val.clone(),
-        prio_btns: Rc::clone(w.prio_btns),
-        aff_btns: Rc::clone(w.aff_btns),
-        pause_btn: w.pause_btn.clone(),
-        resume_btn: w.resume_btn.clone(),
+    let loader = Rc::new(Loader {
+        rt: w.rt.clone(),
+        coord: w.coord.clone(),
+        generation: w.coord.generation(),
+        root: w.root.downgrade(),
+        loc: w.loc,
+        observation: w.observation.filter(|o| o.pid() == w.target_pid),
+        requests: Requests::default(),
+        permit: RefCell::default(),
+        detail: DetailTargets {
+            detail_badge: w.detail_badge.clone(),
+            sub_lbl: w.sub_lbl.clone(),
+            pid_val: w.pid_val.clone(),
+            ppid_val: w.ppid_val.clone(),
+            threads_val: w.threads_val.clone(),
+            nice_val: w.nice_val.clone(),
+            state_val: w.state_val.clone(),
+            rss_val: w.rss_val.clone(),
+            cpus_val: w.cpus_val.clone(),
+            cgroup_val: w.cgroup_val.clone(),
+            prio_btns: Rc::clone(w.prio_btns),
+            aff_btns: Rc::clone(w.aff_btns),
+            pause_btn: w.pause_btn.clone(),
+            resume_btn: w.resume_btn.clone(),
+        },
+        resources: ResourceTargets {
+            io_fd_badge: w.io_fd_badge.clone(),
+            disk_io_val: w.disk_io_val.clone(),
+            char_io_val: w.char_io_val.clone(),
+            fd_flow: w.fd_flow.clone(),
+            dev_paths_lbl: w.dev_paths_lbl.clone(),
+            io_fd_note_lbl: w.io_fd_note_lbl.clone(),
+            sock_badge: w.sock_badge.clone(),
+            sock_list_box: w.sock_list_box.clone(),
+        },
     });
-    let resource_seed = Rc::new(ResourceTargets {
-        io_fd_badge: w.io_fd_badge.clone(),
-        disk_io_val: w.disk_io_val.clone(),
-        char_io_val: w.char_io_val.clone(),
-        fd_flow: w.fd_flow.clone(),
-        dev_paths_lbl: w.dev_paths_lbl.clone(),
-        io_fd_note_lbl: w.io_fd_note_lbl.clone(),
-        sock_badge: w.sock_badge.clone(),
-        sock_list_box: w.sock_list_box.clone(),
+    // The refresh button owns the reload closure. Neither GTK signals
+    // nor the worker keep a closed popover or its process data alive.
+    let weak = Rc::downgrade(&loader);
+    w.root.connect_map(move |_| {
+        if let Some(loader) = weak.upgrade() {
+            loader.request();
+        }
     });
-    let target_pid = w.target_pid;
-    let target = w.target;
-    let generation = Rc::new(std::cell::Cell::new(0_u64));
-    let loc = w.loc;
-
-    Rc::new(move || {
-        let serial = generation.get().wrapping_add(1);
-        generation.set(serial);
-        let latest = Rc::clone(&generation);
-        set_badge_state(
-            &detail_seed.detail_badge,
-            BadgeKind::Neutral,
-            tr(loc, "读取中…", "Loading..."),
-        );
-        set_badge_state(
-            &resource_seed.io_fd_badge,
-            BadgeKind::Neutral,
-            tr(loc, "读取中…", "Loading..."),
-        );
-        let root_chk = root_w.clone();
-        let detail_fin = Rc::clone(&detail_seed);
-        let resource_fin = Rc::clone(&resource_seed);
-
-        coord_c.spawn_scoped(
-            &rt_c,
-            crate::domains::process_actions::process_job(loc, move || {
-                if let Some(t) = target { t.verify()?; }
-                let detail = inspect_process_detail(target_pid).map_err(|_| {
-                    tr(loc, "无法读取进程详情。", "Cannot read process details.").to_owned()
-                });
-                let resources = inspect_process_resources(target_pid);
-                if let Some(t) = target { t.verify()?; }
-                Ok((detail, resources))
-            }),
-            move |joined: Result<
-                (Result<ProcessDetailInfo, String>, ProcessResourceInspection),
-                String,
-            >| {
-                if latest.get() != serial || root_chk.upgrade().is_none() {
-                    return;
-                }
-                let (res, resources) = match joined {
-                    Ok(pair) => pair,
-                    Err(err) => (
-                        Err(err),
-                        ProcessResourceInspection {
-                            pid: target_pid,
-                            io: ProcessIoAccess::NotFound,
-                            fds: ProcessFdAccess::NotFound,
-                        },
-                    ),
-                };
-
-                apply_process_detail(&detail_fin, res, loc);
-                apply_process_resources(&resource_fin, &resources, loc);
-            },
-        );
-    })
+    let weak = Rc::downgrade(&loader);
+    w.root.connect_unmap(move |_| {
+        if let Some(loader) = weak.upgrade() {
+            loader.retire();
+        }
+    });
+    let weak = Rc::downgrade(&loader);
+    w.root.connect_destroy(move |_| {
+        if let Some(loader) = weak.upgrade() {
+            loader.retire();
+        }
+    });
+    Rc::new(move || loader.request())
 }

@@ -36,6 +36,17 @@ impl WallpaperSurface {
         self.announce_request.take()
     }
 
+    /// Local preview sessions have no backend image worker. Serialize
+    /// their decodes separately without queueing one full image per click.
+    pub(crate) fn preview_budget(&self) -> std::sync::Arc<tokio::sync::Semaphore> {
+        std::sync::Arc::clone(&self.preview_budget)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn request_pending(&self) -> bool {
+        self.announce_request.is_some()
+    }
+
     pub(crate) fn media_active(&self) -> bool {
         self.owner == BackdropOwner::Media
     }
@@ -52,6 +63,7 @@ impl WallpaperSurface {
 
     pub(crate) fn set_renderer_active(&mut self, active: bool) {
         self.owner = if active {
+            self.cancel_pending_map();
             BackdropOwner::Media
         } else {
             BackdropOwner::Gtk
@@ -88,6 +100,6 @@ impl WallpaperSurface {
         // for an idle frame. Restore pixels before mapping the window.
         self.apply_wallpaper(None, theme, false);
         self.window.set_opacity(1.0);
-        self.window.set_visible(true);
+        self.show_outputs();
     }
 }

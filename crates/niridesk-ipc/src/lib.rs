@@ -3,6 +3,7 @@
 
 pub mod framing;
 pub mod nested;
+pub mod renderer;
 use niridesk_fs::real_uid as current_uid;
 
 /// Shell wire types and compatibility exports for default local socket paths.
@@ -20,6 +21,8 @@ pub mod stage {
 }
 pub mod transport;
 pub mod wallpaper;
+mod wallpaper_result;
+pub use wallpaper_result::WallpaperResult;
 
 pub use framing::{
     FRAME_HEADER_LEN, FRAME_MAGIC, IpcError, MAX_FRAME_BYTES, WireCodec, decode_frame_from_slice,

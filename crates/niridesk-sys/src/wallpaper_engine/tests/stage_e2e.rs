@@ -244,6 +244,7 @@ fn stage_load_color_field_prefs_adjacent_theme_svg_fallback_and_shutdown() {
 
         let mut ctrl = WallpaperBackendController::new(&state_path, WallpaperStateFile::default());
         ctrl.set_stage_socket_path(&sock);
+        ctrl.set_wallpaperd_socket_path(dir.path().join("inactive.sock"));
         ctrl.set_stage_binary_override(Some(None));
         let color_notify = ctrl.stage_color_field_notifier();
 
@@ -334,19 +335,21 @@ fn stage_load_color_field_prefs_adjacent_theme_svg_fallback_and_shutdown() {
             .unwrap();
         assert!(matches!(jpg_act, WallpaperRenderAction::NativeStage { .. }));
 
-        // Exotic `.svg` falls back cleanly to `NativeGtkCrossfade` and stops stage.
-        let svg_act = ctrl
-            .apply_wallpaper_for_output(&svg_item, Some("OUT-1"), Some((1920, 1080)), None)
-            .await
-            .unwrap();
-        assert_eq!(
-            svg_act,
-            WallpaperRenderAction::NativeGtkCrossfade { image_path: svg }
-        );
-        assert!(!ctrl.is_using_stage());
+        // A manually attached wallpaper-only server cannot be shut down
+        // to make room for GTK. Keep displaying its last accepted image.
+        let old = ctrl.state().clone();
+        assert!(matches!(
+            ctrl.apply_wallpaper_for_output(&svg_item, Some("OUT-1"), Some((1920, 1080)), None)
+                .await,
+            Err(super::super::WallpaperError::RendererBusy)
+        ));
+        assert_eq!(ctrl.state(), &old);
+        assert!(ctrl.is_using_stage());
+        ctrl.shutdown_on_exit().await;
+        assert!(!srv.requests().contains(&StageRequest::Shutdown));
         srv.stop();
 
-        // Ownership-aware shutdown: self-spawned daemon receives Shutdown and socket unlinks.
+        // A second manually attached server has independent ownership.
         let owned_sock = dir.path().join("owned-stage.sock");
         let owned_srv = MockStageServer::start(&owned_sock, false).await;
         ctrl.set_stage_socket_path(&owned_sock);
@@ -354,21 +357,11 @@ fn stage_load_color_field_prefs_adjacent_theme_svg_fallback_and_shutdown() {
             .apply_wallpaper_for_output(&png_item, Some("OUT-1"), Some((1920, 1080)), None)
             .await
             .unwrap();
-        ctrl.stage.spawned_by_self = true;
-        ctrl.stage.spawned_pid = None;
         ctrl.shutdown_on_exit().await;
         assert!(!ctrl.is_using_stage());
         assert!(!ctrl.stage_spawned_by_self());
-        for _ in 0..30 {
-            if !owned_sock.exists() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-        assert!(
-            !owned_sock.exists(),
-            "self-spawned niridesk-stage shutdown must unlink socket cleanly"
-        );
+        assert!(owned_sock.exists());
+        assert!(!owned_srv.requests().contains(&StageRequest::Shutdown));
         owned_srv.stop();
 
         // When binary override is `None` and socket does not exist, falls back cleanly to GTK4.
@@ -407,6 +400,7 @@ fn stage_full_role_keeps_rail_alive_across_clear_wallpaper_and_routes_rail_event
         let srv = MockStageServer::start_with_role(&sock, StageRole::Full, false).await;
         let mut ctrl = WallpaperBackendController::new(&state_path, WallpaperStateFile::default());
         ctrl.set_stage_socket_path(&sock);
+        ctrl.set_wallpaperd_socket_path(dir.path().join("inactive.sock"));
         ctrl.set_stage_binary_override(Some(None));
         ctrl.set_stage_desired_role(StageRole::Full);
         let rail_notify = ctrl.stage_rail_event_notifier();
@@ -531,11 +525,15 @@ fn stage_full_role_keeps_rail_alive_across_clear_wallpaper_and_routes_rail_event
                 .any(|r| matches!(r, StageRequest::SetWindowAdjacent { adjacent: true }))
         );
 
-        // Shell exit still tears down Stage cleanly.
-        ctrl.stage.spawned_by_self = true;
-        ctrl.stage.spawned_pid = None;
+        // Generic rail requests never acquire lifecycle authority.
+        assert!(
+            ctrl.send_stage_request(&StageRequest::Shutdown)
+                .await
+                .is_err()
+        );
         ctrl.shutdown_on_exit().await;
         assert!(!ctrl.is_stage_rail_active());
+        assert!(!srv.requests().contains(&StageRequest::Shutdown));
         srv.stop();
     });
 }

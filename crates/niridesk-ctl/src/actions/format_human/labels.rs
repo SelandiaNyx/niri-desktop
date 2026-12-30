@@ -79,6 +79,11 @@ pub(super) fn device_result(raw: &str, locale: UiLocale) -> Option<&'static str>
             "预览模式，未应用",
             "Preview only. No changes applied.",
         ),
+        "wallpaper_display_accepted" => tr(
+            locale,
+            "已接收壁纸显示设置",
+            "Wallpaper display settings accepted",
+        ),
         "wallpaper_accepted" => tr(locale, "已接收壁纸选择", "Wallpaper selection accepted"),
         "brightness_change_queued" => tr(
             locale,
@@ -118,6 +123,21 @@ fn device_failure(raw: &str, locale: UiLocale) -> Option<&'static str> {
             locale,
             "无法安全读写性能偏好",
             "Performance preferences could not be accessed safely",
+        ),
+        "wallpaper_empty" => tr(
+            locale,
+            "暂无可轮换的壁纸",
+            "No wallpapers available for rotation",
+        ),
+        "wallpaper_blocked" => tr(
+            locale,
+            "其他服务可能正在管理背景",
+            "Another service may be managing the background",
+        ),
+        "wallpaper_preferences" => tr(
+            locale,
+            "无法安全读取壁纸偏好",
+            "Could not read wallpaper preferences safely",
         ),
         "wallpaper_rejected" => tr(
             locale,

@@ -132,9 +132,8 @@ impl WaylandOutputState {
         }
     }
 
-    /// Tear down mpv render context -> mpv handle -> GL/EGL surface -> Wayland proxies in safe order.
-    pub(super) fn teardown(&mut self, egl: &mut EglState) {
-        if let Some(mut mpv) = self.mpv.take() {
+    pub(super) fn release_player(&self, player: Option<MpvPlayer>, egl: &mut EglState) {
+        if let Some(mut mpv) = player {
             if let Some(ref rend) = self.renderer
                 // SAFETY: `rend.egl_surface()` is a valid live `EGLSurface` owned by `self`.
                 && unsafe { egl.make_current(rend.egl_surface()) }.is_ok()
@@ -144,6 +143,12 @@ impl WaylandOutputState {
             }
             drop(mpv);
         }
+    }
+
+    /// Tear down mpv render context -> mpv handle -> GL/EGL surface -> Wayland proxies in safe order.
+    pub(super) fn teardown(&mut self, egl: &mut EglState) {
+        let mpv = self.mpv.take();
+        self.release_player(mpv, egl);
         if let Some(mut rend) = self.renderer.take() {
             rend.destroy(egl);
         }
@@ -405,7 +410,7 @@ impl Dispatch<ZwlrLayerSurfaceV1, u32> for DaemonApp {
 impl Dispatch<wl_callback::WlCallback, u32> for DaemonApp {
     fn event(
         state: &mut Self,
-        _proxy: &wl_callback::WlCallback,
+        proxy: &wl_callback::WlCallback,
         event: wl_callback::Event,
         global_name: &u32,
         _conn: &Connection,
@@ -413,9 +418,13 @@ impl Dispatch<wl_callback::WlCallback, u32> for DaemonApp {
     ) {
         if let wl_callback::Event::Done { .. } = event
             && let Some(out) = state.outputs.get_mut(global_name)
+            && out.frame_callback.as_ref() == Some(proxy)
         {
+            // A Done queued before a rollback cannot acknowledge the next
+            // load. Only the callback attached to this swap is eligible.
             out.frame_callback = None;
             out.frame_ready = true;
+            state.note_frame(*global_name);
         }
     }
 }

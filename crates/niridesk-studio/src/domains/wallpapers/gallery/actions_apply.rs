@@ -7,10 +7,10 @@ use std::time::Duration;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
-use niridesk_ipc::{DaemonRequest, DaemonResponse, IpcClient, UiLocale};
+use niridesk_ipc::{DaemonRequest, IpcClient, UiLocale};
 use niridesk_sys::{WallpaperFitMode, WallpaperKind};
 
-use super::super::WallpaperDomainShared;
+use super::super::{WallpaperDomainShared, selection};
 use super::card_shell::GalleryUi;
 use super::grid_inspector::GridHandles;
 use super::tile_widget::{FilterChip, sync_favorite_button, sync_playlist_button};
@@ -38,8 +38,6 @@ pub(super) fn wire_apply_and_cycle(
     let insp_status = ui.insp_status.clone();
     let filtered_keys = ui.filtered_keys.clone();
     let tile_widgets = ui.tile_widgets.clone();
-    let apply_busy = ui.apply_busy.clone();
-    let backends = shared.backends;
     let rebuild_gallery = Rc::clone(&grid.rebuild_gallery);
     let update_inspector = Rc::clone(&grid.update_inspector);
     // Wire Per-Wallpaper Alignment Override DropDown in Inspector
@@ -194,10 +192,8 @@ pub(super) fn wire_apply_and_cycle(
         let rt = runtime.clone();
         let sh = shared.clone();
         let fk_ref = Rc::clone(&filtered_keys);
-        let apply_busy_ref = Rc::clone(&apply_busy);
         let status_lbl = insp_status.clone();
         let coord_c = coord.clone();
-        let tw_apply = Rc::clone(&tile_widgets);
 
         apply_wp_btn.connect_clicked(move |btn| {
             let item_opt = {
@@ -227,113 +223,16 @@ pub(super) fn wire_apply_and_cycle(
                 return;
             }
 
-            apply_busy_ref.set(true);
-            btn.set_sensitive(false);
-            let ipc_path = item.canonical_key.clone();
-            let applied_key_done = item.canonical_key.clone();
-            let kind = item.kind;
-            let sock = rt.socket_path.clone();
-            let ctrl = Arc::clone(&rt.wallpaper_ctrl);
-            let status_done = status_lbl.clone();
-            let btn_done = btn.clone();
-            let busy_done = Rc::clone(&apply_busy_ref);
-            let coord_done = coord_c.clone();
-            let sh_done = sh.clone();
-            let tw_done = Rc::clone(&tw_apply);
-            let preview_fallback = item
-                .effective_preview_image()
-                .map(|p| p.display().to_string());
-
-            rt.spawn_on_main(
-                async move {
-                    let resp = tokio::time::timeout(
-                        Duration::from_millis(1200),
-                        IpcClient::send_oneshot(
-                            &sock,
-                            DaemonRequest::WallpaperSet {
-                                path: ipc_path.clone(),
-                            },
-                        ),
-                    )
-                    .await
-                    .ok()
-                    .and_then(Result::ok);
-                    let sel_entry = niridesk_sys::WallpaperSelectionEntry {
-                        path: ipc_path.clone(),
-                        mode: if kind == WallpaperKind::Image {
-                            "preview".to_string()
-                        } else {
-                            "live".to_string()
-                        },
-                        fallback: preview_fallback,
-                    };
-                    if resp.is_none() {
-                        let mut guard = ctrl.lock().await;
-                        guard.state_mut().selection = Some(sel_entry.clone());
-                        if let Err(err) = guard.save_state() {
-                            tracing::warn!(%err, "failed saving fallback wallpaper selection");
-                        }
-                    }
-                    (resp, sel_entry)
+            selection::choose(
+                &rt,
+                &coord_c,
+                &sh,
+                btn,
+                Some(&status_lbl),
+                DaemonRequest::WallpaperSet {
+                    path: item.canonical_key,
                 },
-                move |(resp, sel_entry)| {
-                    busy_done.set(false);
-                    btn_done.set_sensitive(true);
-                    let is_err = matches!(resp, Some(DaemonResponse::Error { .. }));
-                    if !is_err {
-                        *sh_done.active_applied_key.borrow_mut() = Some(applied_key_done.clone());
-                        sh_done.wp_state.borrow_mut().selection = Some(sel_entry);
-                        for (k, (tile_b, _, badge_lbl)) in tw_done.borrow().iter() {
-                            let is_cur = k == &applied_key_done;
-                            badge_lbl.set_visible(is_cur);
-                            if is_cur {
-                                tile_b.add_css_class("active");
-                            } else {
-                                tile_b.remove_css_class("active");
-                            }
-                        }
-                        sh_done.trigger_outputs_refresh();
-                    }
-                    let msg: String = match (resp, kind) {
-                        (Some(DaemonResponse::Ack { .. }), WallpaperKind::Image) => tr(
-                            loc,
-                            "已应用高清静态壁纸。",
-                            "Static wallpaper applied.",
-                        )
-                        .to_string(),
-                        (Some(DaemonResponse::Ack { .. }), WallpaperKind::Video) => {
-                            if backends.niridesk_wallpaperd {
-                                tr(
-                                    loc,
-                                    "已交由 niridesk-wallpaperd 硬件加速播放视频壁纸。",
-                                    "Video wallpaper started via niridesk-wallpaperd GPU daemon.",
-                                )
-                            } else {
-                                tr(
-                                    loc,
-                                    "已交由桌面守护进程播放视频壁纸。",
-                                    "Video wallpaper started via shell daemon.",
-                                )
-                            }
-                            .to_string()
-                        }
-                        (Some(DaemonResponse::Ack { .. }), _) => tr(
-                            loc,
-                            "已应用该创意工坊场景的高清静态预览图。",
-                            "Applied static preview fallback for this Workshop scene.",
-                        )
-                        .to_string(),
-                        (Some(DaemonResponse::Error { message, .. }), _) => message,
-                        _ => tr(
-                            loc,
-                            "已保存壁纸选择，将在守护进程启动后生效。",
-                            "Selection saved; will activate once shell daemon starts.",
-                        )
-                        .to_string(),
-                    };
-                    status_done.set_text(&msg);
-                    coord_done.toast(&msg);
-                },
+                loc,
             );
         });
     }
@@ -342,6 +241,7 @@ pub(super) fn wire_apply_and_cycle(
     {
         let rt = runtime.clone();
         let status_lbl = insp_status;
+        let sh = shared.clone();
         let coord_c = coord.clone();
         cycle_btn.connect_clicked(move |btn| {
             if rt.read_only_mode {
@@ -354,39 +254,14 @@ pub(super) fn wire_apply_and_cycle(
                 coord_c.toast(msg);
                 return;
             }
-            btn.set_sensitive(false);
-            let sock = rt.socket_path.clone();
-            let btn_done = btn.clone();
-            let status_done = status_lbl.clone();
-            let coord_done = coord_c.clone();
-            rt.spawn_on_main(
-                async move {
-                    tokio::time::timeout(
-                        Duration::from_millis(1200),
-                        IpcClient::send_oneshot(&sock, DaemonRequest::WallpaperCycle),
-                    )
-                    .await
-                    .map_err(|_| {
-                        tr(loc, "桌面守护进程响应超时。", "Shell daemon timed out.").to_string()
-                    })
-                    .and_then(|r| r.map_err(|e| e.to_string()))
-                },
-                move |res| {
-                    btn_done.set_sensitive(true);
-                    let msg = match res {
-                        Ok(DaemonResponse::Error { message, .. }) => message,
-                        Ok(_) => {
-                            tr(loc, "已切换至下一张壁纸。", "Switched to next wallpaper.")
-                                .to_string()
-                        }
-                        Err(err) => match loc {
-                            UiLocale::ZhCn => format!("切换壁纸失败：{err}"),
-                            UiLocale::EnUs => format!("Failed to cycle wallpaper: {err}"),
-                        },
-                    };
-                    status_done.set_text(&msg);
-                    coord_done.toast(&msg);
-                },
+            selection::choose(
+                &rt,
+                &coord_c,
+                &sh,
+                btn,
+                Some(&status_lbl),
+                DaemonRequest::WallpaperCycle,
+                loc,
             );
         });
     }

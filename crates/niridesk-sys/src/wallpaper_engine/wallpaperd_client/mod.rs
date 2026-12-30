@@ -15,11 +15,12 @@
 //!   (`state/`), or top-level smart-pause/mute/playlist coordination (`controller/`).
 //! - **Fault-isolation & safety boundaries**:
 //!   - Never sends `SIGSTOP` to `niridesk-wallpaperd` (`SetPaused` performs clean 0% GPU/CPU freeze).
-//!   - Always subscribes BEFORE sending `Load` so fast `VideoEof`/`MediaLoaded` events cannot race past.
-//!   - Only terminates/unlinks `niridesk-wallpaperd` on shell exit when `spawned_by_self` is `true`
-//!     (externally managed daemons stay alive across shell restarts).
+//!   - Subscribe during preparation, before playback or EOF notifications.
+//!   - A manual daemon is never adopted. A managed one requires a pinned
+//!     process, matching ownership and exact generation for each mutation.
 
 mod lifecycle;
+mod managed;
 mod sanitize;
 mod session;
 mod subscriber;

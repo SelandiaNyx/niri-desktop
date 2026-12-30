@@ -25,11 +25,11 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use super::WallpaperError;
 use super::policies::PlaylistScheduler;
 use super::stage_client::StageSession;
 use super::state::{WallpaperSelectionEntry, WallpaperStateFile};
 use super::wallpaperd_client::WallpaperdSession;
-use super::{WallpaperError, reap_stale_managed_renderer_pid};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WallpaperRenderAction {
@@ -155,13 +155,6 @@ impl WallpaperBackendController {
     /// even when `engine.auto_mute` is false (e.g., `PerfMode::Gaming` with `gaming_mute_wallpaper`).
     pub(crate) fn effective_muted_for_live_display(&self) -> bool {
         self.state.audio.muted || self.smart_auto_muted
-    }
-
-    /// Reap any stale managed `niridesk-stage` or `niridesk-wallpaperd` process left behind
-    /// by a previous crashed shell instance (verified via `/proc/<pid>/cmdline`).
-    pub fn reap_stale_managed_renderer() {
-        super::stage_client::reap_stale_stage_pid();
-        reap_stale_managed_renderer_pid();
     }
 
     /// Zero-AUR native backend policy: never directs users to install external AUR packages.

@@ -329,6 +329,7 @@ pub(in crate::domains::performance_gaming) fn build_process_row_widget(
             )
         }));
         let proc_owned = proc.clone();
+        let observation = ctx.observations.get(&proc.pid).copied();
         let icon_owned = icon_spec.map(ToOwned::to_owned);
         let title_owned = title_text;
         let topo_c = Rc::clone(ctx.cpu_topo);
@@ -344,6 +345,7 @@ pub(in crate::domains::performance_gaming) fn build_process_row_widget(
             let pop = build_process_manage_popover(
                 mb,
                 &proc_owned,
+                observation,
                 icon_owned.as_deref(),
                 &title_owned,
                 is_user_controllable,

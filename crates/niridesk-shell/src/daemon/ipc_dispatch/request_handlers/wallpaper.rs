@@ -6,28 +6,12 @@ use super::{
     DaemonRequest, DaemonResponse, Rc, RefCell, ShellCoordinator, oneshot,
     validate_wallpaper_ipc_path,
 };
-use crate::state::BackendCommand;
-use niridesk_ipc::ErrorCode;
+use crate::state::{BackendCommand, WallpaperChoice};
+use niridesk_ipc::{ErrorCode, WallpaperResult};
 use std::time::Duration;
 
 pub(super) fn unconfirmed() -> DaemonResponse {
-    DaemonResponse::Error {
-        code: ErrorCode::SubsystemUnavailable,
-        message: "wallpaper_unconfirmed".into(),
-    }
-}
-
-fn result(accepted: bool) -> DaemonResponse {
-    if accepted {
-        DaemonResponse::Ack {
-            message: "wallpaper_accepted".into(),
-        }
-    } else {
-        DaemonResponse::Error {
-            code: ErrorCode::SubsystemUnavailable,
-            message: "wallpaper_rejected".into(),
-        }
-    }
+    WallpaperResult::Unconfirmed.response()
 }
 
 pub(super) fn defer(
@@ -35,39 +19,57 @@ pub(super) fn defer(
     call: &DaemonRequest,
     reply: &mut Option<oneshot::Sender<DaemonResponse>>,
 ) -> bool {
-    let DaemonRequest::WallpaperSet { path } = call else {
-        return false;
-    };
-    if rc.borrow().model.ephemeral {
+    if !matches!(
+        call,
+        DaemonRequest::WallpaperSet { .. }
+            | DaemonRequest::WallpaperCycle
+            | DaemonRequest::WallpaperReloadDisplay
+    ) || rc.borrow().model.ephemeral
+    {
         return false;
     }
-    let Some(tx) = reply.take() else {
+    let Some(mut tx) = reply.take() else {
         return false;
     };
-    let path = match validate_wallpaper_ipc_path(path) {
-        Ok(path) => path,
-        Err(message) => {
-            let _ = tx.send(DaemonResponse::Error {
-                code: ErrorCode::InvalidArgument,
-                message: message.to_owned(),
-            });
-            return true;
-        }
-    };
+    if tx.is_closed() {
+        return true;
+    }
     let (worker, rx) = oneshot::channel();
     let mut guard = rc.borrow_mut();
-    let request = guard.wallpaper.begin_request(false);
-    if guard
-        .backend
-        .cmd_tx
-        .send(BackendCommand::WallpaperApplyPath {
-            path,
+    let mut pending = None;
+    let cmd = if matches!(call, DaemonRequest::WallpaperReloadDisplay) {
+        BackendCommand::WallpaperReloadDisplay {
+            reply: Some(worker),
+        }
+    } else {
+        let choice = if let DaemonRequest::WallpaperSet { path } = call {
+            match validate_wallpaper_ipc_path(path) {
+                Ok(path) => WallpaperChoice::Path(path),
+                Err(message) => {
+                    let _ = tx.send(DaemonResponse::Error {
+                        code: ErrorCode::InvalidArgument,
+                        message: message.to_owned(),
+                    });
+                    return true;
+                }
+            }
+        } else {
+            guard.model.next_wallpaper_choice()
+        };
+        let request = guard
+            .wallpaper
+            .begin_request(matches!(choice, WallpaperChoice::Next { .. }));
+        pending = Some(request);
+        BackendCommand::WallpaperSelect {
+            choice,
             request,
             reply: Some(worker),
-        })
-        .is_err()
-    {
-        let _ = guard.wallpaper.finish_request(request);
+        }
+    };
+    if guard.backend.cmd_tx.send(cmd).is_err() {
+        if let Some(request) = pending {
+            let _ = guard.wallpaper.finish_request(request);
+        }
         let _ = tx.send(unconfirmed());
         return true;
     }
@@ -76,9 +78,12 @@ pub(super) fn defer(
     // the worker must finish the handoff, even if its caller goes away.
     // Keep no reference to the coordinator, and never replay on timeout.
     glib::MainContext::default().spawn_local(async move {
-        let response = match glib::future_with_timeout(Duration::from_secs(4), rx).await {
-            Ok(Ok(accepted)) => result(accepted),
+        let response = tokio::select! {
+            _ = tx.closed() => return,
+            result = glib::future_with_timeout(Duration::from_secs(4), rx) => match result {
+            Ok(Ok(result)) => result.response(),
             Ok(Err(_)) | Err(_) => unconfirmed(),
+            }
         };
         let _ = tx.send(response);
     });

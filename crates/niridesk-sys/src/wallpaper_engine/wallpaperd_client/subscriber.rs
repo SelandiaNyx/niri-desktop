@@ -18,22 +18,22 @@ use super::sanitize::{
 use super::session::WallpaperdSession;
 
 impl WallpaperdSession {
-    pub(crate) async fn ensure_subscriber(&mut self) {
-        if self
-            .sub_task
-            .as_ref()
-            .is_some_and(|handle| !handle.is_finished())
-        {
-            return;
+    pub(crate) async fn ensure_subscriber(&mut self) -> bool {
+        if self.instance.is_none() {
+            return false;
         }
         if validate_runtime_socket_path(&self.socket).is_err() {
-            return;
+            return false;
         }
         let client = self.client().with_timeout(WALLPAPERD_SUBSCRIBE_TIMEOUT);
         let Ok(mut subscriber) = client.subscribe().await else {
-            return;
+            return false;
         };
 
+        // Subscribe while the new candidate is paused, then replace the
+        // event slots. If connection, authentication or the handshake times
+        // out, the committed video's subscriber remains untouched.
+        self.reset_events();
         let pending_eof = Arc::clone(&self.pending_eof);
         let eof_notify = Arc::clone(&self.eof_notify);
         let latest_color_field = Arc::clone(&self.latest_color_field);
@@ -65,5 +65,6 @@ impl WallpaperdSession {
                 }
             }
         }));
+        true
     }
 }

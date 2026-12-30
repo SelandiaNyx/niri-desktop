@@ -14,6 +14,14 @@ use niridesk_sys::{AiChatMessage, AiConnectionSettings, SniScrollOrientation};
 
 use super::types::{PowerActionKind, SecretBytes};
 
+/// A direct path or the next item in the live playlist. The catalog is a
+/// fallback for local backgrounds when no scanned playlist is available.
+#[derive(Debug)]
+pub enum WallpaperChoice {
+    Path(String),
+    Next { catalog: Option<String> },
+}
+
 /// Commands dispatched from the GTK4 main loop to the background Tokio `BackendWorker`.
 #[derive(Debug)]
 pub enum BackendCommand {
@@ -101,13 +109,14 @@ pub enum BackendCommand {
         cookie: String,
     },
 
-    WallpaperCycleNext,
-    WallpaperApplyPath {
-        path: String,
+    WallpaperSelect {
+        choice: WallpaperChoice,
         request: u64,
-        reply: Option<tokio::sync::oneshot::Sender<bool>>,
+        reply: Option<tokio::sync::oneshot::Sender<niridesk_ipc::WallpaperResult>>,
     },
-    WallpaperReloadDisplay,
+    WallpaperReloadDisplay {
+        reply: Option<tokio::sync::oneshot::Sender<niridesk_ipc::WallpaperResult>>,
+    },
     StageSyncWindowAdjacent(bool),
     StageSyncTheme(Box<niridesk_ipc::stage::StageRequest>),
     StageRequest(Box<niridesk_ipc::stage::StageRequest>),

@@ -1,20 +1,14 @@
-//! FD-hygienic auto-spawn, event subscriber loop, subscribe-before-load, and ownership-aware
+//! FD-hygienic auto-spawn, event subscriber setup, subscribe-before-load, and ownership-aware
 //! teardown for [`WallpaperdSession`].
 //!
 //! - **What this file owns**:
 //!   - `ensure_running`: validates socket path, probes live daemon, or spawns detached
 //!     `niridesk-wallpaperd` with `setsid()` + `CLOSE_RANGE_CLOEXEC`, reaper thread, and
 //!     bounded `Ping` readiness polling.
-//!   - `ensure_subscriber`: maintains one bounded NDJSON event reader task (`VideoEof`,
-//!     `ColorFieldUpdated`, `ShuttingDown`, and capped ring buffer).
 //!   - `send_load`: validates media/fallback paths, subscribes BEFORE `Load`, and clamps all
 //!     numeric fields.
-//!   - `shutdown`: ownership-aware graceful IPC `Shutdown` with `SIGTERM` fallback (never
-//!     `SIGSTOP`) and safe non-symlink socket cleanup.
-//! - **Explicitly does NOT own**: State accessors/polling (`session.rs`) or pure validation
-//!   helpers (`sanitize.rs`).
-//! - **Safety & invariants**: Never sends `SIGSTOP`; always guards `libc::kill` via
-//!   `safe_child_pid_t` (`> 1`, `!= self`, fits in `pid_t`); never unlinks symlinks.
+//!   - Managed ownership, frame receipts and teardown live in managed/.
+//! - Event forwarding is isolated in `subscriber.rs`.
 
 use std::fs;
 use std::io;
@@ -22,33 +16,29 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::{Instant, timeout_at};
 
 use niridesk_ipc::wallpaper::{
-    LoadRequest as WallpaperdLoadRequest, WallpaperLayer as WallpaperdLayer,
+    IpcError, LoadRequest as WallpaperdLoadRequest, WallpaperLayer as WallpaperdLayer,
     normalize_output_target,
 };
 
+use super::super::instance::{RendererInstance, missing_socket};
+use super::super::scanner::WallpaperItem;
+use super::super::state::{
+    WallpaperAudioConfig, WallpaperDisplayPrefs, WallpaperEnginePrefs, resolve_effective_fit_mode,
+};
+use super::super::{WallpaperError, clamp_playback_speed};
 use super::sanitize::{
-    WALLPAPERD_LOAD_TIMEOUT, WALLPAPERD_PROBE_TIMEOUT, WALLPAPERD_READY_PING_TIMEOUT,
-    WALLPAPERD_READY_TIMEOUT, WALLPAPERD_SHUTDOWN_TIMEOUT, clamp_crossfade_ms, clamp_unit_align,
-    clamp_volume, clamp_zoom, safe_child_pid_t, sanitize_hwdec_pref, sanitize_hwdec_token,
-    validate_ipc_path, validate_runtime_socket_path,
+    WALLPAPERD_PROBE_TIMEOUT, WALLPAPERD_READY_PING_TIMEOUT, WALLPAPERD_READY_TIMEOUT,
+    clamp_crossfade_ms, clamp_unit_align, clamp_volume, clamp_zoom, sanitize_hwdec_pref,
+    sanitize_hwdec_token, validate_ipc_path, validate_runtime_socket_path,
 };
 use super::session::WallpaperdSession;
 use super::{
     ActiveWallpaperdState, WALLPAPERD_DEFAULT_CROSSFADE_MS, to_wallpaperd_fit_mode,
     to_wallpaperd_layer,
-};
-use super::super::scanner::WallpaperItem;
-use super::super::state::{
-    WallpaperAudioConfig, WallpaperDisplayPrefs, WallpaperEnginePrefs, resolve_effective_fit_mode,
-};
-use super::super::{
-    WallpaperError, clamp_playback_speed, is_process_alive, remove_stale_non_symlink_socket,
-    runtime_renderer_pid_path, write_runtime_renderer_pid,
 };
 
 const HAZARDOUS_DAEMON_ENV_VARS: &[&str] = &["LD_PRELOAD", "LD_AUDIT", "BASH_ENV", "ENV", "CDPATH"];
@@ -93,8 +83,15 @@ impl WallpaperdSession {
         validate_runtime_socket_path(&self.socket)?;
 
         let probe_client = self.client().with_timeout(WALLPAPERD_PROBE_TIMEOUT);
-        if let Ok((pid, _ver)) = probe_client.ping().await {
-            return Ok(pid);
+        match probe_client.ping_peer().await {
+            Ok((peer, _)) => {
+                let pid = peer.pid();
+                self.instance
+                    .get_or_insert_with(|| RendererInstance::attached(peer));
+                return Ok(pid);
+            }
+            Err(IpcError::Io(err)) if self.instance.is_none() && missing_socket(&err) => {}
+            Err(_) => return Err(WallpaperError::RendererBusy),
         }
 
         let Some(bin) = self.resolve_binary() else {
@@ -113,6 +110,7 @@ impl WallpaperdSession {
         let mut cmd = std::process::Command::new(&bin);
         cmd.arg("--socket")
             .arg(&self.socket)
+            .arg("--managed-by-shell")
             .arg("--layer")
             .arg(target_layer.as_str())
             .arg("--hwdec")
@@ -145,87 +143,26 @@ impl WallpaperdSession {
             });
         }
 
-        let child = cmd.spawn()?;
-        let spawned_pid = child.id();
-        let exited_early = Arc::new(AtomicBool::new(false));
-        let child_slot = Arc::new(Mutex::new(Some(child)));
-        let reap_slot = Arc::clone(&child_slot);
-        let exited_flag = Arc::clone(&exited_early);
-        let reap_fn = move || {
-            if let Ok(mut guard) = reap_slot.lock()
-                && let Some(mut c) = guard.take()
-            {
-                let _ = c.wait();
-            }
-            exited_flag.store(true, Ordering::SeqCst);
-        };
-        if std::thread::Builder::new()
-            .name("niridesk-wallpaperd-reap".to_string())
-            .spawn(reap_fn)
-            .is_err()
-        {
-            // Fall back to Tokio blocking pool if OS thread creation fails; never panic.
-            let fallback_slot = Arc::clone(&child_slot);
-            let fallback_flag = Arc::clone(&exited_early);
-            tokio::task::spawn_blocking(move || {
-                if let Ok(mut guard) = fallback_slot.lock()
-                    && let Some(mut c) = guard.take()
-                {
-                    let _ = c.wait();
-                }
-                fallback_flag.store(true, Ordering::SeqCst);
-            });
-        }
-
+        // A managed daemon must be able to pin an accepted client. Find
+        // unsupported SO_PEERPIDFD kernels before creating a desktop role.
+        let (probe, _peer) = tokio::net::UnixStream::pair()?;
+        niridesk_ipc::renderer::RendererPeer::accepted(&probe)
+            .map_err(|_| WallpaperError::RendererBusy)?;
+        let instance = RendererInstance::launch(&mut cmd)?;
         let deadline = Instant::now() + WALLPAPERD_READY_TIMEOUT;
-        let ready_client = self.client().with_timeout(WALLPAPERD_READY_PING_TIMEOUT);
-        while Instant::now() < deadline {
-            if let Ok((pid, _ver)) = ready_client.ping().await {
-                if pid == spawned_pid {
-                    self.spawned_by_self = true;
-                    self.spawned_pid = Some(spawned_pid);
-                    write_runtime_renderer_pid(spawned_pid);
-                    return Ok(spawned_pid);
-                }
-                // A racing external/spoofed daemon answered the socket: terminate our own child
-                // without adopting the unverified PID as `spawned_pid`.
-                tracing::warn!(
-                    expected_pid = spawned_pid,
-                    answered_pid = pid,
-                    "wallpaperd socket answered by unexpected PID; terminating own child"
-                );
-                if !exited_early.load(Ordering::SeqCst)
-                    && let Some(pid_t) = safe_child_pid_t(spawned_pid)
-                {
-                    // SAFETY: `pid_t` is our own self-spawned child (`> 1`, `!= self`, fits in `pid_t`).
-                    unsafe {
-                        let _ = libc::kill(pid_t, libc::SIGTERM);
-                    }
-                }
+        let client = self
+            .client()
+            .with_peer(instance.peer())
+            .with_timeout(WALLPAPERD_READY_PING_TIMEOUT);
+        while instance.alive() && Instant::now() < deadline {
+            if let Ok(Ok((pid, _))) = timeout_at(deadline, client.ping()).await {
+                self.instance = Some(instance);
                 return Ok(pid);
             }
-            if exited_early.load(Ordering::SeqCst) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(40)).await;
+            tokio::time::sleep_until(deadline.min(Instant::now() + Duration::from_millis(40)))
+                .await;
         }
-
-        if !exited_early.load(Ordering::SeqCst)
-            && let Some(pid_t) = safe_child_pid_t(spawned_pid)
-        {
-            // Never SIGSTOP `niridesk-wallpaperd`; SIGTERM triggers clean teardown.
-            // SAFETY: `pid_t` is our own self-spawned child (`> 1`, `!= self`, fits in `pid_t`).
-            unsafe {
-                let _ = libc::kill(pid_t, libc::SIGTERM);
-            }
-        }
-        Err(WallpaperError::Io(io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!(
-                "niridesk-wallpaperd did not answer Ping at {}",
-                self.socket.display()
-            ),
-        )))
+        Err(WallpaperError::RendererBusy)
     }
 
     /// Ensure daemon & subscriber are live and dispatch a `Load` request.
@@ -266,23 +203,10 @@ impl WallpaperdSession {
             clamp_crossfade_ms(WALLPAPERD_DEFAULT_CROSSFADE_MS)
         };
 
-        let pid = self
-            .ensure_running(target_layer, &hwdec, crossfade_ms)
-            .await?;
-
-        // Subscribe BEFORE `Load` so zero fast `VideoEof` or `MediaLoaded` events can race past.
-        self.ensure_subscriber().await;
-        if let Ok(mut slot) = self.pending_eof.lock() {
-            *slot = None;
-        }
-
         let target_output = normalize_output_target(output_name);
         let speed = clamp_playback_speed(engine_prefs.speed);
-        let effective_mode = resolve_effective_fit_mode(
-            effective_display.fit_mode(),
-            item.dimensions,
-            output_dims,
-        );
+        let effective_mode =
+            resolve_effective_fit_mode(effective_display.fit_mode(), item.dimensions, output_dims);
 
         let load_req = WallpaperdLoadRequest {
             path: media_path_str,
@@ -298,22 +222,15 @@ impl WallpaperdSession {
             volume: Some(clamp_volume(audio.volume)),
             muted: Some(effective_muted),
             speed: Some(speed),
-            hwdec: Some(hwdec),
+            hwdec: Some(hwdec.clone()),
             crossfade_ms: Some(crossfade_ms),
             layer: Some(target_layer),
             fallback_image,
         };
 
-        self.client()
-            .with_timeout(WALLPAPERD_LOAD_TIMEOUT)
-            .load(load_req)
-            .await
-            .map_err(|err| {
-                WallpaperError::Io(io::Error::other(format!(
-                    "niridesk-wallpaperd Load failed: {err}"
-                )))
-            })?;
-
+        let pid = self
+            .present_video(target_layer, &hwdec, crossfade_ms, load_req)
+            .await?;
         Ok(ActiveWallpaperdState {
             pid,
             item_key: item.canonical_key.clone(),
@@ -325,53 +242,5 @@ impl WallpaperdSession {
             last_eof_advance_attempt: None,
             paused: target_paused,
         })
-    }
-
-    pub(crate) async fn shutdown(&mut self, include_external_active: bool) {
-        if let Some(task) = self.sub_task.take() {
-            task.abort();
-        }
-        if let Ok(mut slot) = self.pending_eof.lock() {
-            *slot = None;
-        }
-        let spawned_by_self = self.spawned_by_self;
-        let spawned_pid = self.spawned_pid;
-        let active = self.active.take();
-        let should_send_shutdown =
-            spawned_by_self || (include_external_active && active.is_some());
-
-        let socket_ok = validate_runtime_socket_path(&self.socket).is_ok();
-        if should_send_shutdown && socket_ok {
-            let client = self.client().with_timeout(WALLPAPERD_SHUTDOWN_TIMEOUT);
-            let _ = client.shutdown().await;
-        }
-
-        if spawned_by_self {
-            if let Some(pid) = spawned_pid
-                && let Some(pid_t) = safe_child_pid_t(pid)
-            {
-                let deadline = Instant::now() + Duration::from_millis(350);
-                while Instant::now() < deadline && is_process_alive(pid) {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-                if is_process_alive(pid) {
-                    // Never SIGSTOP `niridesk-wallpaperd`; SIGTERM triggers clean teardown.
-                    // SAFETY: `pid_t` is our own self-spawned child (`> 1`, `!= self`, fits in `pid_t`).
-                    unsafe {
-                        let _ = libc::kill(pid_t, libc::SIGTERM);
-                    }
-                    let term_deadline = Instant::now() + Duration::from_millis(200);
-                    while Instant::now() < term_deadline && is_process_alive(pid) {
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                    }
-                }
-                if socket_ok && !is_process_alive(pid) {
-                    remove_stale_non_symlink_socket(&self.socket);
-                }
-            }
-            let _ = fs::remove_file(runtime_renderer_pid_path());
-            self.spawned_by_self = false;
-            self.spawned_pid = None;
-        }
     }
 }

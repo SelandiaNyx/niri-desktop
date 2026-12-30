@@ -98,10 +98,15 @@ impl Request {
         };
         tokio::task::spawn_blocking(move || {
             let mut snapshot = TaskSnapshot::default();
-            let rows = sampler.sample_task_rows(
+            let mut observations = HashMap::new();
+            let rows = sampler.sample_observed_tasks(
                 || active.strong_count() != 0,
-                |row| snapshot.identify(row, &catalog, locale),
+                |row, observation| {
+                    observations.insert(row.pid, observation);
+                    snapshot.identify(row, &catalog, locale);
+                },
             )?;
+            snapshot.observations = Arc::new(observations);
             snapshot.entries = sanitize_process_entries(rows);
             Some(Sample { sampler, snapshot })
         })
@@ -114,6 +119,7 @@ impl Request {
 #[derive(Default)]
 pub(in crate::domains::performance_gaming) struct TaskSnapshot {
     pub(in crate::domains::performance_gaming) entries: Vec<ProcessEntry>,
+    pub(in crate::domains::performance_gaming) observations: super::super::Observations,
     // PID keys only join rows of this single immutable snapshot. Controls keep
     // the original ProcessTarget in each entry and revalidate it on use.
     labels: HashMap<i32, (Option<ProcessAppIdentity>, Option<SubprocessRole>)>,

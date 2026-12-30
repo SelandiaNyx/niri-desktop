@@ -19,7 +19,6 @@ use niridesk_sys::{WallpaperKind, scan_wallpaper_library};
 
 use crate::state::UiEvent;
 
-use super::helpers::dispatch_wallpaper_render_action;
 use super::{WallpaperEnv, WallpaperWorker};
 
 impl WallpaperWorker {
@@ -46,21 +45,20 @@ impl WallpaperWorker {
                 Some(&item.canonical_key),
                 env.primary_output.as_deref(),
             );
-            let _ = self.ui_tx.send(UiEvent::WallpaperDisplayUpdated(eff_disp));
             if !self.ephemeral {
                 match self
-                    .controller
-                    .apply_wallpaper_for_output(
+                    .apply_checked(
                         &item,
-                        env.primary_output.as_deref(),
+                        env.global_target(item.kind),
                         env.primary_dims,
                         assets_dir.as_deref(),
                     )
                     .await
                 {
                     Ok(act) => {
+                        let _ = self.ui_tx.send(UiEvent::WallpaperDisplayUpdated(eff_disp));
                         self.boot_retry_left = 0;
-                        dispatch_wallpaper_render_action(act, &self.ui_tx);
+                        act.publish(&self.ui_tx);
                         if item.kind != WallpaperKind::Image {
                             let _ = self
                                 .controller
@@ -73,22 +71,25 @@ impl WallpaperWorker {
                                 .await;
                         }
                     }
-                    Err(err) if item.kind == WallpaperKind::Image => {
-                        tracing::warn!(
-                            ?err,
-                            "boot static wallpaper apply failed; keeping GTK4 backdrop"
-                        );
+                    Err(
+                        niridesk_sys::WallpaperError::RendererBusy
+                        | niridesk_sys::WallpaperError::RendererRejected
+                        | niridesk_sys::WallpaperError::RendererUnconfirmed,
+                    ) => {
+                        // A late mount can be retried. A failed or unconfirmed
+                        // renderer handoff must never be replayed at startup.
                         self.boot_retry_left = 0;
-                        let _ = self.ui_tx.send(UiEvent::WallpaperBackdropUpdated {
-                            image_path: Some(item.media_path),
-                            external_active: false,
-                            fallback_notice: None,
-                        });
+                    }
+                    Err(_) if item.kind == WallpaperKind::Image => {
+                        // A corrupt saved path must not be queued again as
+                        // an unchecked GTK fallback after preparation failed.
+                        self.boot_retry_left = 0;
                     }
                     Err(_) => {}
                 }
             } else {
                 self.boot_retry_left = 0;
+                let _ = self.ui_tx.send(UiEvent::WallpaperDisplayUpdated(eff_disp));
                 let _ = self.ui_tx.send(UiEvent::WallpaperBackdropUpdated {
                     image_path: Some(item.media_path),
                     external_active: false,
@@ -168,19 +169,26 @@ impl WallpaperWorker {
                 Some(&item.canonical_key),
                 env.primary_output.as_deref(),
             );
-            let _ = self.ui_tx.send(UiEvent::WallpaperDisplayUpdated(eff_disp));
-            if let Ok(act) = self
-                .controller
-                .apply_wallpaper_for_output(
+            match self
+                .apply_checked(
                     &item,
-                    env.primary_output.as_deref(),
+                    env.global_target(item.kind),
                     env.primary_dims,
                     assets_dir.as_deref(),
                 )
                 .await
             {
-                self.boot_retry_left = 0;
-                dispatch_wallpaper_render_action(act, &self.ui_tx);
+                Ok(act) => {
+                    self.boot_retry_left = 0;
+                    let _ = self.ui_tx.send(UiEvent::WallpaperDisplayUpdated(eff_disp));
+                    act.publish(&self.ui_tx);
+                }
+                Err(
+                    niridesk_sys::WallpaperError::RendererBusy
+                    | niridesk_sys::WallpaperError::RendererRejected
+                    | niridesk_sys::WallpaperError::RendererUnconfirmed,
+                ) => self.boot_retry_left = 0,
+                Err(_) => {}
             }
         }
     }
@@ -262,7 +270,12 @@ mod tests {
             mode: "preview".to_string(),
             fallback: None,
         });
-        worker.library.write().await.items.push(sample_item(key, media.clone()));
+        worker
+            .library
+            .write()
+            .await
+            .items
+            .push(sample_item(key, media.clone()));
 
         let audio = AudioController::new(false);
         let snap = AudioSnapshot::default();

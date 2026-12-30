@@ -49,6 +49,18 @@ pub enum CleanupIssue {
     Limit,
 }
 
+// A child forked on another thread can keep a duplicate open until exec.
+// Dropping only our descriptor may then leave another Studio request seeing
+// Busy even after apply() has returned. Unlock on every exit, including
+// failed revalidation, while we still hold the original directory.
+struct CleanupLock<'a>(&'a File);
+
+impl Drop for CleanupLock<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 impl From<io::Error> for CleanupIssue {
     fn from(_: io::Error) -> Self {
         Self::Unavailable
@@ -134,6 +146,7 @@ impl CleanupReview {
             std::fs::TryLockError::WouldBlock => CleanupIssue::Busy,
             std::fs::TryLockError::Error(_) => CleanupIssue::Unavailable,
         })?;
+        let _lock = CleanupLock(&root);
         let verify = || {
             let fresh = scope::root(&self.base, self.target).map_err(|_| CleanupIssue::Changed)?;
             if scope::Stamp::read(&fresh)? != plan.root {

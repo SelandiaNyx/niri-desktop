@@ -192,10 +192,16 @@ fn concurrent_studio_controls_and_new_generation_never_act_on_old_approval() {
     guard.try_lock().unwrap();
     let review = Target::Thumbnails.review_in(stage.0.clone()).unwrap();
     assert_eq!(review.apply(), Err(Issue::Busy));
-    drop(guard);
+    guard.unlock().unwrap();
     let review = Target::Thumbnails.review_in(stage.0.clone()).unwrap();
+    // Keep the same open file description alive, as a concurrent fork would.
+    // The changed-file exit must release its lock before the last copy closes.
+    let inherited = review.held.as_ref().unwrap().0.try_clone().unwrap();
     fs::write(stage.0.join("thumbnails/normal/later"), b"new").unwrap();
     assert_eq!(review.apply(), Err(Issue::Changed));
+    guard.try_lock().unwrap();
+    guard.unlock().unwrap();
+    drop(inherited);
     let review = Target::Thumbnails.review_in(stage.0.clone()).unwrap();
     fs::rename(&file, stage.0.join("earlier")).unwrap();
     fs::write(&file, PNG).unwrap();

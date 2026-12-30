@@ -2,12 +2,12 @@
 
 use std::collections::VecDeque;
 use std::env;
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use super::super::instance::RendererInstance;
 use niridesk_ipc::stage::{
     StageDisplayPrefs, StageEvent, StageRailState, StageRequest, StageResponse, StageRole,
     default_stage_socket_path,
@@ -16,7 +16,6 @@ use tokio::sync::Notify;
 
 use super::super::{WallpaperError, is_executable_file, is_process_alive, resolve_suite_binary};
 use super::client::StageClient;
-use super::helpers::runtime_stage_pid_path;
 
 pub(crate) struct ActiveStageState {
     pub(crate) pid: u32,
@@ -36,8 +35,7 @@ pub(crate) struct StageSession {
     pub(super) rail_running: bool,
     pub(super) rail_pid: Option<u32>,
     pub(super) rail_exit_pending: bool,
-    pub(crate) spawned_by_self: bool,
-    pub(crate) spawned_pid: Option<u32>,
+    pub(super) instance: Option<RendererInstance>,
     pub(crate) active: Option<ActiveStageState>,
     pub(super) last_window_adjacent: Option<bool>,
     pub(super) last_theme_req: Option<StageRequest>,
@@ -67,8 +65,7 @@ impl StageSession {
             rail_running: false,
             rail_pid: None,
             rail_exit_pending: false,
-            spawned_by_self: false,
-            spawned_pid: None,
+            instance: None,
             active: None,
             last_window_adjacent: None,
             last_theme_req: None,
@@ -116,11 +113,18 @@ impl StageSession {
     }
 
     pub(crate) fn set_socket_path(&mut self, socket_path: impl Into<PathBuf>) {
-        self.socket = socket_path.into();
+        // An endpoint override may not redirect the current session.
+        if self.instance.is_none() {
+            self.socket = socket_path.into();
+        }
     }
 
     pub(crate) fn client(&self) -> StageClient {
-        StageClient::new(&self.socket)
+        let client = StageClient::new(&self.socket);
+        match &self.instance {
+            Some(instance) => client.with_peer(instance.peer()),
+            None => client,
+        }
     }
 
     pub(crate) fn color_field_notifier(&self) -> Arc<Notify> {
@@ -139,7 +143,54 @@ impl StageSession {
     }
 
     pub(crate) fn spawned_by_self(&self) -> bool {
-        self.spawned_by_self
+        self.instance.as_ref().is_some_and(RendererInstance::owns)
+    }
+
+    // Reset the slots themselves. A task cancelled while publishing its
+    // final event can only update the retired queue, never the next session.
+    pub(super) fn reset_events(&mut self) {
+        if let Some(task) = self.sub_task.take() {
+            task.abort();
+        }
+        self.latest_color_field = Arc::default();
+        self.pending_rail_events = Arc::default();
+    }
+
+    /// A manually launched wallpaper-only instance cannot be terminated
+    /// merely to clear a layer. Full instances support a dedicated handoff.
+    pub(crate) async fn check_release(&self) -> Result<(), WallpaperError> {
+        if self.active.is_some() && !self.rail_running && !self.spawned_by_self() {
+            return Err(WallpaperError::RendererBusy);
+        }
+        self.check_image().await
+    }
+
+    /// Another client may have changed the image without restarting Stage.
+    /// Do not claim an externally selected image or report a handoff that
+    /// would leave two layers. Retirement still checks at the receiver.
+    pub(super) async fn check_image(&self) -> Result<(), WallpaperError> {
+        let Some(instance) = &self.instance else {
+            return Ok(());
+        };
+        let expected = self.active.as_ref().map(|entry| entry.image_path.as_path());
+        let response = self
+            .client()
+            .with_timeout(Duration::from_millis(350))
+            .send_request(&StageRequest::Ping)
+            .await;
+        if let Ok(StageResponse::Pong {
+            pid,
+            role,
+            active_wallpaper,
+            ..
+        }) = response
+            && instance.peer().verify(pid).is_ok()
+            && self.active_role == Some(role)
+            && active_wallpaper.as_deref().map(Path::new) == expected
+        {
+            return Ok(());
+        }
+        Err(WallpaperError::RendererBusy)
     }
 
     pub(crate) fn active_pid(&self) -> Option<u32> {
@@ -186,7 +237,10 @@ impl StageSession {
     /// Reap an unexpected `niridesk-stage` exit and return its active image path for GTK fallback.
     pub(crate) fn poll_exited(&mut self) -> Option<PathBuf> {
         let st = self.active.as_ref()?;
-        if st.pid <= 1 || is_process_alive(st.pid) {
+        if self.instance.as_ref().map_or_else(
+            || st.pid <= 1 || is_process_alive(st.pid),
+            RendererInstance::alive,
+        ) {
             return None;
         }
         let old = self.active.take()?;
@@ -196,14 +250,8 @@ impl StageSession {
             self.active_role = None;
             self.rail_exit_pending = true;
         }
-        if let Some(task) = self.sub_task.take() {
-            task.abort();
-        }
-        if self.spawned_pid == Some(old.pid) {
-            self.spawned_by_self = false;
-            self.spawned_pid = None;
-            let _ = fs::remove_file(runtime_stage_pid_path());
-        }
+        self.reset_events();
+        self.instance = None;
         Some(old.image_path)
     }
 
@@ -217,20 +265,18 @@ impl StageSession {
             return false;
         }
         let pid = self.rail_pid.unwrap_or(0);
-        if pid > 1 && is_process_alive(pid) {
+        if self
+            .instance
+            .as_ref()
+            .map_or_else(|| pid > 1 && is_process_alive(pid), RendererInstance::alive)
+        {
             return false;
         }
         self.rail_running = false;
         self.rail_pid = None;
         self.active_role = None;
-        if let Some(task) = self.sub_task.take() {
-            task.abort();
-        }
-        if self.spawned_pid == Some(pid) {
-            self.spawned_by_self = false;
-            self.spawned_pid = None;
-            let _ = fs::remove_file(runtime_stage_pid_path());
-        }
+        self.reset_events();
+        self.instance = None;
         true
     }
 
@@ -280,7 +326,24 @@ impl StageSession {
             .await;
     }
 
-    pub(crate) async fn send_stage_request(&self, req: &StageRequest) -> Result<(), WallpaperError> {
+    pub(crate) async fn send_stage_request(
+        &self,
+        req: &StageRequest,
+    ) -> Result<(), WallpaperError> {
+        // Generic rail forwarding must never bypass the wallpaper or
+        // process ownership checks used by the dedicated entry points.
+        if !matches!(
+            req,
+            StageRequest::ShowOsd { .. }
+                | StageRequest::HideOsd
+                | StageRequest::ShowTooltip { .. }
+                | StageRequest::HideTooltip
+                | StageRequest::SetOutputPolicy { .. }
+        ) {
+            return Err(WallpaperError::InvalidConfig(
+                "unsupported rail request".to_string(),
+            ));
+        }
         if !self.enabled || !self.rail_running {
             return Ok(());
         }
@@ -324,5 +387,15 @@ impl StageSession {
             .with_timeout(Duration::from_millis(600))
             .upload_tray_icon(icon_hash, width, height, rgba_b64)
             .await
+    }
+}
+
+impl Drop for StageSession {
+    fn drop(&mut self) {
+        // Dropping a Tokio handle detaches its task. Explicitly stop a
+        // subscription even when its external server stays alive.
+        if let Some(task) = self.sub_task.take() {
+            task.abort();
+        }
     }
 }

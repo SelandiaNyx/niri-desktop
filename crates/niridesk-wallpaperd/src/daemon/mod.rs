@@ -17,6 +17,7 @@ mod app_commands;
 mod app_render;
 mod event_loop;
 mod harness_and_tests;
+mod managed;
 mod output_state;
 
 pub use event_loop::run_daemon;
@@ -52,6 +53,8 @@ pub enum DaemonError {
 /// Startup configuration for `niridesk-wallpaperd`.
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
+    /// Set only for a dedicated renderer launched directly by Shell.
+    pub managed_parent: Option<niridesk_ipc::renderer::RendererPeer>,
     pub socket_path: PathBuf,
     pub default_layer: WallpaperLayer,
     pub default_hwdec: String,
@@ -62,6 +65,7 @@ pub struct DaemonConfig {
 impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
+            managed_parent: None,
             socket_path: default_socket_path(),
             default_layer: WallpaperLayer::Background,
             default_hwdec: "vaapi".to_string(),
