@@ -93,7 +93,6 @@ impl StudioRuntime {
         let snapshot_mgr = NiriSnapshotManager::new(niri_dir, state_dir.join("recovery-snapshots"));
 
         let hw_monitor = Arc::new(Mutex::new(None));
-        let process_sampler = Arc::new(Mutex::new(None));
         let screen_recorder = Arc::new(tokio::sync::Mutex::new(ScreenRecorderController::new()));
         let wallpaper_ctrl = Arc::new(tokio::sync::Mutex::new(WallpaperBackendController::new(
             WallpaperStateFile::default_path(),
@@ -190,7 +189,6 @@ impl StudioRuntime {
                 pci_dev: None,
             },
             telemetry: None,
-            top_cpu_procs: Vec::new(),
             cpu_topology: CpuTopologyInfo::default(),
             storage_overview: StorageOverview::default(),
             arch_packages: ArchPackageReport {
@@ -224,7 +222,6 @@ impl StudioRuntime {
             snapshot_mgr,
             config_mgr,
             hw_monitor,
-            process_sampler,
             screen_recorder,
             wallpaper_ctrl,
             niri_root_config,

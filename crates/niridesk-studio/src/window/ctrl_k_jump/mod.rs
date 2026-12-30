@@ -19,9 +19,12 @@
 
 mod actions;
 mod sanitize;
+mod selection;
 mod shortcuts;
 mod view;
 
+#[cfg(test)]
+mod interaction_tests;
 #[cfg(test)]
 mod tests;
 
@@ -82,8 +85,9 @@ pub(super) fn install_ctrl_k_jump_overlay(
 
     let repopulate_jump_list = view::build_repopulate_fn(catalog, &widgets, &state, theme_state);
 
-    actions::wire_activation_signals(&widgets, &repopulate_jump_list, &execute_hit);
-    shortcuts::install_entry_key_controller(&widgets, &state, &close_jump);
+    let sync =
+        selection::wire_activation_signals(&widgets, &state, &repopulate_jump_list, &execute_hit);
+    shortcuts::install_entry_key_controller(&widgets, &state, &close_jump, &sync);
 
     let refresh_locale_fn = view::build_refresh_locale_fn(&widgets, &repopulate_jump_list);
     let toggle_fn = actions::build_toggle_fn(
@@ -97,7 +101,8 @@ pub(super) fn install_ctrl_k_jump_overlay(
 
     shortcuts::install_window_key_controller(
         window,
-        &widgets.scrim,
+        &widgets,
+        Rc::clone(&coord.active_oobe),
         stack,
         &toggle_fn,
         &close_jump,

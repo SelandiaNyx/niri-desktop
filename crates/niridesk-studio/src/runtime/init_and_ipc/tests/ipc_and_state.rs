@@ -133,7 +133,6 @@ fn initialize_fast_invariants_and_send_daemon_ipc_respects_read_only_mode() {
     assert!(init_clone.notification_rules.is_empty());
     assert!(init_clone.desktop_apps.is_empty());
     assert!(init_clone.wifi_aps.is_empty());
-    assert!(init_clone.top_cpu_procs.is_empty());
 
     let scale = rt.theme_state.borrow().output_scale;
     assert!(scale.is_finite() && (0.5..=4.0).contains(&scale));

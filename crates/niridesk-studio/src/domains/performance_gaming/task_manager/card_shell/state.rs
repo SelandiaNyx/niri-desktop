@@ -12,10 +12,9 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use gtk4::prelude::ObjectExt;
-use niridesk_sys::ProcessEntry;
 
 use super::super::{ProcRefreshSlot, ProcRefreshWeakSlot, ProcScopeFilter, ProcSortMode, ProcViewMode};
-use super::sanitize::sanitize_process_entries;
+use super::snapshot::TaskSession;
 
 /// Shared mutable state and timer/callback slots for a single `"perf-processes"` card instance.
 pub(super) struct TaskCardState {
@@ -24,7 +23,7 @@ pub(super) struct TaskCardState {
     pub(super) view_mode: Rc<Cell<ProcViewMode>>,
     pub(super) show_all: Rc<Cell<bool>>,
     pub(super) expanded_groups: Rc<RefCell<HashSet<String>>>,
-    pub(super) all_procs: Rc<RefCell<Vec<ProcessEntry>>>,
+    pub(super) session: Rc<TaskSession>,
     pub(super) refresh_procs_slot: ProcRefreshSlot,
     pub(super) render_procs_slot: ProcRefreshSlot,
     pub(super) refresh_procs_weak: ProcRefreshWeakSlot,
@@ -38,7 +37,7 @@ pub(super) struct TaskCardState {
 }
 
 impl TaskCardState {
-    pub(super) fn new(initial_procs: Vec<ProcessEntry>) -> Self {
+    pub(super) fn new() -> Self {
         let refresh_procs_slot: ProcRefreshSlot = Rc::new(RefCell::new(None));
         let render_procs_slot: ProcRefreshSlot = Rc::new(RefCell::new(None));
         let refresh_procs_weak = Rc::downgrade(&refresh_procs_slot);
@@ -49,7 +48,7 @@ impl TaskCardState {
             view_mode: Rc::new(Cell::new(ProcViewMode::GroupedTree)),
             show_all: Rc::new(Cell::new(false)),
             expanded_groups: Rc::new(RefCell::new(HashSet::new())),
-            all_procs: Rc::new(RefCell::new(sanitize_process_entries(initial_procs))),
+            session: Rc::default(),
             refresh_procs_slot,
             render_procs_slot,
             refresh_procs_weak,

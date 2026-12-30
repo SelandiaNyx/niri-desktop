@@ -315,13 +315,13 @@ fn begin_refresh_ticket_wraps_safely_and_detects_generation_bump() {
 }
 
 #[test]
-fn task_card_state_initializes_defaults_and_sanitizes_initial_procs() {
+fn task_card_state_initializes_without_process_records_or_sampling() {
     use std::rc::Rc;
 
     use super::super::{ProcScopeFilter, ProcSortMode, ProcViewMode};
     use super::state::TaskCardState;
 
-    let state = TaskCardState::new(vec![make_entry(10, f32::INFINITY, u64::MAX, Some(u64::MAX))]);
+    let state = TaskCardState::new();
 
     assert_eq!(state.sort.get(), ProcSortMode::Cpu);
     assert_eq!(state.scope.get(), ProcScopeFilter::User);
@@ -335,11 +335,8 @@ fn task_card_state_initializes_defaults_and_sanitizes_initial_procs() {
     assert!(state.search_debounce.borrow().is_none());
     assert!(state.live_timer_source.borrow().is_none());
 
-    let procs = state.all_procs.borrow();
-    assert_eq!(procs.len(), 1);
-    assert_eq!(procs[0].cpu_percent, 0.0);
-    assert_eq!(procs[0].rss_kib, MAX_PROCESS_MEM_KIB);
-    assert_eq!(procs[0].pss_kib, Some(MAX_PROCESS_MEM_KIB));
+    assert!(!state.session.mapped.get());
+    assert!(state.session.snapshot.borrow().entries.is_empty());
 
     let upgraded_refresh = state.refresh_procs_weak.upgrade().unwrap();
     let upgraded_render = state.render_procs_weak.upgrade().unwrap();

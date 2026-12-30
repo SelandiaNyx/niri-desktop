@@ -19,11 +19,12 @@ use crate::domains::{
     DomainCoordinator, build_list, build_section_card, configure_ellipsize, make_pill_button,
     set_pointer,
 };
-use crate::runtime::{StudioInitialData, StudioRuntime};
+use crate::runtime::StudioRuntime;
 
 mod controls;
 mod lifecycle;
 mod sanitize;
+mod snapshot;
 mod state;
 
 #[cfg(test)]
@@ -31,6 +32,7 @@ mod tests;
 
 use controls::{CardControlButtons, wire_controls};
 use lifecycle::{build_render_and_refresh, wire_live_timer_and_cleanup};
+pub(in crate::domains::performance_gaming) use snapshot::TaskSnapshot;
 use state::{TaskCardState, WeakCardWidgets};
 
 /// Build the `"perf-processes"` task manager section card with a live 2-second auto-refresh
@@ -38,7 +40,6 @@ use state::{TaskCardState, WeakCardWidgets};
 /// another sub-tab, or leaves the Performance & Gaming domain.
 pub fn build_task_manager_card(
     runtime: &StudioRuntime,
-    initial: &StudioInitialData,
     coord: &DomainCoordinator,
     sub_scroller: &gtk4::ScrolledWindow,
     cpu_topo_rc: &Rc<CpuTopologyInfo>,
@@ -57,7 +58,7 @@ pub fn build_task_manager_card(
         )),
     );
 
-    let state = TaskCardState::new(initial.top_cpu_procs.clone());
+    let state = TaskCardState::new();
 
     let btn_sort_cpu = make_pill_button(tr(loc, "按 CPU", "CPU"), true);
     let btn_sort_ram = make_pill_button(tr(loc, "按内存", "Memory"), false);
@@ -65,7 +66,7 @@ pub fn build_task_manager_card(
     let btn_live_refresh = gtk4::ToggleButton::with_label(tr(loc, "实时刷新", "Live 2s"));
     btn_live_refresh.add_css_class("nd-pill-btn");
     btn_live_refresh.set_active(false);
-    if runtime.read_only_mode {
+    if runtime.read_only_mode || runtime.gallery {
         btn_live_refresh.set_sensitive(false);
         btn_live_refresh.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
     } else {
@@ -78,7 +79,12 @@ pub fn build_task_manager_card(
     }
     let btn_proc_refresh = gtk4::Button::with_label(tr(loc, "刷新进程", "Refresh"));
     btn_proc_refresh.add_css_class("nd-pill-btn");
-    set_pointer(&btn_proc_refresh);
+    if runtime.read_only_mode || runtime.gallery {
+        btn_proc_refresh.set_sensitive(false);
+        btn_proc_refresh.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+    } else {
+        set_pointer(&btn_proc_refresh);
+    }
 
     proc_actions.append(&btn_sort_cpu);
     proc_actions.append(&btn_sort_ram);
@@ -90,8 +96,8 @@ pub fn build_task_manager_card(
     let proc_search = gtk4::SearchEntry::builder()
         .placeholder_text(tr(
             loc,
-            "按应用名、进程名、命令行或 PID 搜索进程…",
-            "Search processes by app name, binary, cmdline, or PID...",
+            "按应用名、进程名或进程号搜索…",
+            "Search by app name, process name or PID…",
         ))
         .hexpand(true)
         .build();
@@ -198,6 +204,7 @@ pub fn build_task_manager_card(
         &proc_card,
         sub_scroller,
         &btn_live_refresh,
+        &weak_widgets,
         state,
     );
 

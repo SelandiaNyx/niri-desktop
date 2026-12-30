@@ -8,15 +8,35 @@ use std::path::Path;
 
 #[test]
 fn parses_packaged_keybindings_recursively_without_a_live_session() {
+    use std::io::{ErrorKind, Write};
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+    // git archive can mark tracked files as group-writable. Import only the
+    // bytes into the private fixture. Never inherit permissions from a checkout
+    // or relax the reader's ownership and single-link checks.
+    let write = |path: &Path, content: &[u8]| {
+        fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap()
+            .write_all(content)
+            .unwrap();
+    };
     let stage = crate::system_ops::create_unique_stage_dir("niridesk-keybind-test").unwrap();
     let root = &stage.0;
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../niri/conf");
-    fs::create_dir_all(root.join("conf/binds")).unwrap();
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(root.join("conf/binds"))
+        .unwrap();
     let cfg = root.join("config.kdl");
-    fs::write(&cfg, "include \"conf/binds.kdl\"\n").unwrap();
+    write(&cfg, b"include \"conf/binds.kdl\"\n");
     for file in ["binds.kdl", "binds/apps.kdl", "binds/windows.kdl",
                  "binds/workspaces.kdl", "binds/media-system.kdl"] {
-        fs::copy(source.join(file), root.join("conf").join(file)).unwrap();
+        write(&root.join("conf").join(file), &fs::read(source.join(file)).unwrap());
     }
     let binds = parse_niri_keybinds(&cfg).expect("parse packaged binds");
     assert!(binds.len() >= 30, "expected >= 30 keybinds across modular binds/*.kdl, got {}", binds.len());
@@ -26,6 +46,14 @@ fn parses_packaged_keybindings_recursively_without_a_live_session() {
     assert!(binds.iter().any(|b| b.chord == "Mod+I"));
     assert!(binds.iter().any(|b| b.category == "recent-windows" && b.chord == "Alt+Tab"));
     assert!(!search_keybinds(&binds, "启动器").is_empty());
+
+    // A real unsafe include must still be rejected, even when tested as root.
+    fs::set_permissions(root.join("conf/binds/apps.kdl"), fs::Permissions::from_mode(0o664))
+        .unwrap();
+    assert!(matches!(
+        parse_niri_keybinds(&cfg),
+        Err(NiriError::Io(err)) if err.kind() == ErrorKind::PermissionDenied
+    ));
 }
 
 #[tokio::test]

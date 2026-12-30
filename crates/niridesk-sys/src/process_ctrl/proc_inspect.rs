@@ -3,7 +3,7 @@
 //! Responsibilities:
 //! - Parse `/proc/<pid>/status`, `/proc/<pid>/stat`, and `/proc/<pid>/cgroup` cleanly with
 //!   graceful defaults when fields are absent or malformed.
-//! - Read `/proc/<pid>/cmdline` with a bounded byte cap (`MAX_CMDLINE_BYTES`) and `/proc/<pid>/exe`.
+//! - Read `/proc/<pid>/exe` for details. Only read bounded arguments with a verified target.
 //!
 //! Boundaries & safety:
 //! - Read-only and unprivileged; never sends signals or mutates process state.
@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use super::{ProcessTarget, TargetError};
 use crate::system_ops::SystemOpsError;
 
 const MAX_CMDLINE_BYTES: usize = 4096;
@@ -92,6 +93,7 @@ pub struct ProcessDetailInfo {
     pub cpus_allowed_list: String,
     pub cgroup_path: String,
     pub exe_path: Option<String>,
+    /// Retain the old wire layout. Normal detail queries always leave this field empty.
     pub cmdline: String,
     pub vm_rss_kib: u64,
 }
@@ -239,7 +241,17 @@ pub(super) fn read_proc_cmdline(cmdline_path: &Path) -> String {
     sanitize_display_text(&joined)
 }
 
-/// Inspect detailed `/proc/<pid>` metadata (`status`, `stat`, `cgroup`, `cmdline`, `exe`).
+/// A PID alone must never reveal arguments. Recheck after reading so a process
+/// that exits, changes image, or loses its credentials cannot expose a replacement.
+/// The returned preview may be truncated. Never use it to construct a command.
+pub fn inspect_process_arguments(target: ProcessTarget) -> Result<String, TargetError> {
+    target.verify()?;
+    let preview = read_proc_cmdline(Path::new(&format!("/proc/{}/cmdline", target.pid())));
+    target.verify()?;
+    Ok(preview)
+}
+
+/// Inspect detailed `/proc/<pid>` metadata (`status`, `stat`, `cgroup`, `exe`).
 pub fn inspect_process_detail(pid: i32) -> Result<ProcessDetailInfo, SystemOpsError> {
     if pid <= 0 {
         return Err(SystemOpsError::Validation(format!("invalid PID {pid}")));
@@ -286,8 +298,6 @@ pub fn inspect_process_detail(pid: i32) -> Result<ProcessDetailInfo, SystemOpsEr
         .ok()
         .map(|p| sanitize_display_text(&p.to_string_lossy()));
 
-    let cmdline = read_proc_cmdline(&proc_dir.join("cmdline"));
-
     Ok(ProcessDetailInfo {
         pid,
         ppid: status.ppid,
@@ -298,7 +308,7 @@ pub fn inspect_process_detail(pid: i32) -> Result<ProcessDetailInfo, SystemOpsEr
         cpus_allowed_list: status.cpus_allowed_list,
         cgroup_path,
         exe_path,
-        cmdline,
+        cmdline: String::new(),
         vm_rss_kib: status.vm_rss_kib,
     })
 }

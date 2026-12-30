@@ -25,6 +25,7 @@ mod wave_e_convergence;
 mod tests;
 
 use super::model_and_search::StaticCardSpec;
+pub(super) use packages_security::LOGIN_KEYWORDS;
 
 /// Ordered per-domain slices matching the original single-file catalog layout.
 const GROUPS: [&[StaticCardSpec]; 6] = [

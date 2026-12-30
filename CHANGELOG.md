@@ -5,6 +5,16 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Studio search
+
+- Find installed apps, login items, packages, services, processes and configuration files from Quick Jump in either language. Ctrl+F follows the active page.
+- Typing immediately retires the previous results. Pressing Enter uses the current text, even during a fast edit. Clicking a retired row has no effect.
+- Open Task Manager to sample processes. List rows and search omit command arguments. Inspect your own process explicitly to see them until the view closes or refreshes.
+
+### Rootless Podman
+
+- Studio can adjust and undo CPU limits for containers in crun’s default `container` subgroup. It uses only controllers already delegated to the user. A shared scope or custom subgroup stays read-only.
+
 ### Diagnostic exports
 
 - Studio and `niridesk-ctl doctor --bundle` create a new, unencrypted summary archive. No log messages, configuration excerpts or environment values are included. Recent event counts are optional. Review system details before sharing.
@@ -15,6 +25,7 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 - Move overview readings off the GTK thread. Load partition sizes and individual sensors on request. Distinguish unmounting one filesystem from removing a whole drive.
 - Only inspect raw input device descriptors after an explicit mouse check. Ignore pending results after leaving the page.
 - Check temperature source names before reading sensors. Share samples across matching Rail items and skip storage devices, unknown chips and sleeping graphics cards.
+- Keep routine Rail and Quick Deck sampling away from disk temperature and model files. Read memory temperatures only from recognized sensors. The storage view can still inspect a selected drive.
 - Export 28 demo screenshots in two languages with no live hydration. Wait for a fresh frame for each page and reject duplicate frames, stale paths and existing file names.
 - Review thumbnail caches and home trash only on request. Choose individual trash items before permanent deletion. Preserve unrecognized entries, different mounts and files added after review.
 
@@ -51,6 +62,8 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 - Add a headless test launcher with a disposable account, isolated session and system buses, and read-only login and keyboard fixtures. The launcher reports a failed run if either desktop process emits warnings.
 
 ### Local printing
+
+- Keep reading the local print queue when a signal interrupts socket I/O. The original deadline still applies and NiriDesk never resends a print action.
 
 - Load verified local queues on demand. Review system default changes and empty-queue pause or resume, then undo one verified change when available.
 - Cancel one unfinished job owned by the current account after explicit confirmation. Keep document titles and contents out of Studio.

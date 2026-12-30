@@ -12,7 +12,9 @@
 
 mod catalog_core_domains;
 mod catalog_system_domains;
+mod intents;
 mod model_and_search;
+pub(crate) use intents::{InstalledSection, installed_section};
 
 #[cfg(test)]
 mod tests;

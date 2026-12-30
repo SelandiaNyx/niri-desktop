@@ -13,17 +13,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gtk4::prelude::*;
+use niridesk_design::tr;
 use niridesk_ipc::{StudioTab, UiLocale};
 use niridesk_sys::CpuTopologyInfo;
 
 use super::super::process_rows::populate_process_rows;
 use super::super::{ProcViewMode, ProcessRowContext, ProcessViewOptions};
-use super::sanitize::{
-    begin_refresh_ticket, format_refresh_error, sanitize_process_entries,
-    should_apply_refresh_result,
-};
+use super::sanitize::{begin_refresh_ticket, format_refresh_error, should_apply_refresh_result};
 use super::state::{TaskCardState, WeakCardWidgets, clear_source_id, invoke_weak_slot};
-use crate::domains::DomainCoordinator;
+use crate::domains::{DomainCoordinator, clear_box_children};
 use crate::runtime::StudioRuntime;
 
 /// Named callback pair returned by [`build_render_and_refresh`] to prevent accidental swapping.
@@ -44,7 +42,7 @@ pub(super) fn build_render_and_refresh(
     let render_procs: Rc<dyn Fn()> = {
         let rt = runtime.clone();
         let coord_c = coord.clone();
-        let procs_ref = Rc::clone(&state.all_procs);
+        let session = Rc::clone(&state.session);
         let topo_ref = Rc::clone(cpu_topo_rc);
         let sort_c = Rc::clone(&state.sort);
         let scope_c = Rc::clone(&state.scope);
@@ -56,6 +54,7 @@ pub(super) fn build_render_and_refresh(
         let render_slot_r = state.render_procs_weak.clone();
         let pop_cnt_r = Rc::clone(&state.active_popovers);
         let pend_r = Rc::clone(&state.pending_live_render);
+        let flight = Rc::clone(&state.refresh_in_flight);
 
         Rc::new(move || {
             let (Some(search_w), Some(list_w), Some(count_w), Some(expand_w), Some(st_lbl)) = (
@@ -67,7 +66,27 @@ pub(super) fn build_render_and_refresh(
             ) else {
                 return;
             };
-            let procs_snap = procs_ref.borrow().clone();
+            let procs_snap = Rc::clone(&session.snapshot.borrow());
+            if procs_snap.entries.is_empty() {
+                clear_box_children(&list_w);
+                expand_w.set_visible(false);
+                count_w.set_text(if rt.read_only_mode || rt.gallery {
+                    tr(
+                        loc,
+                        "预览中不读取进程。",
+                        "Process sampling is disabled in preview.",
+                    )
+                } else if flight.get() {
+                    tr(loc, "正在读取进程…", "Reading processes…")
+                } else {
+                    tr(
+                        loc,
+                        "暂无进程数据，可点击刷新重试。",
+                        "No process data. Click Refresh to retry.",
+                    )
+                });
+                return;
+            }
             let q = search_w.text().trim().to_lowercase();
             let ctx = ProcessRowContext {
                 rt: &rt,
@@ -88,7 +107,6 @@ pub(super) fn build_render_and_refresh(
                         &count_w,
                         &expand_w,
                         &procs_snap,
-                        &rt.applications.index.borrow(),
                         scope_c.get(),
                         sort_c.get(),
                         &q,
@@ -104,15 +122,7 @@ pub(super) fn build_render_and_refresh(
                         query: &q,
                         show_all: show_all_c.get(),
                     };
-                    populate_process_rows(
-                        &list_w,
-                        &count_w,
-                        &expand_w,
-                        &procs_snap,
-                        &rt.applications.index.borrow(),
-                        &opts,
-                        &ctx,
-                    );
+                    populate_process_rows(&list_w, &count_w, &expand_w, &procs_snap, &opts, &ctx);
                 }
             }
         })
@@ -121,7 +131,7 @@ pub(super) fn build_render_and_refresh(
     let refresh_procs: Rc<dyn Fn()> = {
         let rt = runtime.clone();
         let coord_c = coord.clone();
-        let procs_ref = Rc::clone(&state.all_procs);
+        let session = Rc::clone(&state.session);
         let render_weak = state.render_procs_weak.clone();
         let in_flight = Rc::clone(&state.refresh_in_flight);
         let refresh_gen = Rc::clone(&state.refresh_gen);
@@ -132,7 +142,12 @@ pub(super) fn build_render_and_refresh(
         let expected_coord_gen = coord.generation();
 
         Rc::new(move || {
-            if coord_c.generation() != expected_coord_gen {
+            if coord_c.generation() != expected_coord_gen
+                || rt.read_only_mode
+                || rt.gallery
+                || !session.mapped.get()
+                || *coord_c.active_tab.borrow() != StudioTab::PerformanceGaming
+            {
                 return;
             }
             let Some(req_gen) = begin_refresh_ticket(&in_flight, &refresh_gen) else {
@@ -141,8 +156,12 @@ pub(super) fn build_render_and_refresh(
             if let Some(btn) = btn_w.upgrade() {
                 btn.set_sensitive(false);
             }
-            let sampler = Arc::clone(&rt.process_sampler);
-            let procs_done = Rc::clone(&procs_ref);
+            if session.snapshot.borrow().entries.is_empty() {
+                invoke_weak_slot(&render_weak);
+            }
+            let request = session.start();
+            let catalog = Arc::clone(&rt.applications.index.borrow());
+            let session_done = Rc::clone(&session);
             let render_done = render_weak.clone();
             let flight_done = Rc::clone(&in_flight);
             let gen_done = Rc::clone(&refresh_gen);
@@ -152,53 +171,38 @@ pub(super) fn build_render_and_refresh(
             let st_fin = st_w.clone();
             let coord_fin = coord_c.clone();
 
-            coord_c.spawn_scoped(
-                &rt,
-                async move {
-                    tokio::task::spawn_blocking(move || {
-                        let mut guard = sampler
-                            .lock()
-                            .map_err(|_| "process sampler lock poisoned".to_string())?;
-                        Ok::<_, String>(
-                            guard
-                                .get_or_insert_with(niridesk_sys::ProcessSampler::new)
-                                .sample_all_processes(),
-                        )
-                    })
-                    .await
-                    .map_err(|e| e.to_string())?
-                },
-                move |res| {
-                    if !should_apply_refresh_result(req_gen, gen_done.get())
-                        || coord_fin.generation() != expected_coord_gen
-                    {
-                        return;
-                    }
-                    flight_done.set(false);
-                    if let Some(btn) = btn_fin.upgrade() {
-                        btn.set_sensitive(true);
-                    }
-                    match res {
-                        Ok(procs) => {
-                            *procs_done.borrow_mut() = sanitize_process_entries(procs);
-                            if pop_done.get() == 0 {
-                                pend_done.set(false);
-                                invoke_weak_slot(&render_done);
-                            } else {
-                                pend_done.set(true);
-                            }
-                        }
-                        Err(err) => {
-                            let msg = format_refresh_error(loc, &err);
-                            if let Some(st) = st_fin.upgrade() {
-                                st.add_css_class("nd-user-content");
-                                st.set_text(&msg);
-                            }
-                            coord_fin.toast(&msg);
+            coord_c.spawn_scoped(&rt, request.collect(catalog, loc), move |res| {
+                if !should_apply_refresh_result(req_gen, gen_done.get())
+                    || coord_fin.generation() != expected_coord_gen
+                    || !session_done.mapped.get()
+                {
+                    return;
+                }
+                flight_done.set(false);
+                if let Some(btn) = btn_fin.upgrade() {
+                    btn.set_sensitive(true);
+                }
+                match res {
+                    Ok(sample) => {
+                        session_done.apply(sample);
+                        if pop_done.get() == 0 {
+                            pend_done.set(false);
+                            invoke_weak_slot(&render_done);
+                        } else {
+                            pend_done.set(true);
                         }
                     }
-                },
-            );
+                    Err(err) => {
+                        invoke_weak_slot(&render_done);
+                        let msg = format_refresh_error(loc, &err);
+                        if let Some(st) = st_fin.upgrade() {
+                            st.add_css_class("nd-user-content");
+                            st.set_text(&msg);
+                        }
+                        coord_fin.toast(&msg);
+                    }
+                }
+            });
         })
     };
 
@@ -216,6 +220,7 @@ pub(super) fn wire_live_timer_and_cleanup(
     proc_card: &gtk4::Box,
     sub_scroller: &gtk4::ScrolledWindow,
     btn_live_refresh: &gtk4::ToggleButton,
+    widgets: &WeakCardWidgets,
     state: TaskCardState,
 ) {
     let expected_gen = coord.generation();
@@ -234,8 +239,8 @@ pub(super) fn wire_live_timer_and_cleanup(
             if coord_s.generation() != expected_gen {
                 return;
             }
-            if !btn.is_active() || rt_s.read_only_mode {
-                if rt_s.read_only_mode && btn.is_active() {
+            if !btn.is_active() || rt_s.read_only_mode || rt_s.gallery {
+                if (rt_s.read_only_mode || rt_s.gallery) && btn.is_active() {
                     btn.set_active(false);
                 }
                 return;
@@ -309,18 +314,59 @@ pub(super) fn wire_live_timer_and_cleanup(
     {
         let sync_map = sync_live_timer;
         let btn_map = btn_live_refresh.downgrade();
+        let session = Rc::clone(&state.session);
+        let first = state.refresh_procs_weak.clone();
+        let enabled = !runtime.read_only_mode && !runtime.gallery;
         sub_scroller.connect_map(move |_| {
+            if !enabled {
+                return;
+            }
+            session.mapped.set(true);
             if let Some(btn) = btn_map.upgrade()
                 && btn.is_active()
             {
                 sync_map(&btn);
+            } else {
+                // One fresh snapshot per visit. The optional repeating timer
+                // remains off unless the user explicitly enables it.
+                invoke_weak_slot(&first);
             }
         });
     }
     {
         let timer_unmap = Rc::clone(&state.live_timer_source);
+        let session = Rc::clone(&state.session);
+        let generation = Rc::clone(&state.refresh_gen);
+        let flight = Rc::clone(&state.refresh_in_flight);
+        let pending = Rc::clone(&state.pending_live_render);
+        let expanded = Rc::clone(&state.expanded_groups);
+        let render = state.render_procs_weak.clone();
+        let refresh_btn = widgets.refresh_btn.clone();
+        let search = widgets.search.clone();
+        let status = widgets.status_lbl.clone();
+        let note = status.upgrade().map(|label| label.text());
         sub_scroller.connect_unmap(move |_| {
             clear_source_id(&timer_unmap);
+            if !session.mapped.get() {
+                return;
+            }
+            // Revoke access first. Dropping old popovers can itself schedule
+            // a refresh, which must not revive sampling while hidden.
+            session.hide();
+            generation.set(generation.get().wrapping_add(1));
+            flight.set(false);
+            pending.set(false);
+            expanded.borrow_mut().clear();
+            if let Some(btn) = refresh_btn.upgrade() {
+                btn.set_sensitive(true);
+            }
+            if let Some(entry) = search.upgrade() {
+                entry.set_text("");
+            }
+            if let (Some(label), Some(note)) = (status.upgrade(), note.as_ref()) {
+                label.set_text(note);
+            }
+            invoke_weak_slot(&render);
         });
     }
     {
@@ -329,7 +375,9 @@ pub(super) fn wire_live_timer_and_cleanup(
         let search_timer_clear = state.search_debounce;
         let live_timer_clear = Rc::clone(&state.live_timer_source);
         let gen_clear = state.refresh_gen;
+        let session = state.session;
         proc_card.connect_destroy(move |_| {
+            session.hide();
             gen_clear.set(gen_clear.get().wrapping_add(1));
             if let Ok(mut s) = refresh_clear.try_borrow_mut() {
                 *s = None;

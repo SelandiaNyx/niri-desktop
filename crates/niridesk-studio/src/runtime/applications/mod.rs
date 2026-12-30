@@ -12,6 +12,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::Path;
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 
 use niridesk_sys::{
     DesktopAppEntry, load_app_launch_profiles, load_cpu_affinity_prefs, load_gpu_app_routing_prefs,
@@ -82,7 +83,9 @@ impl Seed {
 pub(crate) struct Library {
     records: RefCell<HashMap<String, Rc<AppRecord>>>,
     pub(crate) apps: RefCell<Vec<DesktopAppEntry>>,
-    pub(crate) index: Rc<RefCell<DesktopAppIndex>>,
+    // Workers may retain a read-only version while package updates publish
+    // the next one. Copying every launcher on GTK for a live sample is costly.
+    pub(crate) index: Rc<RefCell<Arc<DesktopAppIndex>>>,
     pub(crate) catalog_changed: Changes,
     revision: Cell<u64>,
 }
@@ -124,7 +127,7 @@ impl Library {
             return false;
         }
         *self.apps.borrow_mut() = apps;
-        *self.index.borrow_mut() = index;
+        *self.index.borrow_mut() = Arc::new(index);
         self.catalog_changed.emit();
         true
     }

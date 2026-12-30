@@ -4,8 +4,8 @@
 //! - **Owns**: Whitespace-first Unicode Bidi/control stripping for backend refresh errors,
 //!   non-finite/range clamping for `ProcessEntry` CPU and memory fields, and monotonic refresh
 //!   generation ticket helpers.
-//! - **Does NOT own**: Process name/cmdline mutations (raw strings remain intact for search,
-//!   icon matching, and group aggregation) or GTK widget manipulation.
+//! - **Does NOT own**: Process names or widget manipulation. The sampler discards argv
+//!   immediately after desktop identity and role matching, before this numeric pass.
 //! - **Safety**: Pure deterministic helpers, zero `unsafe`, zero panicking paths.
 
 use std::cell::Cell;

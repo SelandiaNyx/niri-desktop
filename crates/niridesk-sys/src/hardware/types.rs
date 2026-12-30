@@ -151,6 +151,9 @@ pub struct SystemTelemetrySnapshot {
     pub cpu: CpuTelemetry,
     pub memory: MemoryTelemetry,
     pub disks: Vec<DiskTelemetry>,
+    /// Legacy serialized name. Older snapshots can contain drives and DIMMs.
+    /// Only DIMM temperatures are collected during passive telemetry. Drive
+    /// readings use an explicit, identity-checked DriveQuery in Storage.
     pub nvme_temps: Vec<ThermalSensor>,
     pub gpus: Vec<GpuTelemetry>,
     #[serde(default)]

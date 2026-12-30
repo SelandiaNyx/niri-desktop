@@ -1,52 +1,12 @@
-//! CPU temperature, `/proc/meminfo` parser, `statvfs` disk
-//! sampler, NVMe/DIMM hwmon thermals, and primary network interface/IPv4 readers.
+//! Read memory and network counters plus filesystem usage. CPU and DIMM
+//! temperature sampling belongs to the separate passive sensor policy.
 
 use std::ffi::CString;
-use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use super::types::{
-    DiskTelemetry, MemoryTelemetry, ThermalSensor, millidegrees_to_celsius, read_i64_sysfs,
-    read_trimmed_sysfs, sanitize_display_name,
-};
-
-pub(super) fn discover_cpu_package_temp_path() -> Option<PathBuf> {
-    let entries = fs::read_dir("/sys/class/hwmon").ok()?;
-    let mut best: Option<(u8, PathBuf)> = None;
-    for entry in entries.flatten() {
-        let dir = entry.path();
-        let Some(name) = read_trimmed_sysfs(&dir.join("name")) else {
-            continue;
-        };
-        let rank = match name.as_str() {
-            "coretemp" | "k10temp" | "zenpower" => 0,
-            "cpu_thermal" => 1,
-            "acpitz" => 2,
-            _ => continue,
-        };
-        let input = dir.join("temp1_input");
-        if input.is_file() && best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank) {
-            // Avoid following a reassigned class index after hot-unplug.
-            let Ok(pinned) = fs::canonicalize(input) else {
-                continue;
-            };
-            best = Some((rank, pinned));
-            if rank == 0 {
-                break;
-            }
-        }
-    }
-    best.map(|(_, p)| p)
-}
-
-pub(super) fn sample_cpu_package_temp_c() -> Option<f32> {
-    discover_cpu_package_temp_path()
-        .as_deref()
-        .and_then(read_i64_sysfs)
-        .and_then(millidegrees_to_celsius)
-}
+use super::types::{DiskTelemetry, MemoryTelemetry};
 
 /// Parse `/proc/meminfo` text safely with saturated byte conversions and zero-division guards.
 pub fn parse_meminfo_str(text: &str) -> MemoryTelemetry {
@@ -150,49 +110,6 @@ pub fn sample_disk_statvfs(mount_point: impl AsRef<Path>) -> io::Result<DiskTele
         used_bytes,
         usage_percent,
     })
-}
-
-pub(super) fn sample_nvme_and_dimm_thermals() -> Vec<ThermalSensor> {
-    sample_hwmon_thermals_matching(&["nvme", "spd5118", "jc42"])
-}
-
-fn sample_hwmon_thermals_matching(subsystems: &[&str]) -> Vec<ThermalSensor> {
-    let Ok(entries) = fs::read_dir("/sys/class/hwmon") else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for entry in entries.flatten() {
-        let dir = entry.path();
-        let Some(name) = read_trimmed_sysfs(&dir.join("name")) else {
-            continue;
-        };
-        if !subsystems.contains(&name.as_str()) || !super::gpu_power::hwmon_allowed(&dir, &name) {
-            continue;
-        }
-        if let Some(temp_c) =
-            read_i64_sysfs(&dir.join("temp1_input")).and_then(millidegrees_to_celsius)
-        {
-            let hwmon_id = sanitize_display_name(&entry.file_name().to_string_lossy());
-            let sub_label = read_trimmed_sysfs(&dir.join("temp1_label"))
-                .map(|s| sanitize_display_name(&s))
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| hwmon_id.clone());
-            let device_model = read_trimmed_sysfs(&dir.join("device/model"))
-                .map(|s| sanitize_display_name(&s))
-                .filter(|s| !s.is_empty());
-            let label = match device_model {
-                Some(model) => format!("{model} ({sub_label})"),
-                None => format!("{name}:{hwmon_id} ({sub_label})"),
-            };
-            out.push(ThermalSensor {
-                subsystem: name,
-                label,
-                temp_c,
-            });
-        }
-    }
-    out.sort_by(|a, b| a.label.cmp(&b.label));
-    out
 }
 
 fn read_default_route_interface() -> Option<String> {

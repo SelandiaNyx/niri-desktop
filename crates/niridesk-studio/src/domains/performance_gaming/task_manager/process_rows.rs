@@ -11,10 +11,10 @@ use niridesk_sys::{ProcessEntry, UserSignal};
 use crate::domains::process_actions::process_job;
 use super::popover_controls::build_process_manage_popover;
 use super::{
-    DEFAULT_PROCESS_DISPLAY_CAP, ProcScopeFilter, ProcSortMode, ProcessRowContext, ProcessViewOptions,
+    DEFAULT_PROCESS_DISPLAY_CAP, ProcScopeFilter, ProcSortMode, ProcessRowContext, ProcessViewOptions, TaskSnapshot,
 };
 use crate::domains::{
-    DesktopAppIndex, app_icon_widget, clear_box_children, configure_ellipsize, confirm_destructive, score_search_match,
+    app_icon_widget, clear_box_children, configure_ellipsize, confirm_destructive, score_search_match,
     set_pointer,
 };
 use crate::i18n_helpers::{format_bytes_compact, localize_process_label};
@@ -115,27 +115,13 @@ pub(super) fn populate_process_rows(
     container: &gtk4::Box,
     count_lbl: &gtk4::Label,
     expand_btn: &gtk4::Button,
-    procs: &[ProcessEntry],
-    app_index: &DesktopAppIndex,
+    snapshot: &TaskSnapshot,
     opts: &ProcessViewOptions<'_>,
     ctx: &ProcessRowContext<'_>,
 ) {
     let locale = ctx.locale;
+    let procs = &snapshot.entries;
     clear_box_children(container);
-    if procs.is_empty() {
-        count_lbl.set_text(tr(locale, "当前暂无进程数据", "No process data"));
-        expand_btn.set_visible(false);
-        let empty = gtk4::Label::new(Some(tr(
-            locale,
-            "点击刷新进程加载实时系统任务列表。",
-            "Click Refresh to load active system processes.",
-        )));
-        empty.add_css_class("nd-caption");
-        empty.set_halign(gtk4::Align::Start);
-        container.append(&empty);
-        return;
-    }
-
     let searching = !opts.query.trim().is_empty();
     let mut filtered: Vec<(u32, &ProcessEntry, Option<String>, Option<String>)> = Vec::new();
     let mut hidden_other_scope: usize = 0;
@@ -151,12 +137,14 @@ pub(super) fn populate_process_rows(
         if !in_scope && (!searching || opts.scope == ProcScopeFilter::All) {
             continue;
         }
-        let (icon_spec, friendly) = app_index.resolve_for_process(p, locale);
+        let meta = snapshot.identity(p.pid);
+        let icon_spec = meta.and_then(|id| id.icon.clone());
+        let friendly = meta.filter(|id| id.is_desktop_app).map(|id| id.display_name.clone());
         let pid_str = p.pid.to_string();
         let Some(score) = score_search_match(
             opts.query,
             &[friendly.as_deref().unwrap_or(""), &p.name, &pid_str],
-            &[&p.cmdline],
+            &[],
         ) else {
             continue;
         };
@@ -278,7 +266,8 @@ pub(in crate::domains::performance_gaming) fn build_process_row_widget(
             format!("{app_title} ({})", proc.name.trim())
         }
         Some(app_title) => app_title.to_string(),
-        None => localize_process_label(&proc.name, &proc.cmdline, proc.pid, locale),
+        None if !proc.name.trim().is_empty() => proc.name.trim().to_owned(),
+        None => format!("PID {}", proc.pid),
     };
     let title_text = match role_tag {
         Some(role) if is_child => format!("{base_title} · {role}"),
@@ -296,18 +285,6 @@ pub(in crate::domains::performance_gaming) fn build_process_row_widget(
     configure_ellipsize(&name_lbl, if is_child { 22 } else { 32 });
     info_col.append(&name_lbl);
 
-    let cmd_clean = proc.cmdline.trim();
-    if !cmd_clean.is_empty() && cmd_clean != title_text {
-        let cmd_lbl = gtk4::Label::new(Some(cmd_clean));
-        cmd_lbl.add_css_class("nd-caption");
-        cmd_lbl.add_css_class("nd-user-content");
-        cmd_lbl.set_halign(gtk4::Align::Start);
-        configure_ellipsize(&cmd_lbl, if is_child { 34 } else { 44 });
-        info_col.append(&cmd_lbl);
-    }
-    if !cmd_clean.is_empty() {
-        info_col.set_tooltip_text(Some(cmd_clean));
-    }
     row.append(&info_col);
 
     if proc.uses_drm_gpu {
@@ -413,7 +390,7 @@ pub(in crate::domains::performance_gaming) fn build_process_row_widget(
     } else if can_kill && let Some(target) = proc.target {
         set_pointer(&kill_btn);
         let target_pid = proc.pid;
-        let disp_name = localize_process_label(&proc.name, &proc.cmdline, target_pid, locale);
+        let disp_name = localize_process_label(&proc.name, "", target_pid, locale);
         let rt_c = ctx.rt.clone();
         let st_c = ctx.status_lbl.clone();
         let coord_c = ctx.coord.clone();
@@ -482,4 +459,3 @@ pub(in crate::domains::performance_gaming) fn build_process_row_widget(
 
     row
 }
-

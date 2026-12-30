@@ -71,9 +71,6 @@ fn apply_process_detail(
             {
                 targets.sub_lbl.set_text(exe);
                 targets.sub_lbl.set_tooltip_text(Some(exe));
-            } else if !info.cmdline.trim().is_empty() {
-                targets.sub_lbl.set_text(&info.cmdline);
-                targets.sub_lbl.set_tooltip_text(Some(&info.cmdline));
             }
 
             targets.pid_val.set_text(&info.pid.to_string());

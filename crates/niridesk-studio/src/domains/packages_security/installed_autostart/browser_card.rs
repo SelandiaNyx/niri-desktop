@@ -207,12 +207,12 @@ pub(in crate::domains::packages_security) fn build_installed_browser_card(
     }
 
     let tab_buttons = [
-        (PkgBrowserTab::DesktopApps, btn_tab_apps),
+        (PkgBrowserTab::DesktopApps, btn_tab_apps.clone()),
         (PkgBrowserTab::Autostart, btn_tab_autostart.clone()),
         (PkgBrowserTab::Explicit, btn_tab_explicit),
         (PkgBrowserTab::Foreign, btn_tab_foreign),
         (PkgBrowserTab::Orphans, btn_tab_orphans),
-        (PkgBrowserTab::AllPackages, btn_tab_all),
+        (PkgBrowserTab::AllPackages, btn_tab_all.clone()),
     ];
     let tab_buttons_weak = Rc::new(
         tab_buttons
@@ -275,6 +275,12 @@ pub(in crate::domains::packages_security) fn build_installed_browser_card(
         });
     }
     pager.connect(&render_browser);
+    coord.bind_installed_browser(
+        &btn_tab_apps,
+        &btn_tab_autostart,
+        &btn_tab_all,
+        &browser_search,
+    );
     shared.autostart.bind_list(&btn_tab_autostart, &browser_search);
 
     super::super::catalog_sync::wire_refresh(

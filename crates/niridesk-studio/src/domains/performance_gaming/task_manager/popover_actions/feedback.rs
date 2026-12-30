@@ -35,7 +35,7 @@ pub(super) struct ActionEnv {
     pub(super) pop_msg_lbl: WeakRef<gtk4::Label>,
     pub(super) root_w: WeakRef<gtk4::Box>,
     pub(super) dirty_flag: Rc<Cell<bool>>,
-    pub(super) reload_detail: Rc<dyn Fn()>,
+    pub(super) reload_detail: std::rc::Weak<dyn Fn()>,
     pub(super) op_busy: Rc<Cell<bool>>,
     pub(super) set_controls_sensitive: Rc<dyn Fn(bool)>,
     pub(super) target: niridesk_sys::ProcessTarget,
@@ -56,8 +56,8 @@ impl ActionEnv {
                 pop_lbl.set_text(msg);
                 pop_lbl.set_visible(true);
             }
-            if reload_if_alive {
-                (self.reload_detail)();
+            if reload_if_alive && let Some(reload) = self.reload_detail.upgrade() {
+                reload();
             }
             true
         } else {

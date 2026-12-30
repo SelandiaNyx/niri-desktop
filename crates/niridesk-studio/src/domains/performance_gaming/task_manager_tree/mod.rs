@@ -2,7 +2,7 @@
 //!
 //! Thin facade organizing [`formatters`], [`tree_render`], [`group_row`], and [`group_popover`].
 //! Does NOT own the outer `"perf-processes"` card/toolbar (`task_manager/`) or `/proc` polling
-//! (`niridesk-sys`). Dynamic names/cmdlines/cgroups carry `"nd-user-content"`.
+//! (`niridesk-sys`). Dynamic names carry `"nd-user-content"`. Searches use no launch arguments.
 
 mod formatters;
 mod group_popover;

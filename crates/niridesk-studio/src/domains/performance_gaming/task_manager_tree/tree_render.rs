@@ -18,9 +18,9 @@ use super::formatters::localize_subprocess_role;
 use super::group_row::build_expandable_group_widget;
 use crate::domains::performance_gaming::task_manager::{
     DEFAULT_GROUP_DISPLAY_CAP, ProcScopeFilter, ProcSortMode, ProcessRowContext,
-    build_process_row_widget, cmp_cpu_percent_desc,
+    build_process_row_widget, cmp_cpu_percent_desc, TaskSnapshot,
 };
-use crate::domains::{DesktopAppIndex, clear_box_children, score_search_match};
+use crate::domains::{clear_box_children, score_search_match};
 
 pub(super) struct FilteredGroup {
     pub(super) score: u32,
@@ -48,14 +48,13 @@ pub(super) fn sort_filtered_groups(filtered_groups: &mut [FilteredGroup], sort: 
 }
 
 /// Populate `container` with Windows-style expandable application process groups.
-// Single internal call site (`task_manager::card_shell::lifecycle`); passes 11 distinct list/filter/context handles directly.
+// Single internal call site (`task_manager::card_shell::lifecycle`).
 #[allow(clippy::too_many_arguments)]
 pub(in crate::domains::performance_gaming) fn populate_grouped_process_tree(
     container: &gtk4::Box,
     count_lbl: &gtk4::Label,
     expand_btn: &gtk4::Button,
-    procs: &[ProcessEntry],
-    app_index: &DesktopAppIndex,
+    snapshot: &TaskSnapshot,
     scope: ProcScopeFilter,
     sort: ProcSortMode,
     query: &str,
@@ -65,20 +64,7 @@ pub(in crate::domains::performance_gaming) fn populate_grouped_process_tree(
 ) {
     clear_box_children(container);
     let locale = ctx.locale;
-    if procs.is_empty() {
-        count_lbl.set_text(tr(locale, "当前暂无进程数据", "No process data"));
-        expand_btn.set_visible(false);
-        let empty = gtk4::Label::new(Some(tr(
-            locale,
-            "点击刷新进程加载实时系统任务列表。",
-            "Click Refresh to load active system processes.",
-        )));
-        empty.add_css_class("nd-caption");
-        empty.set_halign(gtk4::Align::Start);
-        container.append(&empty);
-        return;
-    }
-
+    let procs = &snapshot.entries;
     let searching = !query.trim().is_empty();
     let group_sort = match sort {
         ProcSortMode::Cpu => ProcessGroupSort::Cpu,
@@ -98,7 +84,7 @@ pub(in crate::domains::performance_gaming) fn populate_grouped_process_tree(
     };
 
     let all_groups = build_process_groups(&base_procs, group_sort, ctx.self_pid, |p| {
-        app_index.resolve_process_app_identity(p, locale)
+        snapshot.identity(p.pid).cloned()
     });
 
     let mut hidden_other_scope: usize = 0;
@@ -111,12 +97,13 @@ pub(in crate::domains::performance_gaming) fn populate_grouped_process_tree(
             if !excluded {
                 continue;
             }
-            let (_, friendly) = app_index.resolve_for_process(p, locale);
+            let friendly = snapshot.identity(p.pid).filter(|id| id.is_desktop_app)
+                .map(|id| id.display_name.as_str());
             let pid_str = p.pid.to_string();
             if score_search_match(
                 query,
-                &[friendly.as_deref().unwrap_or(""), &p.name, &pid_str],
-                &[&p.cmdline],
+                &[friendly.unwrap_or(""), &p.name, &pid_str],
+                &[],
             )
             .is_some()
             {
@@ -126,7 +113,12 @@ pub(in crate::domains::performance_gaming) fn populate_grouped_process_tree(
     }
 
     let mut filtered_groups: Vec<FilteredGroup> = Vec::with_capacity(all_groups.len());
-    for g in all_groups {
+    for mut g in all_groups {
+        // Grouping receives only argument-free rows. Restore the role inferred
+        // in the worker before discarding argv, including browser helpers.
+        for node in &mut g.members {
+            node.role = snapshot.role(node.process.pid);
+        }
         if scope == ProcScopeFilter::GpuOnly && !g.uses_drm_gpu {
             if searching {
                 let mut hit = false;
@@ -140,7 +132,7 @@ pub(in crate::domains::performance_gaming) fn populate_grouped_process_tree(
                     if score_search_match(
                         query,
                         &[&g.display_name, friendly, &m.process.name, &pid_str],
-                        &[&m.process.cmdline],
+                        &[],
                     )
                     .is_some()
                     {
@@ -167,7 +159,7 @@ pub(in crate::domains::performance_gaming) fn populate_grouped_process_tree(
         let header_score = score_search_match(
             query,
             &[&g.display_name],
-            &[g.cgroup_label.as_deref().unwrap_or("")],
+            &[],
         );
         let mut best_child_score: Option<u32> = None;
         let mut matched_pids: HashSet<i32> = HashSet::new();
@@ -185,7 +177,7 @@ pub(in crate::domains::performance_gaming) fn populate_grouped_process_tree(
             if let Some(sc) = score_search_match(
                 query,
                 &[friendly, &m.process.name, role_txt, &pid_str],
-                &[&m.process.cmdline],
+                &[],
             ) {
                 matched_pids.insert(m.process.pid);
                 best_child_score = Some(best_child_score.map_or(sc, |cur| cur.max(sc)));

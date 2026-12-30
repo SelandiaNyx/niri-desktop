@@ -362,7 +362,6 @@ pub fn build_performance_gaming_domain(
     // Sub-tab 4 ("tasks"): "perf-processes"
     let proc_card = task_manager::build_task_manager_card(
         runtime,
-        initial,
         coord,
         &tasks_scroller,
         &cpu_topo_rc,

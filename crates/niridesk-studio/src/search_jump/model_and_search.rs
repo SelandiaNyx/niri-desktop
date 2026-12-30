@@ -11,6 +11,7 @@ use niridesk_sys::NiriKeybind;
 
 use super::catalog_core_domains::CORE_DOMAIN_CARDS;
 use super::catalog_system_domains::SYSTEM_DOMAIN_CARDS;
+use super::intents::{preferred, preset_requested};
 use crate::i18n_helpers::{
     localize_keybind_category, localize_keybind_title, localize_keychord_badge,
 };
@@ -157,6 +158,9 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
 /// Filter and rank `catalog` against a fuzzy query (`""` returns top curated cards).
 /// Matches both Chinese and English queries regardless of the currently active UI language!
 pub fn search_jump_catalog(catalog: &[JumpItem], query: &str, limit: usize) -> Vec<ScoredJumpItem> {
+    if limit == 0 {
+        return Vec::new();
+    }
     let q = query.trim().to_lowercase();
     if q.is_empty() {
         return catalog
@@ -170,40 +174,54 @@ pub fn search_jump_catalog(catalog: &[JumpItem], query: &str, limit: usize) -> V
             .collect();
     }
 
-    let tokens: Vec<&str> = q.split_whitespace().filter(|t| !t.is_empty()).collect();
+    let tokens: Vec<&str> = q.split_whitespace().collect();
+    let intent = preferred(&q);
     let mut results = Vec::new();
 
     for item in catalog {
-        let mut total_score = 0_i64;
-        let mut matched_all = true;
-
-        for tok in &tokens {
-            let s = best_token_score(item, tok);
-            if s <= 0 {
-                matched_all = false;
-                break;
+        // Only an exact card ID or a complete request can override the
+        // normal AND match. A fuzzy match must never trigger a preset.
+        let score = if intent.is_some_and(|target| target.matches(item))
+            || matches!(item.action, JumpAction::NavigateCard {card_id,..} if card_id == q)
+        {
+            // Strictly above the maximum 270 points per ordinary token.
+            (tokens.len() as i64) * 300 + 25
+        } else {
+            if !preset_requested(item, &q) {
+                continue;
             }
-            total_score += s;
-        }
-
-        if matched_all && total_score > 0 {
-            if !matches!(item.action, JumpAction::InspectKeybind { .. }) {
-                total_score += 25;
-            }
-            results.push(ScoredJumpItem {
-                item: item.clone(),
-                score: total_score,
-            });
-        }
+            let fields = search_fields(item);
+            let Some(score) = tokens.iter().try_fold(0, |sum, tok| {
+                let best = best_token_score(&fields, tok);
+                (best > 0).then_some(sum + best)
+            }) else {
+                continue;
+            };
+            score
+                + if matches!(item.action, JumpAction::InspectKeybind { .. }) {
+                    0
+                } else {
+                    25
+                }
+        };
+        // A broad query may match many shortcuts. Clone only visible rows.
+        results.push((item, score));
     }
 
-    results.sort_by_key(|a| std::cmp::Reverse(a.score));
-    results.truncate(limit);
+    results.sort_by_key(|(_, score)| std::cmp::Reverse(*score));
     results
+        .into_iter()
+        .take(limit)
+        .map(|(item, score)| ScoredJumpItem {
+            item: item.clone(),
+            score,
+        })
+        .collect()
 }
 
-fn best_token_score(item: &JumpItem, tok: &str) -> i64 {
-    let fields = [
+// Fold each field once per search instead of once per query token.
+fn search_fields(item: &JumpItem) -> [(String, i64); 7] {
+    [
         (&item.title_zh, 150_i64),
         (&item.title_en, 145),
         (&item.badge_zh, 140),
@@ -211,18 +229,20 @@ fn best_token_score(item: &JumpItem, tok: &str) -> i64 {
         (&item.keywords, 115),
         (&item.subtitle_zh, 95),
         (&item.subtitle_en, 95),
-    ];
+    ]
+    .map(|(s, weight)| (s.to_lowercase(), weight))
+}
 
+fn best_token_score(fields: &[(String, i64)], tok: &str) -> i64 {
     let mut best = 0_i64;
-    for (field, weight) in fields {
-        let lower = field.to_lowercase();
+    for (lower, weight) in fields {
         if lower == tok {
             best = best.max(weight + 120);
         } else if lower.starts_with(tok) {
             best = best.max(weight + 80);
         } else if lower.contains(tok) {
             best = best.max(weight + 40);
-        } else if is_subsequence(tok, &lower) {
+        } else if is_subsequence(tok, lower) {
             best = best.max(weight / 2);
         }
     }

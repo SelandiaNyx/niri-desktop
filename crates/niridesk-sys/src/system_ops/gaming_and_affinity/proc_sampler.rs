@@ -158,6 +158,32 @@ impl ProcessSampler {
     }
 
     fn collect_all_processes(&mut self) -> Vec<ProcessEntry> {
+        self.collect_while(|| true, |_| {}).unwrap_or_default()
+    }
+
+    /// A visible task page can use bounded argv hints for matching a desktop
+    /// launcher and a subprocess role. Drop them per row before it can enter a
+    /// list, search index, or widget. A cancelled walk publishes no partial rows
+    /// and never replaces the previous CPU baseline with a partial sample.
+    pub fn sample_task_rows(
+        &mut self,
+        active: impl FnMut() -> bool,
+        mut classify: impl FnMut(&ProcessEntry),
+    ) -> Option<Vec<ProcessEntry>> {
+        self.collect_while(active, |row| {
+            classify(row);
+            row.cmdline = String::new();
+        })
+    }
+
+    fn collect_while(
+        &mut self,
+        mut active: impl FnMut() -> bool,
+        mut project: impl FnMut(&mut ProcessEntry),
+    ) -> Option<Vec<ProcessEntry>> {
+        if !active() {
+            return None;
+        }
         // SAFETY: `getuid()` is thread-safe and infallible.
         let current_uid = unsafe { libc::getuid() };
         let now = Instant::now();
@@ -177,6 +203,9 @@ impl ProcessSampler {
 
         if let Ok(dir) = fs::read_dir("/proc") {
             for item in dir.flatten().take(MAX_PROC_SCAN_ENTRIES) {
+                if !active() {
+                    return None;
+                }
                 let fname = item.file_name();
                 let Some(pid_str) = fname.to_str() else {
                     continue;
@@ -261,7 +290,7 @@ impl ProcessSampler {
                     false
                 };
 
-                entries.push(ProcessEntry {
+                let mut row = ProcessEntry {
                     target,
                     pid,
                     ppid,
@@ -274,13 +303,18 @@ impl ProcessSampler {
                     pss_kib,
                     cgroup_path,
                     uses_drm_gpu,
-                });
+                };
+                project(&mut row);
+                entries.push(row);
             }
         }
 
+        if !active() {
+            return None;
+        }
         self.prev_proc_ticks = next_ticks;
         self.prev_sampled_at = Some(now);
-        entries
+        Some(entries)
     }
 }
 

@@ -11,7 +11,7 @@ use niridesk_ipc::{DaemonRequest, DaemonResponse, IpcClient};
 use niridesk_sys::{
     AspectCategory, AudioController, BluetoothSnapshot, BluezClient,
     HardwareMonitor, NetworkManagerClient, NiriClient, NiriOutput,
-    PowerProfilesClient, ProcessSampler, UserDesktopState, WallpaperItem, WallpaperKind,
+    PowerProfilesClient, UserDesktopState, WallpaperItem, WallpaperKind,
     WallpaperLibrarySnapshot, WallpaperResolution, WallpaperSource, WallpaperStateFile,
     default_color_swatches_json_path, detect_cpu_topology, detect_optional_tools,
     list_available_timezones, load_swatches_json, probe_arch_packages,
@@ -90,7 +90,6 @@ pub(super) async fn hydrate_all_domains_async(
     niri: Option<&NiriClient>,
     audio: &AudioController,
     hw_monitor: &Arc<Mutex<Option<HardwareMonitor>>>,
-    proc_sampler: &Arc<Mutex<Option<ProcessSampler>>>,
     niri_root_config: &Path,
 ) -> StudioInitialData {
     let base_snap = data.shell_snapshot.clone();
@@ -213,28 +212,20 @@ pub(super) async fn hydrate_all_domains_async(
     };
 
     let hw_clone = Arc::clone(hw_monitor);
-    let proc_clone = Arc::clone(proc_sampler);
-    let hw_proc_fut = async move {
+    // Per-process arguments, resource accounting and control identities belong
+    // to the visible task manager only, never to the shared startup snapshot.
+    let hw_fut = async move {
         tokio::time::sleep(Duration::from_millis(55)).await;
         tokio::task::spawn_blocking(move || {
-            let telem = hw_clone
+            hw_clone
                 .lock()
                 .ok()
                 .and_then(|mut guard| {
                     guard.get_or_insert_with(HardwareMonitor::new).sample_for_studio().ok()
-                });
-            let all_procs = proc_clone
-                .lock()
-                .ok()
-                .map(|mut s| {
-                    s.get_or_insert_with(ProcessSampler::new)
-                        .sample_all_processes()
                 })
-                .unwrap_or_default();
-            (telem, all_procs)
         })
         .await
-        .unwrap_or((None, Vec::new()))
+        .unwrap_or_default()
     };
 
     let sysops_fut = async {
@@ -311,7 +302,7 @@ pub(super) async fn hydrate_all_domains_async(
         network_status,
         bluetooth,
         ppd_profile,
-        (telemetry, top_cpu_procs),
+        telemetry,
         (storage_r, remote_r, scx_r, pkgs_r, virt_r, def_apps_r, tess_r),
         health_audit,
         fs_res,
@@ -322,7 +313,7 @@ pub(super) async fn hydrate_all_domains_async(
         net_fut,
         bt_fut,
         ppd_fut,
-        hw_proc_fut,
+        hw_fut,
         sysops_fut,
         audit_fut,
         fs_fut,
@@ -339,7 +330,6 @@ pub(super) async fn hydrate_all_domains_async(
     data.bluetooth = bluetooth;
     data.ppd_profile = ppd_profile;
     data.telemetry = telemetry;
-    data.top_cpu_procs = top_cpu_procs;
 
     if let Ok(st) = storage_r {
         data.storage_overview = st;

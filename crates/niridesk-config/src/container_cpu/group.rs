@@ -44,9 +44,15 @@ fn layout(key: &Key, path: &str) -> bool {
             } else {
                 "libpod"
             };
-            path == format!(
+            let scope = format!(
                 "/user.slice/user-{uid}.slice/user@{uid}.service/user.slice/{name}-{id}.scope"
-            )
+            );
+            // crun defaults to a child named "container" under the transient
+            // systemd scope. An OCI annotation can replace it. Never infer a
+            // target from a prefix, an arbitrary annotation or a Docker path.
+            path == scope
+                || (matches!(key.engine, Engine::UserPodman(_))
+                    && path.strip_suffix("/container") == Some(scope.as_str()))
         }
     }
 }
@@ -98,6 +104,27 @@ fn clipping(configured: &str, effective: &Mask, parent: &Mask) -> bool {
         } else {
             configured != effective.text
         }
+}
+
+fn single_child(stats: &str) -> io::Result<bool> {
+    Ok(identity::item(stats, "nr_descendants ")? == "1"
+        && identity::item(stats, "nr_dying_descendants ")? == "0")
+}
+
+// Require a dedicated empty scope containing exactly the named leaf. A
+// scope shared with conmon, other workloads or a retiring child is ambiguous.
+// Empty cgroup membership files are zero bytes, unlike controller attributes.
+fn check_podman_scope(dir: &File, owner: u32) -> io::Result<()> {
+    if !single_child(&read(dir, "cgroup.stat", owner)?.1)? {
+        return Err(denied());
+    }
+    for name in ["cgroup.procs", "cgroup.threads"] {
+        let (mut tasks, _) = file(dir, name, OFlags::RDONLY, owner)?;
+        if tasks.read(&mut [0])? != 0 {
+            return Err(denied());
+        }
+    }
+    Ok(())
 }
 
 fn layer(dir: &File, key: &Key, parent: &Layer, leaf: bool) -> io::Result<Layer> {
@@ -206,6 +233,9 @@ impl Group {
                 chain.last().ok_or_else(unavailable)?,
                 parts.peek().is_none(),
             )?;
+            if matches!(key.engine, Engine::UserPodman(_)) && parts.peek() == Some(&"container") {
+                check_podman_scope(&dir, key.engine.owner())?;
+            }
             // On cgroup2 a controller cannot reappear below a parent that
             // does not expose it. Refuse inconsistent or moving hierarchies.
             if chain.len() > 1
@@ -288,6 +318,47 @@ mod tests {
         ] {
             assert!(!layout(&system, &path) && !layout(&personal, &path));
         }
+    }
+
+    #[test]
+    fn crun_payload_is_the_exact_child_of_one_personal_libpod_scope() {
+        let id = "a".repeat(64);
+        let scope =
+            format!("/user.slice/user-55.slice/user@55.service/user.slice/libpod-{id}.scope");
+        let path = format!("{scope}/container");
+        let podman = Key::new(Engine::UserPodman(55), &id, 24).unwrap();
+        assert!(layout(&podman, &path));
+        for other in [
+            Engine::SystemDocker,
+            Engine::UserDocker(55),
+            Engine::UserPodman(56),
+        ] {
+            assert!(!layout(&Key::new(other, &id, 24).unwrap(), &path));
+        }
+        let docker = Key::new(Engine::UserDocker(55), &id, 24).unwrap();
+        assert!(!layout(&docker, &path.replace("libpod-", "docker-")));
+        for alias in [
+            path.replace(&id, &"b".repeat(64)),
+            path.replace(&id, &id[..12]),
+            path.replace("user@55", "user@56"),
+            path.replace("/user.slice/libpod-", "/app.slice/libpod-"),
+            format!("{scope}/conmon"),
+            format!("{scope}/custom/container"),
+            format!("{scope}//container"),
+            format!("{path}/container"),
+            format!("{path}/../container"),
+        ] {
+            assert!(!layout(&podman, &alias));
+        }
+        let stats = |live, dying| format!("nr_descendants {live}\nnr_dying_descendants {dying}");
+        assert_eq!(single_child(&stats(1, 0)).ok(), Some(true));
+        for (live, dying) in [(0, 0), (2, 0), (1, 1)] {
+            assert_eq!(single_child(&stats(live, dying)).ok(), Some(false));
+        }
+        assert!(single_child("nr_descendants 1").is_err());
+        assert!(
+            single_child("nr_descendants 1\nnr_descendants 1\nnr_dying_descendants 0").is_err()
+        );
     }
 
     #[test]

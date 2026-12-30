@@ -55,7 +55,8 @@ fn proc_sampler_and_terminate_user_process_enforce_guards() {
     assert!(terminate_user_process(1, false).is_err());
     assert!(terminate_user_process(std::process::id() as i32, false).is_err());
 
-    let all_procs = ProcessSampler::new().sample_all_processes();
+    let mut sampler = ProcessSampler::new();
+    let all_procs = sampler.sample_all_processes();
     let (cpu, memory) = ProcessSampler::rank_sample(all_procs.clone(), 10);
     assert_eq!(cpu.len(), all_procs.len().min(10));
     assert_eq!(cpu, all_procs[..cpu.len()]);
@@ -73,6 +74,19 @@ fn proc_sampler_and_terminate_user_process_enforce_guards() {
     assert!(me.ppid > 0, "expected parsed PPid > 0");
     assert!(me.owned_by_current_user);
     assert!(me.effective_mem_kib() > 0);
+
+    let mut saw_self = false;
+    let rows = sampler.sample_task_rows(|| true, |row| {
+        if row.pid == self_pid {
+            saw_self = !row.cmdline.is_empty();
+        }
+    }).expect("active task sample");
+    assert!(saw_self);
+    assert!(rows.iter().all(|row| row.cmdline.is_empty() && row.cmdline.capacity() == 0));
+    assert!(rows.iter().any(|row| row.pid == self_pid));
+    let active = std::cell::Cell::new(true);
+    assert!(sampler.sample_task_rows(|| active.get(), |_| active.set(false)).is_none());
+    assert!(sampler.sample_task_rows(|| false, |_| panic!("hidden")).is_none());
 
     let stat_sample = "9876 (Web Content (GPU) 1) S 1000 9876 9876 0 -1 4194304 100 0 0 0 120 45 0 0 15 -5 12 0 123456 99999\n";
     let (comm, ppid, ticks, start) = parse_proc_stat_fields(stat_sample).unwrap();

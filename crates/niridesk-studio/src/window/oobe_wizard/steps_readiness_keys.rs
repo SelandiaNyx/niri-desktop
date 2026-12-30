@@ -113,8 +113,8 @@ pub(super) const OOBE_SHORTCUTS: [OobeShortcutSpec; 8] = [
         keys: "Ctrl + K",
         title_zh: "控制中心直达搜索",
         title_en: "Studio Quick Jump",
-        desc_zh: "在本窗口内模糊直达任意设置卡片",
-        desc_en: "Fuzzy-jump to any setting card in Studio",
+        desc_zh: "关闭引导后，查找应用管理、服务、进程或配置文件",
+        desc_en: "After setup, find apps, services, processes or settings",
     },
 ];
 

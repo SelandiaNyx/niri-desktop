@@ -101,7 +101,7 @@ pub use crate::pam::{
     verify_user_password_async,
 };
 pub use crate::process_ctrl::{
-    ProcStatusFields, ProcessDetailInfo, PriorityError, ProcessTarget, TargetError, UserSignal, set_target_priority, inspect_process_detail,
+    ProcStatusFields, ProcessDetailInfo, PriorityError, ProcessTarget, TargetError, UserSignal, set_target_priority, inspect_process_arguments, inspect_process_detail,
     parse_proc_cgroup_path, parse_proc_stat_nice, parse_proc_status_fields, set_process_nice,
     suspend_or_resume_process, verify_user_controllable_pid,
 };

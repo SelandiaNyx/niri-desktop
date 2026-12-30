@@ -2,7 +2,7 @@
 //! execution for the `Ctrl+K` jump overlay.
 //!
 //! - **Owns**: `JumpOverlayState`, `build_close_fn`, `install_scrim_click_dismiss`,
-//!   `build_execute_hit_fn`, `wire_activation_signals`, and `build_toggle_fn`.
+//!   `build_execute_hit_fn`, and `build_toggle_fn`.
 //! - **Does NOT own**: Widget construction (`view`), keyboard shortcuts (`shortcuts`),
 //!   or Bidi/control sanitization rules (`sanitize`).
 //! - **Lifecycle & focus invariants**:
@@ -22,13 +22,14 @@ use niridesk_ipc::StudioTab;
 use super::sanitize::sanitize_query_seed;
 use super::view::OverlayWidgets;
 use crate::domains::DomainCoordinator;
-use crate::search_jump::{JumpAction, ScoredJumpItem};
+use crate::search_jump::{JumpAction, ScoredJumpItem, installed_section};
 use crate::window::nav_history::{CloseJumpFn, NavigateCardFn, RecordHistoryFn, ToggleJumpFn};
 
 /// Shared mutable overlay state shared across actions, view, and key controllers.
 pub(super) struct JumpOverlayState {
     pub prev_focus: Rc<RefCell<Option<glib::WeakRef<gtk4::Widget>>>>,
     pub current_hits: Rc<RefCell<Vec<ScoredJumpItem>>>,
+    pub rendered: Rc<RefCell<Option<String>>>,
 }
 
 impl JumpOverlayState {
@@ -36,6 +37,7 @@ impl JumpOverlayState {
         Self {
             prev_focus: Rc::new(RefCell::new(None)),
             current_hits: Rc::new(RefCell::new(Vec::new())),
+            rendered: Rc::default(),
         }
     }
 }
@@ -113,14 +115,29 @@ pub(super) fn build_execute_hit_fn(
     pending_post_hydrate_card: Rc<RefCell<Option<(StudioTab, String)>>>,
 ) -> Rc<dyn Fn(usize)> {
     let hits_ref = Rc::clone(&state.current_hits);
+    let rendered = Rc::clone(&state.rendered);
+    let entry = widgets.search_entry.downgrade();
     let scrim_c = widgets.scrim.downgrade();
     let rev_c = widgets.dialog_revealer.downgrade();
     let prev_c = Rc::clone(&state.prev_focus);
     let coord_c = coord.clone();
 
     Rc::new(move |idx: usize| {
-        let action_opt = hits_ref.borrow().get(idx).map(|s| s.item.action.clone());
-        let Some(action) = action_opt else {
+        let Some(entry) = entry.upgrade() else {
+            return;
+        };
+        let query = sanitize_query_seed(&entry.text());
+        if !entry.is_mapped()
+            || coord_c.active_oobe.get()
+            || rendered.borrow().as_deref() != Some(query.as_str())
+        {
+            return;
+        }
+        let selected = hits_ref
+            .borrow()
+            .get(idx)
+            .map(|s| (s.item.action.clone(), installed_section(&s.item, &query)));
+        let Some((action, section)) = selected else {
             return;
         };
         // Reset Revealer state alongside scrim visibility so subsequent Ctrl+K opens
@@ -136,6 +153,24 @@ pub(super) fn build_execute_hit_fn(
         match action {
             JumpAction::NavigateCard { tab, card_id } => {
                 navigate_card_fn(tab, card_id, false);
+                if let Some(section) = section {
+                    if !coord_c.select_installed_section(section) {
+                        coord_c.toast(niridesk_design::tr(
+                            coord_c.locale.get(),
+                            "当前无法打开该软件列表，请重新选择。",
+                            "That software list is unavailable. Select it again.",
+                        ));
+                    }
+                } else if matches!(
+                    card_id,
+                    "services-systemd" | "perf-processes" | "configs-editor"
+                ) && let Some(card) = coord_c.active_card_widget(card_id)
+                    && let Some(entry) = super::shortcuts::find_visible_search_entry(&card)
+                {
+                    // Let the user continue typing, without selecting a
+                    // PID, opening a document or changing a service.
+                    let _ = entry.grab_focus();
+                }
             }
             JumpAction::ApplyThemePreset { preset_id } => {
                 record_history_fn(StudioTab::Appearance, Some("appearance-presets"));
@@ -168,40 +203,6 @@ pub(super) fn build_execute_hit_fn(
             }
         }
     })
-}
-
-/// Wire search-changed, row-activated, and Enter (`activate`) signals using `WeakRef`.
-pub(super) fn wire_activation_signals(
-    widgets: &OverlayWidgets,
-    repopulate: &Rc<dyn Fn(&str)>,
-    execute_hit: &Rc<dyn Fn(usize)>,
-) {
-    {
-        let repop = Rc::clone(repopulate);
-        widgets.search_entry.connect_search_changed(move |entry| {
-            repop(&entry.text());
-        });
-    }
-    {
-        let exec = Rc::clone(execute_hit);
-        widgets.results_list.connect_row_activated(move |_, row| {
-            if let Ok(idx) = usize::try_from(row.index()) {
-                exec(idx);
-            }
-        });
-    }
-    {
-        let exec = Rc::clone(execute_hit);
-        let list_w = widgets.results_list.downgrade();
-        widgets.search_entry.connect_activate(move |_| {
-            let idx = list_w
-                .upgrade()
-                .and_then(|l| l.selected_row())
-                .and_then(|r| usize::try_from(r.index()).ok())
-                .unwrap_or(0);
-            exec(idx);
-        });
-    }
 }
 
 /// Build the toggle closure that opens/closes the overlay or opens it with a sanitized seed.

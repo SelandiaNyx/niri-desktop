@@ -1,20 +1,21 @@
 //! Stateful delta-based `HardwareMonitor` sampler aggregating CPU, RAPL/energy, memory,
 //! disks, thermals, active multi-vendor GPUs (`fdinfo` + `nvidia-smi` fallback), and network.
 //!
-//! Device selection, runtime PM and hotplug are isolated in gpu_sampler.
-use std::path::PathBuf;
+//! GPU checks live in gpu_sampler. CPU and DIMM readings share a passive
+//! hwmon scan. Per-drive SMART queries stay in the Storage inspector.
+use std::path::Path;
 use std::time::Instant;
 
 use super::cpu::Counters;
 use super::cpu_mem_net::{
-    discover_cpu_package_temp_path, read_primary_ipv4, read_primary_net_bytes,
-    sample_cpu_package_temp_c, sample_disk_statvfs, sample_memory, sample_nvme_and_dimm_thermals,
+    read_primary_ipv4, read_primary_net_bytes, sample_disk_statvfs, sample_memory,
 };
 use super::frequency::FrequencyCache;
 use super::gpu_sampler::GpuSampler;
+use super::temperatures;
 use super::types::{
     CpuTelemetry, GpuDeviceInfo, HardwareError, NetBytesReading, NetworkTelemetry,
-    SystemTelemetrySnapshot, millidegrees_to_celsius, read_i64_sysfs,
+    SystemTelemetrySnapshot,
 };
 
 /// On-demand readings for the rail and Studio. No idle timer lives here.
@@ -23,7 +24,7 @@ pub struct HardwareMonitor {
     clocks: FrequencyCache,
     graphics: GpuSampler,
     prev_net: Option<NetBytesReading>,
-    cpu_temp_path: Option<PathBuf>,
+    temperatures: temperatures::Sampler,
 }
 
 impl Default for HardwareMonitor {
@@ -39,7 +40,7 @@ impl HardwareMonitor {
             clocks: FrequencyCache::default(),
             graphics: GpuSampler::default(),
             prev_net: None,
-            cpu_temp_path: discover_cpu_package_temp_path(),
+            temperatures: temperatures::Sampler::default(),
         };
         // Prime baseline counters (`t0`) so the very next `sample()` yields real deltas.
         monitor.prime_baselines();
@@ -66,30 +67,28 @@ impl HardwareMonitor {
         }
     }
 
-    /// Capture a system snapshot, including optional GPU telemetry.
+    /// Capture Rail telemetry, including memory and eligible GPU sensors.
+    /// A missing sensor is never reported as a zero-degree reading.
     pub fn sample(&mut self) -> Result<SystemTelemetrySnapshot, HardwareError> {
-        self.sample_with_sensors(true)
+        self.sample_with_memory_temperature(true)
     }
 
-    /// Studio has its own explicitly confirmed, per-drive sensor path.
-    /// Opening a window or visiting the performance page must never wake
-    /// a drive for a temperature that the dashboard does not even show.
+    /// Studio uses its own dedicated panel for the memory sensor matrix.
     pub fn sample_for_studio(&mut self) -> Result<SystemTelemetrySnapshot, HardwareError> {
-        self.sample_with_sensors(false)
+        self.sample_with_memory_temperature(false)
     }
 
-    fn sample_with_sensors(&mut self, sensors: bool) -> Result<SystemTelemetrySnapshot, HardwareError> {
-        let cpu = self.sample_cpu()?;
+    fn sample_with_memory_temperature(
+        &mut self,
+        include_memory: bool,
+    ) -> Result<SystemTelemetrySnapshot, HardwareError> {
+        let temperatures = self.temperatures.sample(Path::new("/sys"), include_memory);
+        let cpu = self.sample_cpu(temperatures.package)?;
         let memory = sample_memory()?;
         // The dashboard only shows root usage. The storage view separately
         // enumerates actual mounts. Sampling guessed paths here can block
         // on a user automount or force a sleeping data disk to spin up.
         let disks = sample_disk_statvfs("/").into_iter().collect();
-        let nvme_temps = if sensors {
-            sample_nvme_and_dimm_thermals()
-        } else {
-            Vec::new()
-        };
         let gpus = self.graphics.sample();
         let network = self.sample_network();
 
@@ -97,7 +96,7 @@ impl HardwareMonitor {
             cpu,
             memory,
             disks,
-            nvme_temps,
+            nvme_temps: temperatures.memory,
             gpus,
             network,
         })
@@ -144,15 +143,9 @@ impl HardwareMonitor {
         }
     }
 
-    fn sample_cpu(&mut self) -> Result<CpuTelemetry, HardwareError> {
+    fn sample_cpu(&mut self, package_temp_c: Option<f32>) -> Result<CpuTelemetry, HardwareError> {
         let (usage_percent, per_core_percent, changed) = self.cpu.advance(Counters::read()?);
         let clocks = self.clocks.sample(changed);
-        let package_temp_c = self
-            .cpu_temp_path
-            .as_deref()
-            .and_then(read_i64_sysfs)
-            .and_then(millidegrees_to_celsius)
-            .or_else(sample_cpu_package_temp_c);
 
         Ok(CpuTelemetry {
             usage_percent,

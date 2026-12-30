@@ -13,7 +13,7 @@ pub use control::{
 };
 pub use niridesk_process::{ProcessTarget, TargetError, UserSignal};
 pub use proc_inspect::{
-    ProcStatusFields, ProcessDetailInfo, inspect_process_detail, parse_proc_cgroup_path,
+    ProcStatusFields, ProcessDetailInfo, inspect_process_arguments, inspect_process_detail, parse_proc_cgroup_path,
     parse_proc_stat_nice, parse_proc_status_fields,
 };
 pub(crate) use proc_inspect::{

@@ -101,6 +101,7 @@ fn inspects_current_process_detail_live() {
     let self_pid = std::process::id() as i32;
     let info = inspect_process_detail(self_pid).expect("self process should be inspectable");
     assert_eq!(info.pid, self_pid);
+    assert!(info.cmdline.is_empty());
     assert!(info.ppid > 0);
     assert!(info.threads >= 1);
     assert!(!info.state.is_empty());
@@ -152,7 +153,7 @@ async fn controls_ephemeral_child_process_safely() {
         }
     }
 
-    let child = match std::process::Command::new("sleep")
+    let mut child = match std::process::Command::new("sleep")
         .arg("30")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -167,6 +168,9 @@ async fn controls_ephemeral_child_process_safely() {
     verify_user_controllable_pid(pid).expect("child owned by current user must be controllable");
     let detail = inspect_process_detail(pid).expect("child should be inspectable");
     assert_eq!(detail.pid, pid);
+    assert!(detail.cmdline.is_empty());
+    let target = ProcessTarget::observe(pid).expect("verified test process");
+    assert_eq!(inspect_process_arguments(target).unwrap(), "sleep 30");
 
     suspend_or_resume_process(pid, true).expect("SIGSTOP should succeed on owned child");
     suspend_or_resume_process(pid, false).expect("SIGCONT should succeed on owned child");
@@ -187,6 +191,9 @@ async fn controls_ephemeral_child_process_safely() {
         set_process_nice(pid, 25).await,
         Err(SystemOpsError::Validation(_))
     ));
+    child.0.kill().unwrap();
+    child.0.wait().unwrap();
+    assert!(inspect_process_arguments(target).is_err());
 }
 
 #[test]

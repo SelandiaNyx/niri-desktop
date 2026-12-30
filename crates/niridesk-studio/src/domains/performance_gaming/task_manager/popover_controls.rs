@@ -1,4 +1,8 @@
-//! Per-process detail & management popover constructor (`build_process_manage_popover`).
+//! Build process details and controls. Only a checked process identity may
+//! request privileged operations. Resource widgets and argument previews are
+//! scoped to this popover and are populated by separate workers.
+
+mod resources;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -59,20 +63,26 @@ pub(super) fn build_process_manage_popover(
         let ren_slot = render_slot.clone();
         let ref_slot = refresh_slot.clone();
         let dirty = Rc::clone(&dirty_flag);
-        popover.connect_closed(move |_| {
+        let anchor = menu_btn.downgrade();
+        popover.connect_closed(move |pop| {
             if c_flag.replace(false) {
                 cnt.set(cnt.get().saturating_sub(1));
             }
+            // Do not reuse the last process's details on a subsequent open.
+            if let Some(button) = anchor.upgrade()
+                && button.popover().as_ref() == Some(pop)
+            {
+                button.set_popover(None::<&gtk4::Popover>);
+            }
             if cnt.get() == 0 {
-                if dirty.replace(false) {
-                    if let Some(rc) = ref_slot.upgrade()
-                        && let Some(ref f) = *rc.borrow()
-                    {
-                        f();
-                    }
-                } else if pend.replace(false)
-                    && let Some(rc) = ren_slot.upgrade()
-                    && let Some(ref f) = *rc.borrow()
+                let slot = if dirty.replace(false) {
+                    &ref_slot
+                } else if pend.replace(false) {
+                    &ren_slot
+                } else {
+                    return;
+                };
+                if let Some(f) = slot.upgrade().and_then(|rc| rc.borrow().clone())
                 {
                     f();
                 }
@@ -115,11 +125,7 @@ pub(super) fn build_process_manage_popover(
     title_lbl.set_halign(gtk4::Align::Start);
     configure_ellipsize(&title_lbl, 28);
 
-    let init_sub = if proc.cmdline.trim().is_empty() {
-        proc.name.trim()
-    } else {
-        proc.cmdline.trim()
-    };
+    let init_sub = proc.name.trim();
     let sub_lbl = gtk4::Label::new(Some(init_sub));
     sub_lbl.add_css_class("nd-caption");
     sub_lbl.add_css_class("nd-user-content");
@@ -205,107 +211,16 @@ pub(super) fn build_process_manage_popover(
     detail_grid.attach(&cgroup_val, 1, 4, 3, 1);
 
     detail_card.append(&detail_grid);
+    if is_user_controllable
+        && let Some(target) = proc.target.filter(|target| target.pid() == proc.pid)
+    {
+        super::arguments::append_preview(
+            &detail_card, &pop_refresh_btn, target, rt, coord, loc,
+        );
+    }
     pop_list.append(&detail_card);
 
-    // Per-Process Disk I/O & Open FD Breakdown row
-    let io_fd_card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    io_fd_card.add_css_class("nd-row");
-
-    let io_fd_head = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let io_fd_title = gtk4::Label::new(Some(tr(
-        loc,
-        "磁盘读写与文件描述符 FD",
-        "Disk I/O & Open FD Breakdown",
-    )));
-    io_fd_title.add_css_class("nd-row-title");
-    io_fd_title.set_halign(gtk4::Align::Start);
-    io_fd_title.set_hexpand(true);
-
-    let io_fd_badge = gtk4::Label::new(None);
-    set_badge_state(
-        &io_fd_badge,
-        BadgeKind::Neutral,
-        tr(loc, "读取中…", "Loading..."),
-    );
-    io_fd_badge.add_css_class("nd-tabular");
-    io_fd_head.append(&io_fd_title);
-    io_fd_head.append(&io_fd_badge);
-    io_fd_card.append(&io_fd_head);
-
-    let io_grid = gtk4::Grid::builder()
-        .column_spacing(10)
-        .row_spacing(4)
-        .hexpand(true)
-        .build();
-    let (disk_io_k, disk_io_val) =
-        make_detail_kv_labels(tr(loc, "磁盘读 / 写", "Disk Read / Write"), true, false);
-    let (char_io_k, char_io_val) =
-        make_detail_kv_labels(tr(loc, "字符读 / 写", "Char Read / Write"), true, false);
-    io_grid.attach(&disk_io_k, 0, 0, 1, 1);
-    io_grid.attach(&disk_io_val, 1, 0, 1, 1);
-    io_grid.attach(&char_io_k, 2, 0, 1, 1);
-    io_grid.attach(&char_io_val, 3, 0, 1, 1);
-    io_fd_card.append(&io_grid);
-
-    let fd_flow = gtk4::FlowBox::builder()
-        .selection_mode(gtk4::SelectionMode::None)
-        .row_spacing(4)
-        .column_spacing(6)
-        .max_children_per_line(4)
-        .hexpand(true)
-        .build();
-    io_fd_card.append(&fd_flow);
-
-    let dev_paths_lbl = gtk4::Label::new(None);
-    dev_paths_lbl.add_css_class("nd-caption");
-    dev_paths_lbl.add_css_class("nd-user-content");
-    dev_paths_lbl.set_halign(gtk4::Align::Start);
-    dev_paths_lbl.set_xalign(0.0);
-    dev_paths_lbl.set_wrap(true);
-    dev_paths_lbl.set_visible(false);
-    io_fd_card.append(&dev_paths_lbl);
-
-    let io_fd_note_lbl = gtk4::Label::new(None);
-    io_fd_note_lbl.add_css_class("nd-caption");
-    io_fd_note_lbl.set_halign(gtk4::Align::Start);
-    io_fd_note_lbl.set_xalign(0.0);
-    io_fd_note_lbl.set_wrap(true);
-    io_fd_note_lbl.set_visible(false);
-    io_fd_card.append(&io_fd_note_lbl);
-    pop_list.append(&io_fd_card);
-
-    // Active TCP/UDP Sockets row
-    let sockets_card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    sockets_card.add_css_class("nd-row");
-
-    let sock_head = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let sock_title = gtk4::Label::new(Some(tr(
-        loc,
-        "活跃 TCP / UDP 套接字",
-        "Active TCP / UDP Sockets",
-    )));
-    sock_title.add_css_class("nd-row-title");
-    sock_title.set_halign(gtk4::Align::Start);
-    sock_title.set_hexpand(true);
-
-    let sock_count_badge = gtk4::Label::new(Some("0"));
-    sock_count_badge.add_css_class("nd-badge");
-    sock_count_badge.add_css_class("nd-tabular");
-    sock_head.append(&sock_title);
-    sock_head.append(&sock_count_badge);
-    sockets_card.append(&sock_head);
-
-    let sock_list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-    let sock_scroller = gtk4::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk4::PolicyType::Never)
-        .vscrollbar_policy(gtk4::PolicyType::Automatic)
-        .max_content_height(150)
-        .propagate_natural_height(true)
-        .hexpand(true)
-        .child(&sock_list_box)
-        .build();
-    sockets_card.append(&sock_scroller);
-    pop_list.append(&sockets_card);
+    let resources = resources::append(&pop_list, loc);
 
     let prio_card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     prio_card.add_css_class("nd-row");
@@ -422,7 +337,7 @@ pub(super) fn build_process_manage_popover(
     root.append(&pop_msg_lbl);
 
     let target_pid = proc.pid;
-    let disp_name = localize_process_label(&proc.name, &proc.cmdline, target_pid, loc);
+    let disp_name = localize_process_label(&proc.name, "", target_pid, loc);
 
 
     let reload_detail = build_reload_detail_fn(PopoverInspectWidgets {
@@ -439,14 +354,14 @@ pub(super) fn build_process_manage_popover(
         rss_val: &rss_val,
         cpus_val: &cpus_val,
         cgroup_val: &cgroup_val,
-        io_fd_badge: &io_fd_badge,
-        disk_io_val: &disk_io_val,
-        char_io_val: &char_io_val,
-        fd_flow: &fd_flow,
-        dev_paths_lbl: &dev_paths_lbl,
-        io_fd_note_lbl: &io_fd_note_lbl,
-        sock_badge: &sock_count_badge,
-        sock_list_box: &sock_list_box,
+        io_fd_badge: &resources.io_fd_badge,
+        disk_io_val: &resources.disk_io_val,
+        char_io_val: &resources.char_io_val,
+        fd_flow: &resources.fd_flow,
+        dev_paths_lbl: &resources.dev_paths_lbl,
+        io_fd_note_lbl: &resources.io_fd_note_lbl,
+        sock_badge: &resources.sock_count_badge,
+        sock_list_box: &resources.sock_list_box,
         prio_btns: &prio_btns,
         aff_btns: &aff_btns,
         pause_btn: &pause_btn,

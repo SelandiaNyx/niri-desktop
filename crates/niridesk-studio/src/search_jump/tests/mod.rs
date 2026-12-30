@@ -13,6 +13,7 @@ use niridesk_sys::NiriKeybind;
 use super::{JumpAction, JumpItem};
 
 mod catalog_and_resolve;
+mod intents;
 mod scroll_and_edges;
 
 fn make_jump_item(

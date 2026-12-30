@@ -100,7 +100,9 @@ pub(super) fn wire_popover_actions(ctx: PopoverActionsCtx<'_>) {
         pop_msg_lbl: ctx.pop_msg_lbl.downgrade(),
         root_w: ctx.root.downgrade(),
         dirty_flag: Rc::clone(ctx.dirty_flag),
-        reload_detail: Rc::clone(ctx.reload_detail),
+        // The refresh button owns the loader, which in turn updates pause
+        // and priority buttons. Their actions must not retain the loader.
+        reload_detail: Rc::downgrade(ctx.reload_detail),
         op_busy,
         set_controls_sensitive,
         target,

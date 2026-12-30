@@ -77,7 +77,6 @@ impl StudioServices {
         let niri = self.niri.clone();
         let audio = self.audio.clone();
         let hw_monitor = Arc::clone(&self.hw_monitor);
-        let proc_sampler = Arc::clone(&self.process_sampler);
         let niri_root = self.niri_root_config.clone();
 
         async move {
@@ -100,7 +99,6 @@ impl StudioServices {
                 niri.as_ref(),
                 &audio,
                 &hw_monitor,
-                &proc_sampler,
                 &niri_root,
             );
             let (mut data, keybinds) = tokio::join!(domains, shortcuts);

@@ -412,6 +412,23 @@ use std::time::Instant;
             network: NetworkTelemetry::default(),
         };
         assert_eq!(snap.memory_temp_c(), Some(41.0));
+
+        // The historical field held both drive and DIMM records. Archived
+        // drive-only snapshots must never become a zero or a CPU reading.
+        let mut legacy = snap;
+        legacy.nvme_temps[0] = ThermalSensor {
+            subsystem: "nvme".into(),
+            label: "archived drive".into(),
+            temp_c: 89.0,
+        };
+        let json = serde_json::to_value(&legacy).unwrap();
+        assert_eq!(json["nvme_temps"][0]["subsystem"], "nvme");
+        let mut restored: SystemTelemetrySnapshot = serde_json::from_value(json).unwrap();
+        assert_eq!(restored.memory_temp_c(), Some(41.0));
+        restored.nvme_temps.truncate(1);
+        assert_eq!(restored.memory_temp_c(), None);
+        restored.nvme_temps.clear();
+        assert_eq!(restored.memory_temp_c(), None);
     }
 
     #[test]

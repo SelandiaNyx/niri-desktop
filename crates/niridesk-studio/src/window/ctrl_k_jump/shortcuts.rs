@@ -11,6 +11,7 @@
 //!   - `Alt+Home` (not `Ctrl+Home`) switches to Overview so `TextView` config editors retain
 //!     standard document-start navigation.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use libadwaita::prelude::*;
@@ -39,12 +40,29 @@ pub(crate) fn tab_for_digit_shortcut(keyval: gdk4::Key) -> Option<StudioTab> {
 
 /// Depth-first search for the first visible, sensitive `SearchEntry` under `root`.
 pub(super) fn find_visible_search_entry(root: &gtk4::Widget) -> Option<gtk4::SearchEntry> {
-    if !root.is_visible() {
+    // Stack keeps hidden pages visible as properties, and can even keep
+    // the outgoing one mapped during a crossfade. Follow its live child.
+    if !root.is_mapped()
+        || !root.is_visible()
+        || !root.is_child_visible()
+        || !root.is_sensitive()
+        || !root.can_focus()
+    {
         return None;
     }
-    if let Some(se) = root.downcast_ref::<gtk4::SearchEntry>()
-        && se.is_sensitive()
+    if let Some(stack) = root.downcast_ref::<gtk4::Stack>() {
+        return stack
+            .visible_child()
+            .as_ref()
+            .and_then(find_visible_search_entry);
+    }
+    if let Some(revealer) = root.downcast_ref::<gtk4::Revealer>()
+        && !revealer.reveals_child()
     {
+        return None;
+    }
+    // GtkSearchEntry may delegate focus to its internal GtkText.
+    if let Some(se) = root.downcast_ref::<gtk4::SearchEntry>() {
         return Some(se.clone());
     }
     let mut child = root.first_child();
@@ -112,7 +130,9 @@ pub(super) fn install_entry_key_controller(
     widgets: &OverlayWidgets,
     state: &JumpOverlayState,
     close_jump: &CloseJumpFn,
+    sync: &Rc<dyn Fn()>,
 ) {
+    let sync = Rc::clone(sync);
     let key_ctrl = gtk4::EventControllerKey::new();
     key_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
     let list_w = widgets.results_list.downgrade();
@@ -125,14 +145,21 @@ pub(super) fn install_entry_key_controller(
             close_esc();
             return glib::Propagation::Stop;
         }
-        if keyval == gdk4::Key::Down || keyval == gdk4::Key::Up {
+        if matches!(
+            keyval,
+            gdk4::Key::Down | gdk4::Key::Up | gdk4::Key::KP_Down | gdk4::Key::KP_Up
+        ) {
+            sync();
             let (Some(list_now), Some(scroll_now)) = (list_w.upgrade(), scroll_w.upgrade()) else {
                 return glib::Propagation::Proceed;
             };
             let len = hits_ref.borrow().len();
             let cur = list_now.selected_row().map_or(0, |r| r.index());
-            if let Some(next_idx) = next_selection_index(cur, len, keyval == gdk4::Key::Down)
-                && let Ok(next_i32) = i32::try_from(next_idx)
+            if let Some(next_idx) = next_selection_index(
+                cur,
+                len,
+                matches!(keyval, gdk4::Key::Down | gdk4::Key::KP_Down),
+            ) && let Ok(next_i32) = i32::try_from(next_idx)
                 && let Some(row) = list_now.row_at_index(next_i32)
             {
                 list_now.select_row(Some(&row));
@@ -162,7 +189,8 @@ pub(super) fn install_entry_key_controller(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn install_window_key_controller(
     window: &libadwaita::ApplicationWindow,
-    scrim: &gtk4::Box,
+    widgets: &OverlayWidgets,
+    welcome_open: Rc<Cell<bool>>,
     stack: &gtk4::Stack,
     toggle_fn: &ToggleJumpFn,
     close_jump: &CloseJumpFn,
@@ -174,7 +202,8 @@ pub(super) fn install_window_key_controller(
     win_keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
     let tj = Rc::clone(toggle_fn);
     let close_w = Rc::clone(close_jump);
-    let scrim_w = scrim.downgrade();
+    let scrim_w = widgets.scrim.downgrade();
+    let entry_w = widgets.search_entry.downgrade();
     let stack_w = stack.downgrade();
     let window_w = window.downgrade();
 
@@ -189,25 +218,33 @@ pub(super) fn install_window_key_controller(
             }
             return glib::Propagation::Proceed;
         }
+        // The welcome overlay sits above this jump overlay. Routing
+        // keyboard input behind it could execute a command out of view.
+        if welcome_open.get() {
+            return glib::Propagation::Proceed;
+        }
         let ctrl = state.contains(gdk4::ModifierType::CONTROL_MASK);
         let alt = state.contains(gdk4::ModifierType::ALT_MASK);
         let super_mod = state.contains(gdk4::ModifierType::SUPER_MASK);
         let scrim_vis = scrim_w.upgrade().is_some_and(|s| s.is_visible());
 
-        if ctrl && !alt && (keyval == gdk4::Key::k || keyval == gdk4::Key::K) {
+        if ctrl && !alt && !super_mod && (keyval == gdk4::Key::k || keyval == gdk4::Key::K) {
             tj(None);
             return glib::Propagation::Stop;
         }
-        if ctrl && !alt && (keyval == gdk4::Key::f || keyval == gdk4::Key::F) {
-            if !scrim_vis
-                && let Some(st) = stack_w.upgrade()
-                && let Some(vis_page) = st.visible_child()
-                && let Some(se) = find_visible_search_entry(&vis_page)
+        if ctrl && !alt && !super_mod && (keyval == gdk4::Key::f || keyval == gdk4::Key::F) {
+            if scrim_vis {
+                if let Some(entry) = entry_w.upgrade() {
+                    let _ = entry.grab_focus();
+                }
+            } else if !stack_w
+                .upgrade()
+                .and_then(|stack| stack.visible_child())
+                .and_then(|page| find_visible_search_entry(&page))
+                .is_some_and(|entry| entry.grab_focus())
             {
-                let _ = se.grab_focus();
-                return glib::Propagation::Stop;
+                tj(None);
             }
-            tj(None);
             return glib::Propagation::Stop;
         }
         if keyval == gdk4::Key::Escape && scrim_vis {

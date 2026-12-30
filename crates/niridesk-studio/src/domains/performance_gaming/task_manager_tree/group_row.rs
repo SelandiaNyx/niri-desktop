@@ -81,9 +81,6 @@ pub(super) fn build_expandable_group_widget(
     count_badge.set_valign(gtk4::Align::Center);
     title_box.append(&count_badge);
 
-    if let Some(ref cg) = group.cgroup_label {
-        title_box.set_tooltip_text(Some(cg));
-    }
     header_row.append(&title_box);
 
     if group.uses_drm_gpu {
@@ -263,9 +260,12 @@ pub(super) fn build_expandable_group_widget(
         let key = group.key.clone();
         let group_title = group.display_name.clone();
         let expanded_set = Rc::clone(expanded_groups);
-        let hdr_w = header_row;
-        let chev_w = chevron_btn.clone();
-        let kids_w = children_box;
+        // Both the chevron and the title gesture below own this callback.
+        // Capturing either widget or its parent strongly would retain every
+        // old group, including its control targets, after a live refresh.
+        let hdr_w = header_row.downgrade();
+        let chev_w = chevron_btn.downgrade();
+        let kids_w = children_box.downgrade();
         let pop_flag = populated;
         let nodes_rc = Rc::new(nodes_to_show);
         let rt_c = ctx.rt.clone();
@@ -279,6 +279,11 @@ pub(super) fn build_expandable_group_widget(
         let self_pid = ctx.self_pid;
 
         Rc::new(move || {
+            let (Some(hdr_w), Some(chev_w), Some(kids_w)) =
+                (hdr_w.upgrade(), chev_w.upgrade(), kids_w.upgrade())
+            else {
+                return;
+            };
             let now_open = !kids_w.is_visible();
             if now_open {
                 if !pop_flag.replace(true) {

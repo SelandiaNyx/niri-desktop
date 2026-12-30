@@ -17,6 +17,7 @@
 
 mod card_registry;
 mod hooks_and_toasts;
+mod installed;
 mod scroll_math;
 
 #[cfg(test)]
@@ -79,6 +80,7 @@ pub struct DomainCoordinator {
     pub(super) building_tab: Rc<Cell<Option<StudioTab>>>,
     pub apply_preset_hook: StrHook,
     pub inspect_keybind_hook: StrHook,
+    installed_jump: Rc<installed::Browser>,
     /// The editor owns a weak callback. Callers supply an existing catalog
     /// id only, never a path, raw content or an instruction to write.
     pub(in crate::domains) open_config_hook: StrHook,
@@ -128,6 +130,7 @@ impl DomainCoordinator {
             building_tab: Rc::new(Cell::new(None)),
             apply_preset_hook: Rc::new(RefCell::new(None)),
             inspect_keybind_hook: Rc::new(RefCell::new(None)),
+            installed_jump: Rc::default(),
             open_config_hook: Rc::default(),
             shortcut_index_hook: Rc::default(),
             shortcut_editing: Rc::default(),
@@ -191,6 +194,9 @@ impl DomainCoordinator {
     /// Drop card anchors, sub-tab routes, pending flash timers, and theme listeners registered
     /// while building `tab`, plus any entries whose weak widget refs have already been dropped.
     pub fn prune_tab(&self, tab: StudioTab) {
+        if tab == StudioTab::PackagesSecurity {
+            self.installed_jump.clear();
+        }
         let removed_cards: Vec<&'static str> = self
             .card_owners
             .borrow()
@@ -258,6 +264,7 @@ impl DomainCoordinator {
     }
 
     pub fn clear_for_rebuild(&self) {
+        self.installed_jump.clear();
         self.open_config_hook.borrow_mut().take();
         self.applications.replace(std::rc::Weak::new());
         self.generation.set(self.generation.get().wrapping_add(1));

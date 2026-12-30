@@ -95,6 +95,17 @@ impl DomainCoordinator {
             .is_some_and(|(_, card)| card.is_mapped() && card.width() > 0 && card.height() > 0)
     }
 
+    /// Only a card owned by the active tab can receive keyboard focus.
+    /// Looking for a filter across the full page could steal focus for a
+    /// sibling card or a page still fading out behind the selected one.
+    pub(crate) fn active_card_widget(&self, card_id: &str) -> Option<gtk4::Widget> {
+        if self.card_owners.borrow().get(card_id) != Some(&*self.active_tab.borrow()) {
+            return None;
+        }
+        let (_, card) = self.upgrade_card(card_id)?;
+        card.is_mapped().then_some(card)
+    }
+
     fn upgrade_card(&self, card_id: &str) -> Option<(gtk4::ScrolledWindow, gtk4::Widget)> {
         let (sc_w, card_w) = self.cards.borrow().get(card_id)?.clone();
         Some((sc_w.upgrade()?, card_w.upgrade()?))

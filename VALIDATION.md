@@ -12,14 +12,19 @@ NiriDesk 采用多层确定性验证门禁，所有检查均可在不干扰宿�
 
 ### 隔离环境与复验范围
 
+- 全局搜索运行 `cargo test --offline --locked -p niridesk-studio --lib -- search_jump:: window::ctrl_k_jump:: --test-threads=1 --nocapture`。双语控件测试仅在隔离的 Broadway 显示中执行，分别核对 `JUMP_GTK_VERIFIED ZhCn` 和 `JUMP_GTK_VERIFIED EnUs`。另在无网 Wayland 测试窗口重放快速输入后回车、方向键、鼠标选择和退出，核对旧行失效、焦点、软件分栏和主题预设未误触。
+
 Shell 守护进程的独立集成测试用 `gtk4-broadwayd` 建立本地 Unix 图形连接和单独的无激活总线，检查两种编码、服务注册、托盘、通知和退出清理。即使没有继承显示也运行这些测试。Wayland 图层和虚拟输入另按第 2 节验证。
 
+- 任务管理器运行 `cargo test --offline --locked -p niridesk-studio -p niridesk-sys --lib -- task_manager:: process_ctrl::`。在隔离桌面用带有合成参数的测试进程观察文件打开次数。核对启动、离开页面和重新进入时的采样差异，按编号可检索，按参数不应命中。查看、收起、刷新和切页后复核参数是否已清空。
+- 快捷键解析测试 `parses_packaged_keybindings_recursively_without_a_live_session` 用私有文件复现分布式配置。分别在普通检出及组可写归档中运行，确认归档模式不会传递给测试目录。再把一份实际引用的文件设为组可写，解析必须拒绝。
 - 存储检查用 `cargo test --offline --locked -p niridesk-sys -p niridesk-studio --lib -- timers_smart:: disks_mounts::`。合成挂载表覆盖叠加挂载、子卷、交换优先级、凭据隐藏和不可读文件。隔离的设备树用文件打开事件核对刷新清单不读取序列号、温度和固件。确认框默认取消。没有用真实磁盘验证唤醒行为。
 - 分区容量与移动介质运行 `cargo test --offline --locked -p niridesk-sys -p niridesk-studio --lib -- storage_drives:: disks_mounts:: hwmon_usb_power::`。私有总线另查单个卷的请求和拒绝条件。模拟传感器树核对启动、切页和自检时没有读取磁盘、未知芯片或休眠显卡动态数据。在一次性虚拟机中以普通用户通过真实 UDisks2 挂载虚拟 USB 卷，对照内核挂载标识、容量、读写模式和 `nosuid,nodev,noexec`。先卸载再用相同卷标与 UUID 重插，旧请求必须失效。Arch 默认内核、Zen 和长期支持内核分别覆盖整盘或分区，默认内核另测策略拒绝和 `fstab` 已接管的卷。
 - 栏上温度使用 `cargo test --offline --locked -p niridesk-sys -p niridesk-studio --lib -- rail_layout:: rail_modules_ui::`。在无宿主磁盘的虚拟机中同时加载模拟主板温度和空白 NVMe 控制器。用 inotify 核对三个重叠查询只读取一次主板传感器且不访问磁盘温度，再主动读取一次磁盘温度证明监听有效。
+- 常规遥测用 `cargo test --offline --locked -p niridesk-sys --lib -- hardware::temperatures::` 检查温度和传感器换号。在默认、Zen 和 LTS 内核的隔离来宾中并列放置虚拟内存传感器和空白磁盘，分别在内存传感器插入及移除后采样。核对实际打开的属性，常规采样应跳过磁盘温度与型号。再用存储页的查询路径读取所选设备，验证仍能获得温度。
 - 在构建发行版后运行 `./tools/check-studio-gallery.sh`。需要普通用户、可用的用户命名空间、`bubblewrap`、`dbus-run-session`、`gtk4-broadwayd` 和 `pngfix`。虚拟显示刻意不接入浏览器，验证慢绘制下 28 张不同的中英文页面、解码、权限、特殊路径、同名冲突和父目录软链接。可选的 `inotifywait` 监听 11 个模拟输入，缺少时只核对写前写后的内容。另在私有 Wayland 会话复验。该测试只检查指定样例，无法保证任意桌面环境都没有额外标识。
 - 缓存检查运行 `cargo test --offline --locked -p niridesk-sys -p niridesk-studio --lib -- user_caches:: cleaner_card::`。用 `./tools/check-studio-cleanup.sh` 在独立主目录和两层用户命名空间中启动真实界面。与截图检查共用图形环境，自动构建时还需要 `jq`。中英文分别核对空选择、跨页勾选、取消、文件增补、切页失效和删除结果。绑定挂载与父目录设备号相同，哨兵文件及其恢复记录须保留。仅在这些一次性目录中验证删除。
-- 打印测试用 `cargo test --offline --locked -p niridesk-config -p niridesk-sys -p niridesk-studio --lib -- cups:: cups_printers:: cups_printers_ui:: cups_administration_`。界面测试需隔离图形服务。合成套接字覆盖错误身份、重定向、截断、重复目标、权限拒绝、取消后消失和撤销失效。真实调度器另在无网卡、无磁盘、无共享目录的内存来宾复验。仅使用两个指向 `/dev/null` 的虚拟队列和两个临时普通账户，通过 `Create-Job` 创建挂起空记录，不发送文档。核对默认切换、暂停恢复、授权等待中新增作业、本人取消与他人作业保留。来宾由管理员模拟授权后的助手调用，未覆盖真实授权弹窗。
+- 打印测试用 `cargo test --offline --locked -p niridesk-config -p niridesk-sys -p niridesk-studio --lib -- cups:: cups_printers:: cups_printers_ui:: cups_administration_`。界面测试需隔离图形服务。传输测试覆盖连续信号中断、超时、短写与断开，确认不重发变更。合成套接字覆盖错误身份、重定向、截断、重复目标、权限拒绝、取消后消失和撤销失效。真实调度器另在无网卡、无磁盘、无共享目录的内存来宾复验。仅使用两个指向 `/dev/null` 的虚拟队列和两个临时普通账户，通过 `Create-Job` 创建挂起空记录，不发送文档。核对默认切换、暂停恢复、授权等待中新增作业、本人取消与他人作业保留。来宾由管理员模拟授权后的助手调用，未覆盖真实授权弹窗。
 - 本机快照、显示与字段编辑运行 `cargo test --offline --locked -p niridesk-sys --lib -- niri:: system_ops::config_manager:: theme_publication:: workspaces_config:: desktop_appearance::`。复核同目标链接重建、父目录替换、活动引用漂移、部分完成、旧记录只读以及屏幕撤销重放。用隔离的实际 Niri 套接字验证会话改名、大小写冲突、预览后改名和撤销。
 - Studio 运行 `cargo test --offline --locked -p niridesk-studio --lib -- backup_reset:: monitors_canvas:: appearance:: named_workspaces_ui:: desktop_settings::`。另在空白主目录、隔离网络与独立用户总线内仅允许启动测试用 dconf 服务。真实设置逐项检查写入、独立进程读回、外部改写、显式默认值与撤销继承，错误总线、非持久后端与自定义配置档须安全拒绝。禁止使用日常会话做写入测试。
 - 受管表单与原文编辑运行 `cargo test --offline --locked -p niridesk-sys --lib -- niri:: window_rules:: kdl_and_prefs:: factory_reset::`，界面运行 `cargo test --offline --locked -p niridesk-studio --lib -- niri_settings:: notifications_keybinds:: config_editor:: monitors_canvas::`。检查单项回放、引用更换、危险动作确认、命令参数隐藏和撤销失效。
@@ -103,7 +108,8 @@ Shell 守护进程的独立集成测试用 `gtk4-broadwayd` 建立本地 Unix �
 运行 `cargo test --locked --offline -p niridesk-sys -p niridesk-studio --lib -- systemd_ctrl:: hardware_control::maintenance:: zram_maint:: timers_smart::tests::timers:: systemd_journal:: removal::desktop:: systemd_units:: timers_panel:: journal_logs::`。使用模拟管理器和私有目录覆盖范围切换、别名与运行身份变化、补充配置权限、触发目标、自启链接、取消和跨窗口撤销冲突。图形回归还要实际映射服务与日志页面，验证关闭或改筛选后旧结果不会回流。
 - `cargo test --locked --offline -p niridesk-config -- services::` 检查助手请求、单元和链接校验、过期、重复提交和执行后的未知结果。验证跨授权期间的软件包、启动器、服务和定时任务替换，必须拒绝旧确认，不能更改原撤销记录。
 - 隔离虚拟机用独立的系统和用户管理器验证容器服务。已覆盖 Docker、Podman 套接字、Waydroid 和 libvirt 的合成单元、开机设置与恢复、关联套接字阻止停机以及授权期间出现负载。模拟接口不能证明真实容器可用，验收时不要启停宿主的工作负载。
-- 容器调度分别运行 `cargo test --offline --locked -p niridesk-config container_cpu`、`cargo test --offline --locked -p niridesk-sys scheduling` 和独立显示会话下的 `cargo test --offline --locked -p niridesk-studio live_containers_card::scheduling`。隔离来宾用真实 cgroup v2、进程命名空间和 Polkit 配合合成引擎与监护程序，验证单叶写入、继承与周期恢复、授权取消、页面离开、混住、同名跨引擎、错误标识、进程与线程进出、外部变更和重建后的撤销拒绝。检查其他容器、父层和引擎调用次数。真实 Docker、Podman 与交互式授权仍需可丢弃系统单独验收。
+- 容器调度分别运行 `cargo test --offline --locked -p niridesk-config container_cpu`、`cargo test --offline --locked -p niridesk-sys scheduling` 和独立显示会话下的 `cargo test --offline --locked -p niridesk-studio live_containers_card::scheduling`。隔离来宾用真实 cgroup v2、进程命名空间和 Polkit 配合合成引擎与监护程序，验证单叶写入、继承与周期恢复、授权取消、页面离开、混住、同名跨引擎、错误标识、进程与线程进出、外部变更和重建后的撤销拒绝。检查其他容器、父层和引擎调用次数。
+- 真实引擎验收只在无宿主挂载、无外部网络的可丢弃来宾运行。使用签名系统包，导入只含等待程序和标记的本地镜像，启动两个禁网容器。分别在 Arch、Zen 和 LTS 内核检查清单、日志、启停、重启、旧选择拒绝、收窄和撤销。系统 Docker 覆盖两种控制组驱动及继承设置。普通用户 Podman 覆盖未委托处理器控制、仅配额、另加核心列表，以及自定义路径、额外子组和父层限额变化时的拒绝。改动前后均独立读取目标和另一容器。Podman 另核对父层和监护程序所在组。两种引擎都用中英文 Studio 按钮验证取消、核对完整标识、确认、撤销、启停及旧行失效。Docker 使用来宾内受限的 Polkit 测试规则，交互式口令验证仍待单独验收。
 - 用 `cargo test --offline --locked -p niridesk-fs cpuset` 检查继承判定。在可丢弃来宾的专用测试组单独验证内核能否恢复空掩码，并与产品只读判定核对。拒绝清空时原本继承的组须维持继承，另测已配置列表和配额仍能独立调整和撤销。
 
 隔离集成使用无网络、无宿主磁盘映射的临时虚拟机。系统和普通用户各启动独立管理器与总线，使用同名测试服务和定时器。仅授权测试用户和测试动作。验证启停、开机链接与撤销、一次性任务完成后立即回收、条件未满足、恢复运行和在授权窗口更换补充文件。核对两边进程、文件时间和链接，要求旧请求失效且无额外执行。维护测试只用临时软件包数据库和无害服务，不在宿主机触发回收或整理。交互式授权取消及真实发行版的配套单元仍需单独验收。

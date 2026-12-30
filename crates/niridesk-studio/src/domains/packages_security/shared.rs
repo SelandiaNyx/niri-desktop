@@ -13,6 +13,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gtk4::prelude::*;
@@ -48,7 +49,7 @@ pub(super) struct AppControlShared {
     pub tools: crate::domains::app_controls::LaunchTools,
     pub scans: Rc<super::catalog_sync::CatalogScans>,
     pub library: Rc<crate::runtime::applications::Library>,
-    pub app_index: Rc<RefCell<DesktopAppIndex>>,
+    pub app_index: Rc<RefCell<Arc<DesktopAppIndex>>>,
     pub installed_pkgs: Rc<RefCell<Vec<InstalledPackageInfo>>>,
     pub orphan_pkgs: Rc<RefCell<Vec<String>>>,
     pub autostart: Rc<super::installed_autostart::AutostartState>,

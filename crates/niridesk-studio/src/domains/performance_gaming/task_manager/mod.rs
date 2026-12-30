@@ -13,6 +13,7 @@ use crate::domains::DomainCoordinator;
 use crate::runtime::StudioRuntime;
 
 mod card_shell;
+mod arguments;
 mod popover_actions;
 mod popover_controls;
 mod popover_inspect;
@@ -69,6 +70,7 @@ const DEFAULT_PROCESS_DISPLAY_CAP: usize = 160;
 pub(in crate::domains::performance_gaming) const DEFAULT_GROUP_DISPLAY_CAP: usize = 96;
 
 pub use card_shell::build_task_manager_card;
+pub(in crate::domains::performance_gaming) use card_shell::TaskSnapshot;
 pub(in crate::domains::performance_gaming) use popover_inspect::build_process_affinity_presets;
 pub(in crate::domains::performance_gaming) use process_rows::{
     build_process_row_widget, cmp_cpu_percent_desc,

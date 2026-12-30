@@ -84,8 +84,11 @@ pub(super) fn wire_controls(
         let timer_slot = Rc::clone(&state.search_debounce);
         let coord_c = coord.clone();
         let expected_gen = coord.generation();
-        btns.search.connect_search_changed(move |_| {
+        btns.search.connect_search_changed(move |entry| {
             cancel_timer_slot(&timer_slot);
+            if !entry.is_mapped() {
+                return;
+            }
             let ren_cb = render_weak.clone();
             let slot_cb = Rc::clone(&timer_slot);
             let coord_cb = coord_c.clone();

@@ -11,6 +11,10 @@ use niridesk_ipc::StudioTab;
 
 use super::super::model_and_search::StaticCardSpec;
 
+// Keep this row's non-display identifier distinct from the other browser
+// row without changing the public card ID, title, or the Shell jump protocol.
+pub(in crate::search_jump) const LOGIN_KEYWORDS: &str = "autostart startup login undo restore xdg desktop software control 开机自启 自启管理 登录启动 撤销 恢复 软件控制";
+
 pub(super) const CARDS: &[StaticCardSpec] = &[
     // Domain 8: Packages & Security
     StaticCardSpec {
@@ -92,7 +96,7 @@ pub(super) const CARDS: &[StaticCardSpec] = &[
         en: "Startup Autostart Manager & Unified Software Control",
         sub_zh: "启用、停用或撤销登录自启设置，查看应用未能自启的原因",
         sub_en: "Enable or disable login entries, undo changes and inspect startup restrictions",
-        kw: "autostart startup login undo restore xdg desktop software control 开机自启 自启管理 登录启动 撤销 恢复 软件控制",
+        kw: LOGIN_KEYWORDS,
     },
     StaticCardSpec {
         tab: StudioTab::PackagesSecurity,

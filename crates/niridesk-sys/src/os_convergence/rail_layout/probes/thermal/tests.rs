@@ -3,8 +3,10 @@
 use super::*;
 use crate::system_ops::create_unique_stage_dir;
 use rustix::fs::inotify;
+use std::fs;
 use std::mem::MaybeUninit;
 use std::os::unix::fs::symlink;
+use std::path::PathBuf;
 
 fn query(zone: &str) -> DeclarativeStatusCapsule {
     DeclarativeStatusCapsule {
@@ -114,14 +116,20 @@ fn recycled_class_links_cannot_redirect_the_pinned_input() {
     let watch = inotify::init(inotify::CreateFlags::NONBLOCK).unwrap();
     inotify::add_watch(&watch, &disk, inotify::WatchFlags::OPEN).unwrap();
     let alias = Path::new("class/hwmon/hwmon1");
-    let sys = File::open(&root.0).unwrap();
-    let saved = directory(&sys, alias).unwrap();
+    let mut saved = None;
+    Sources::open(&root.0).unwrap().hwmon(|sensor| {
+        if sensor.name() == "coretemp" {
+            saved = Some(sensor);
+        }
+    });
+    let saved = saved.unwrap();
+    assert_eq!(saved.millidegrees(), Some(54000));
     fs::remove_file(root.0.join(alias)).unwrap();
     symlink("../../devices/hwmon2", root.0.join(alias)).unwrap();
     let mut readings = Readings::default();
     readings.peak.insert(String::new(), None);
-    readings.consider(&saved, "name", "temp1_input");
-    assert_eq!(readings.peak(""), Some((54, "coretemp")));
+    readings.consider(&saved);
+    assert_eq!(readings.peak(""), None);
     assert_eq!(Readings::capture(&root.0, [&query("")]).peak(""), None);
     let mut buf = [MaybeUninit::uninit(); 512];
     let mut events = inotify::Reader::new(watch, &mut buf);
@@ -141,11 +149,13 @@ fn malformed_nodes_and_oversized_values_are_isolated() {
     chip(&root.0, "thermal_zone1", "x86_pkg", "140001");
     chip(&root.0, "thermal_zoneabc", "x86_pkg", "93000");
     let old = chip(&root.0, "hwmon3", "k10temp", "62000");
-    let input = chip(&root.0, "hwmon4", "k10temp", "61000");
+    let input = chip(&root.0, "hwmon4", "zenpower", "61000");
     fs::remove_file(&input).unwrap();
     symlink(&old, &input).unwrap();
-    let parent = File::open(input.parent().unwrap()).unwrap();
-    assert_eq!(attribute(&parent, "temp1_input"), None);
+    assert_eq!(
+        Readings::capture(&root.0, [&query("zenpower")]).peak("zenpower"),
+        None
+    );
     let values = Readings::capture(&root.0, [&query(""), &query("../devices")]);
     assert_eq!(values.peak(""), Some((62, "k10temp")));
     assert_eq!(values.peak("../devices"), None);

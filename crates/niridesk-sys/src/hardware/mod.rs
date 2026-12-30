@@ -1,4 +1,4 @@
-//! Dynamic hardware telemetry engine: CPU/RAPL/memory/ZRAM/disk/NVMe/network and multi-vendor
+//! Dynamic hardware telemetry engine for CPU/RAPL/memory/ZRAM/disk usage, network and multi-vendor
 //! GPU discovery & utilization (Intel `xe` VRAM ioctl + `i915`, AMD `amdgpu`, NVIDIA `nvidia-smi`,
 //! `nouveau`).
 //!
@@ -12,6 +12,8 @@ pub(crate) mod gpu_power;
 mod gpu_sampler;
 mod gpu_telemetry;
 mod monitor;
+pub(crate) mod sensor_source;
+mod temperatures;
 mod types;
 
 #[cfg(test)]

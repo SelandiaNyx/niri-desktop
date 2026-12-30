@@ -18,7 +18,7 @@ use rustix::{
 };
 use std::{
     fs::File,
-    io::{Read, Write},
+    io::{self, Read, Write},
     os::{
         fd::AsRawFd,
         unix::{
@@ -203,6 +203,28 @@ fn open(path: &Path, owner: u32) -> Result<(File, String)> {
     ))
 }
 
+/// Linux can return EINTR even on a socket with a receive/send timeout.
+/// Retry only the interrupted syscall on the same stream, recomputing the
+/// remaining budget each time. An error from Read/Write means no bytes were
+/// transferred by that call. Any positive count goes back to the caller,
+/// including a short write: never restart an IPP request.
+fn timed_io(
+    deadline: Instant,
+    mut operation: impl FnMut(Duration) -> io::Result<usize>,
+) -> Result<usize> {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(Issue::Timeout);
+        }
+        match operation(remaining) {
+            Ok(n) => return Ok(n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(Issue::Timeout),
+        }
+    }
+}
+
 fn exchange(
     stream: &mut UnixStream,
     call: Call<'_>,
@@ -216,10 +238,11 @@ fn exchange(
     ).into_bytes());
     request.extend_from_slice(body);
     let deadline = Instant::now() + TIMEOUT;
-    stream
-        .set_write_timeout(Some(TIMEOUT))
-        .map_err(|_| Issue::Timeout)?;
-    if stream.write(&request).map_err(|_| Issue::Timeout)? != request.len() {
+    let sent = timed_io(deadline, |left| {
+        stream.set_write_timeout(Some(left))?;
+        stream.write(&request)
+    })?;
+    if sent != request.len() {
         return Err(Issue::Invalid);
     }
     // The daemon can send unsolicited private fields. Reserve the
@@ -229,15 +252,10 @@ fn exchange(
     let mut chunk = Zeroizing::new([0_u8; 4096]);
     let mut framing = None;
     loop {
-        let left = deadline
-            .checked_duration_since(Instant::now())
-            .ok_or(Issue::Timeout)?;
-        stream
-            .set_read_timeout(Some(left))
-            .map_err(|_| Issue::Timeout)?;
-        let n = stream
-            .read(chunk.as_mut_slice())
-            .map_err(|_| Issue::Timeout)?;
+        let n = timed_io(deadline, |left| {
+            stream.set_read_timeout(Some(left))?;
+            stream.read(chunk.as_mut_slice())
+        })?;
         if n == 0 || response.len() + n > HEADER + BODY {
             return Err(Issue::Invalid);
         }
@@ -307,4 +325,54 @@ pub(super) fn http(data: &[u8]) -> Result<Option<(usize, usize)>> {
         .filter(|v| ipp && (10..=BODY).contains(v))
         .ok_or(Issue::Invalid)?;
     Ok(Some((end + 4, len)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interruption_resumes_only_the_pending_call_on_the_original_budget() {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut attempts = 0;
+        let mut previous = Duration::MAX;
+        let result = timed_io(deadline, |remaining| {
+            assert!(!remaining.is_zero() && remaining <= previous);
+            previous = remaining;
+            attempts += 1;
+            match attempts {
+                1 | 2 => Err(io::ErrorKind::Interrupted.into()),
+                3 => Ok(1),
+                _ => panic!("partial write must not replay"),
+            }
+        });
+        assert_eq!(result, Ok(1));
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn never_retry_an_expired_call_eof_or_other_socket_errors() {
+        let expired = timed_io(Instant::now(), |_| panic!("expired call"));
+        assert_eq!(expired, Err(Issue::Timeout));
+        for kind in [
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::TimedOut,
+        ] {
+            let mut attempts = 0;
+            let result = timed_io(Instant::now() + Duration::from_secs(10), |_| {
+                attempts += 1;
+                Err(kind.into())
+            });
+            assert_eq!(result, Err(Issue::Timeout));
+            assert_eq!(attempts, 1);
+        }
+        let mut reads = 0;
+        let eof = timed_io(Instant::now() + Duration::from_secs(10), |_| {
+            reads += 1;
+            Ok(0)
+        });
+        assert_eq!(eof, Ok(0));
+        assert_eq!(reads, 1);
+    }
 }

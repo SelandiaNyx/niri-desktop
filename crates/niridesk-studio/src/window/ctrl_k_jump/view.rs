@@ -22,7 +22,7 @@ use super::sanitize::{
     MAX_JUMP_BADGE_CHARS, MAX_JUMP_SUBTITLE_CHARS, MAX_JUMP_TITLE_CHARS, sanitize_jump_label,
 };
 use crate::domains::{build_empty_state, configure_ellipsize, set_pointer};
-use crate::search_jump::{JumpItem, ScoredJumpItem, search_jump_catalog};
+use crate::search_jump::{JumpAction, JumpItem, ScoredJumpItem, search_jump_catalog};
 use crate::window::nav_history::RefreshJumpLocaleFn;
 
 /// Maximum number of ranked results rendered inside the `Ctrl+K` jump list.
@@ -32,7 +32,45 @@ pub(super) const MAX_JUMP_RESULTS: usize = 14;
 /// characters never glue onto tokens or bypass the query length bound.
 pub(super) fn search_sanitized_jumps(catalog: &[JumpItem], query: &str) -> Vec<ScoredJumpItem> {
     let clean_query = super::sanitize::sanitize_query_seed(query);
-    search_jump_catalog(catalog, &clean_query, MAX_JUMP_RESULTS)
+    if !clean_query.is_empty() {
+        return search_jump_catalog(catalog, &clean_query, MAX_JUMP_RESULTS);
+    }
+    // Show useful first steps across pages before filling the remainder
+    // in catalog order. The original first slice mostly covered Home.
+    const FIRST: &[&str] = &[
+        "pkg-browser",
+        "services-systemd",
+        "perf-processes",
+        "configs-editor",
+        "keybinds-table",
+        "home-overview",
+        "appearance-presets",
+        "net-wifi",
+    ];
+    let mut initial = Vec::with_capacity(MAX_JUMP_RESULTS);
+    for id in FIRST {
+        if let Some(item) = catalog.iter().find(
+            |item| matches!(item.action, JumpAction::NavigateCard {card_id,..} if card_id == *id),
+        ) {
+            initial.push(item);
+        }
+    }
+    for item in catalog {
+        if initial.len() == MAX_JUMP_RESULTS {
+            break;
+        }
+        if !initial.iter().any(|first| std::ptr::eq(*first, item)) {
+            initial.push(item);
+        }
+    }
+    initial
+        .into_iter()
+        .enumerate()
+        .map(|(index, item)| ScoredJumpItem {
+            item: item.clone(),
+            score: 1000 - index as i64,
+        })
+        .collect()
 }
 
 /// Overlay widget handles created once per Studio window.
@@ -62,20 +100,24 @@ pub(super) fn overlay_hint(loc: UiLocale) -> &'static str {
 pub(super) fn overlay_placeholder(loc: UiLocale) -> &'static str {
     tr(
         loc,
-        "输入关键词搜索设置、主题预设或快捷键（如：护眼、显存、音频、缩放）",
-        "Search settings, theme presets, or shortcuts (e.g. audio, wallpaper, display, audit)",
+        "搜索应用管理、服务、进程、配置文件或快捷键…",
+        "Find apps, services, processes, settings, or shortcuts…",
     )
 }
 
 pub(super) fn empty_state_title(loc: UiLocale) -> &'static str {
-    tr(loc, "未找到匹配的设置或快捷键", "No Matching Settings Found")
+    tr(
+        loc,
+        "未找到匹配的设置或快捷键",
+        "No Matching Settings Found",
+    )
 }
 
 pub(super) fn empty_state_body(loc: UiLocale) -> &'static str {
     tr(
         loc,
-        "请尝试输入更短的关键词，例如：侧栏、悬浮岛、护眼、音频或快捷键名称。",
-        "Try a shorter keyword such as rail, islands, audio, display, or a shortcut name.",
+        "试试“已安装应用”“服务”“进程”或“配置文件”，再在对应列表中查找。",
+        "Try “installed apps”, “services”, “processes” or “config files”, then search in that list.",
     )
 }
 
@@ -214,6 +256,8 @@ pub(super) fn build_repopulate_fn(
     let cat = Rc::clone(catalog);
     let list_w = widgets.results_list.downgrade();
     let hits_ref = Rc::clone(&state.current_hits);
+    let rendered = Rc::clone(&state.rendered);
+    let scroller = widgets.results_scroll.downgrade();
     let theme_ref = Rc::clone(theme_state);
 
     Rc::new(move |query: &str| {
@@ -221,22 +265,32 @@ pub(super) fn build_repopulate_fn(
             return;
         };
         let loc = theme_ref.borrow().locale;
+        rendered.take();
+        hits_ref.borrow_mut().clear();
+        list_now.set_sensitive(false);
         while let Some(c) = list_now.first_child() {
             list_now.remove(&c);
         }
         let ranked = search_sanitized_jumps(&cat.borrow(), query);
         if ranked.is_empty() {
             list_now.append(&build_empty_row(loc));
-            *hits_ref.borrow_mut() = ranked;
-            return;
+        } else {
+            for scored in &ranked {
+                list_now.append(&build_result_row(&scored.item, loc));
+            }
+            if let Some(first) = list_now.row_at_index(0) {
+                list_now.select_row(Some(&first));
+            }
         }
-        for scored in &ranked {
-            list_now.append(&build_result_row(&scored.item, loc));
-        }
-        if let Some(first) = list_now.row_at_index(0) {
-            list_now.select_row(Some(&first));
+        // An old scroll position can leave the newly selected first item
+        // off screen even though Enter would still activate it.
+        if let Some(scroller) = scroller.upgrade() {
+            let adjustment = scroller.vadjustment();
+            adjustment.set_value(adjustment.lower());
         }
         *hits_ref.borrow_mut() = ranked;
+        rendered.replace(Some(super::sanitize::sanitize_query_seed(query)));
+        list_now.set_sensitive(true);
     })
 }
 
