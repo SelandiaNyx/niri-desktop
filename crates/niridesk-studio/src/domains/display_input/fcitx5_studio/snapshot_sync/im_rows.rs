@@ -5,7 +5,7 @@
 //! - **Does NOT own**: Snapshot probing (`mod.rs`), Tier-2 settings (`apply.rs`), or
 //!   profile persistence internals (`niridesk-sys`).
 //! - **Safety**: Sanitizes visible labels via `sanitize_fcitx5_display_text` while keeping
-//!   raw `im_id` / `configured_ims` / `default_layout` intact for backend writes. Holds only
+//!   raw group and input method identities intact for the reviewed action. Holds only
 //!   `WeakRefreshHook` inside button closures so row callbacks cannot retain a `refresh_hook` cycle.
 
 use std::rc::Rc;
@@ -13,9 +13,9 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{Fcitx5FullState, fcitx5_manager::Fcitx5Edit};
+use niridesk_sys::{Fcitx5FullState, fcitx5_manager::Fcitx5ProfileAction as Move};
 
-use super::super::helpers::{friendly_im_name, promote_im_to_default};
+use super::super::helpers::{friendly_im_name, row_action};
 use super::super::review::Actions;
 use super::sanitize::{
     MAX_IM_ID_CHARS, MAX_IM_LABEL_CHARS, format_im_update_error, sanitize_fcitx5_display_text,
@@ -39,12 +39,7 @@ pub(super) fn rebuild_active_im_rows(
 ) {
     clear_box_children(ims_rows);
     let configured_ims = &state.diagnostics.profile.configured_ims;
-    let default_layout = state
-        .diagnostics
-        .profile
-        .default_layout
-        .clone()
-        .unwrap_or_else(|| "us".to_string());
+    let group = state.diagnostics.profile.active_group.as_deref();
     let primary_im = state
         .diagnostics
         .profile
@@ -160,47 +155,18 @@ pub(super) fn rebuild_active_im_rows(
         ] {
             let changes = ctx.changes.clone();
             let generation = changes.generation();
-            let layout = default_layout.clone();
+            let group = group.map(str::to_owned);
             let source = shared.clone();
             button.connect_clicked(move |_| {
                 if changes.generation() != generation {
                     return;
                 }
-                let mut ims = source.as_ref().clone();
-                let mut default = None;
-                match operation {
-                    Move::Up if idx > 0 => ims.swap(idx, idx - 1),
-                    Move::Down if idx + 1 < ims.len() => ims.swap(idx, idx + 1),
-                    Move::Remove if !last_keyboard && ims.len() > 1 => {
-                        ims.remove(idx);
-                    }
-                    Move::Default if idx > 0 => {
-                        let name = ims[idx].clone();
-                        // Retain the user's keyboard prefix. Never move a
-                        // chosen IM into Fcitx's inactive first slot.
-                        if !name.starts_with("keyboard-") && ims[0].starts_with("keyboard-") {
-                            promote_im_to_default(&mut ims, &name);
-                        }
-                        default = Some(name);
-                    }
-                    _ => return,
+                if let Some(edit) = row_action(group.as_deref(), &source, idx, operation) {
+                    changes.save(edit);
                 }
-                changes.save(Fcitx5Edit::Profile {
-                    ims,
-                    layout: layout.clone(),
-                    default,
-                });
             });
             row.trailing.append(button);
         }
         ims_rows.append(&row.root);
     }
-}
-
-#[derive(Clone, Copy)]
-enum Move {
-    Up,
-    Down,
-    Default,
-    Remove,
 }

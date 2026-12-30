@@ -5,7 +5,7 @@ use super::*;
 use history::{Item, Record, version};
 use niridesk_config::proof;
 
-fn interrupted(n: usize, omit_last_stamp: bool) -> Fixture {
+pub(super) fn interrupted(n: usize, omit_last_stamp: bool) -> Fixture {
     let f = Fixture::new();
     f.set(Slot::Electron, "--mine\n");
     let root = history::folder(&f.root, &f.backups, true).unwrap().unwrap();
@@ -39,6 +39,11 @@ fn interrupted(n: usize, omit_last_stamp: bool) -> Fixture {
         .unwrap();
     for (index, slot) in review.files().take(n).enumerate() {
         f.set(slot, review.after(slot).unwrap());
+        // An actual newly-created document is private independently of
+        // the test runner's umask. Reproduce its mode as well as its bytes.
+        if review.before(slot).is_none() {
+            fs::set_permissions(f.path(slot), fs::Permissions::from_mode(0o600)).unwrap();
+        }
         if !omit_last_stamp || index + 1 != n {
             let image = dir.read(slot.leaf(), LIMIT).unwrap();
             writer

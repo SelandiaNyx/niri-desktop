@@ -13,8 +13,10 @@ use serde::{Deserialize, Serialize};
 use super::proc_input::{MAX_TEXT_FILE_BYTES, read_bounded_utf8};
 use super::strip_bidi_and_control_capped;
 use crate::cmd_env::{SessionEnvScope, sanitized_std_command};
-use crate::fs_safe::resolve_xdg_dir_private_fallback;
-use crate::system_ops::{SystemOpsError, command_in_path};
+use crate::fs_safe::{resolve_xdg_dir_private_fallback, resolve_xdg_dir_strict};
+use crate::system_ops::SystemOpsError;
+
+mod program;
 
 /// Single configured input method entry inside a Fcitx5 profile group.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,7 +76,7 @@ fn parse_ordered_index(key: &str) -> (u32, String) {
 /// Parse `~/.config/fcitx5/profile` INI content gracefully.
 pub fn parse_fcitx5_profile(raw: &str) -> Fcitx5ProfileSummary {
     let mut raw_groups: BTreeMap<(u32, String), RawFcitxGroup> = BTreeMap::new();
-    let mut group_order: BTreeMap<(u32, String), String> = BTreeMap::new();
+    let mut group_order = BTreeMap::new();
 
     #[derive(Clone)]
     enum Section {
@@ -120,8 +122,10 @@ pub fn parse_fcitx5_profile(raw: &str) -> Fcitx5ProfileSummary {
             Section::None => {}
             Section::GroupOrder => {
                 let clean = strip_bidi_and_control_capped(val, 160);
-                if !clean.is_empty() {
-                    group_order.insert(parse_ordered_index(key), clean);
+                if !clean.is_empty()
+                    && let Some(index) = crate::fcitx5_manager::list_index(key)
+                {
+                    group_order.insert(index, clean);
                 }
             }
             Section::Group(g_key) => {
@@ -175,7 +179,10 @@ pub fn parse_fcitx5_profile(raw: &str) -> Fcitx5ProfileSummary {
         // linear scan of the order array for every comparison. As before,
         // the first rank wins and unlisted groups retain their relative order.
         let mut rank = BTreeMap::new();
-        for (index, name) in group_order.into_values().enumerate() {
+        for (index, (key, name)) in group_order.into_iter().enumerate() {
+            if key as usize != index {
+                break;
+            }
             rank.entry(name).or_insert(index);
         }
         groups.sort_by_cached_key(|g| rank.get(&g.group_name).copied().unwrap_or(usize::MAX));
@@ -247,12 +254,7 @@ pub fn probe_fcitx5_pid_in(proc_root: &Path, target_uid: Option<u32>) -> Option<
 
 /// Return the preferred installed Fcitx5 GUI configuration binary, if any.
 pub fn resolve_fcitx5_configtool_binary() -> Option<&'static str> {
-    ["fcitx5-configtool", "fcitx5-config-qt"]
-        .into_iter()
-        .find(|bin| {
-            crate::cmd_env::resolve_abs_bin_in_path(bin)
-                .is_some_and(|file| crate::polkit::trusted_executable(&file))
-        })
+    program::preferences().map(|(name, _)| name)
 }
 
 fn non_empty_env_var(name: &str) -> Option<String> {
@@ -282,7 +284,7 @@ impl Fcitx5Diagnostics {
     /// obtaining session metadata must not reopen a user's files or read argv.
     pub(crate) fn for_scope(root: Option<&Path>, raw: Option<&str>, pid: Option<u32>) -> Self {
         Self {
-            binary_installed: command_in_path("fcitx5"),
+            binary_installed: program::native("fcitx5").is_some(),
             configtool_installed: resolve_fcitx5_configtool_binary().is_some(),
             running_pid: pid,
             profile_path: root.map(|p| p.join("fcitx5/profile")).unwrap_or_default(),
@@ -303,10 +305,20 @@ pub fn probe_fcitx5_diagnostics() -> Fcitx5Diagnostics {
 /// to the user, not to a settings probe. Route it through the shared exit
 /// watcher and recheck the absolute program selected for this invocation.
 pub fn open_fcitx5_config() -> Result<(), SystemOpsError> {
-    let bin = resolve_fcitx5_configtool_binary()
-        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
-    let cmd = sanitized_std_command(bin, SessionEnvScope::WaylandSession)?;
-    if !crate::polkit::trusted_executable(Path::new(cmd.get_program())) {
+    let (bin, path) =
+        program::preferences().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+    let mut cmd = sanitized_std_command(bin, SessionEnvScope::WaylandSession)?;
+    // env_clear would otherwise send a separate preferences app to
+    // ~/.config even if Studio is editing a different XDG installation.
+    cmd.env(
+        "XDG_CONFIG_HOME",
+        resolve_xdg_dir_strict("XDG_CONFIG_HOME", ".config")?,
+    );
+    cmd.env(
+        "XDG_DATA_HOME",
+        resolve_xdg_dir_strict("XDG_DATA_HOME", ".local/share")?,
+    );
+    if cmd.get_program() != path.as_os_str() || program::native(bin) != Some(path) {
         return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into());
     }
     crate::desktop_launch::spawn(cmd, None)?;

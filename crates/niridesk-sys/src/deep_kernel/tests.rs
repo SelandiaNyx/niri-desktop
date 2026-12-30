@@ -21,7 +21,7 @@ use std::path::PathBuf;
     }
 
     #[test]
-    fn cpu_silicon_probe_and_intel_amd_turbo_polkit_args() {
+    fn read_only_cpu_silicon_probe_identifies_both_boost_polarities() {
         let tmp = unique_tmp_dir("cpu");
         let intel_cpu = tmp.join("intel_cpu");
         fs::create_dir_all(intel_cpu.join("cpu0/cpufreq")).unwrap();
@@ -69,15 +69,6 @@ use std::path::PathBuf;
         assert_eq!(intel_status.turbo_enabled, Some(true));
         assert_eq!(intel_status.turbo_backend, "intel_pstate");
 
-        // Intel `no_turbo` polarity is inverted (`enabled=true` -> `"0"`, `enabled=false` -> `"1"`).
-        let intel_on = build_cpu_turbo_polkit_args_for(&intel_cpu, true).unwrap();
-        assert_eq!(intel_on[4], "0");
-        assert_eq!(intel_on[5], "/sys/devices/system/cpu/intel_pstate/no_turbo");
-        assert!(intel_on[2].contains("[ -L \"$2\" ]"));
-        assert!(intel_on[2].contains("case \"$1\" in 0|1)"));
-        let intel_off = build_cpu_turbo_polkit_args_for(&intel_cpu, false).unwrap();
-        assert_eq!(intel_off[4], "1");
-
         // AMD/generic `cpufreq/boost` polarity (`enabled=true` -> `"1"`, `enabled=false` -> `"0"`).
         let amd_cpu = tmp.join("amd_cpu");
         fs::create_dir_all(amd_cpu.join("cpufreq/policy0")).unwrap();
@@ -93,29 +84,8 @@ use std::path::PathBuf;
         assert_eq!(amd_status.turbo_enabled, Some(true));
         assert_eq!(amd_status.turbo_backend, "cpufreq_boost");
 
-        let amd_on = build_cpu_turbo_polkit_args_for(&amd_cpu, true).unwrap();
-        assert_eq!(amd_on[4], "1");
-        assert_eq!(amd_on[5], "/sys/devices/system/cpu/cpufreq/boost");
-        let amd_off = build_cpu_turbo_polkit_args_for(&amd_cpu, false).unwrap();
-        assert_eq!(amd_off[4], "0");
-
-        // Governor and EPP strict validation rejects injection & non-allowlisted strings.
-        assert!(
-            build_cpu_governor_polkit_args("performance", &intel_status.available_governors).is_ok()
-        );
-        assert!(
-            build_cpu_governor_polkit_args("powersave; rm -rf /", &intel_status.available_governors)
-                .is_err()
-        );
-        assert!(
-            build_cpu_governor_polkit_args("schedutil", &intel_status.available_governors).is_err()
-        );
-        assert!(
-            build_cpu_epp_polkit_args("balance_performance", &intel_status.available_epps).is_ok()
-        );
-
-        // On `intel_pstate` active mode + `performance` governor, selecting a non-`performance` EPP
-        // must automatically switch governor to `powersave` first to prevent kernel `-EBUSY`.
+        // A coupled governor is a diagnostic only. The typed CPU helper
+        // must not change it as a side effect of setting a preference.
         fs::write(intel_cpu.join("cpu0/cpufreq/scaling_driver"), "intel_pstate\n").unwrap();
         fs::write(intel_cpu.join("cpu0/cpufreq/scaling_governor"), "performance\n").unwrap();
         fs::write(intel_cpu.join("cpu0/cpufreq/energy_performance_preference"), "default\n")
@@ -123,20 +93,6 @@ use std::path::PathBuf;
         fs::write(intel_cpu.join("intel_pstate/status"), "active\n").unwrap();
         let locked_status = probe_cpu_silicon_in(&intel_cpu);
         assert!(locked_status.epp_locked_by_performance_governor);
-        let (bp_args, switched_gov) =
-            build_cpu_epp_polkit_args_for_status("balance_performance", &locked_status).unwrap();
-        assert!(switched_gov);
-        assert!(bp_args[2].contains("scaling_governor"));
-        let (_, switched_perf) =
-            build_cpu_epp_polkit_args_for_status("performance", &locked_status).unwrap();
-        assert!(!switched_perf);
-
-        assert!(build_cpu_epp_polkit_args("bad-epp", &intel_status.available_epps).is_err());
-        let bidi_gov_err =
-            build_cpu_governor_polkit_args("bad\u{202E}\x07gov", &intel_status.available_governors)
-                .unwrap_err()
-                .to_string();
-        assert!(!bidi_gov_err.contains('\u{202E}') && !bidi_gov_err.contains('\x07'));
 
         let _ = fs::remove_dir_all(&tmp);
     }

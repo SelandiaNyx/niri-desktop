@@ -19,7 +19,7 @@ base="/proc/$$/fd/$slot"
 [[ $work -ef $base ]]
 cleanup() {
     local file name
-    for name in dns-fixture profiles-fixture power-fixture session; do
+    for name in dns-fixture profiles-fixture bluez-fixture power-fixture session; do
         for file in bus bus.conf results; do
             if [[ -e $base/$name/$file ]]; then
                 unlink -- "$base/$name/$file"
@@ -59,6 +59,10 @@ EOF_BUS
         # sessions. No service, credential broker or login is activated.
         command=(env "DBUS_SESSION_BUS_ADDRESS=unix:path=$base/no-session"
             "NIRIDESK_PROFILES_FIXTURE_BUS=unix:path=$target/bus")
+    elif [[ $group == bluez-fixture ]]; then
+        # Dedicated owner for radio, peer and discovery lifecycle reviews.
+        command=(env "DBUS_SESSION_BUS_ADDRESS=unix:path=$base/no-session"
+            "NIRIDESK_BLUEZ_FIXTURE_BUS=unix:path=$target/bus")
     elif [[ $group == power-fixture ]]; then
         command=(env NIRIDESK_PRIVATE_PPD_TEST=1)
     else
@@ -82,6 +86,8 @@ wire_tests profiles-fixture \
     dbus_services::nm_settings::profiles::bus::tests::physical::direct_links_pin_hardware_ap_applied_revision_and_undo \
     dbus_services::nm_settings::profiles::bus::tests::tunnels::private_bus_separates_plugin_from_wireguard_and_rechecks_access \
     dbus_services::nm_settings::profiles::bus::wifi::tests::volatile_only_first_activation_and_authenticated_disconnect
+wire_tests bluez-fixture \
+    dbus_services::bluez::bus::tests::private_bus_binds_radios_reviews_and_discovery_to_the_right_sender
 wire_tests power-fixture \
     dbus_services::power_logind::power_profiles::tests::private_ppd_access_requires_unique_owner_readback_and_cookie \
     dbus_services::power_logind::power_profiles::tests::private_ppd_policy_conflict_rollback_and_exact_undo \

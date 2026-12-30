@@ -43,12 +43,8 @@ pub enum BackendCommand {
     RequestWifiScan(u64),
     RefreshNetwork,
 
-    SetBluetoothPowered(bool),
+    // Bluetooth state is read-only. Device and power reviews belong to Studio.
     RefreshBluetooth,
-    SetBluetoothDeviceConnected {
-        object_path: String,
-        connect: bool,
-    },
     RefreshWirelessBatteries,
 
     Performance(super::PerformanceRequest),

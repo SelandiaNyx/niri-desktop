@@ -25,7 +25,7 @@
      - **Domain 3 (`DisplayInput`，5 分段子标签：显示与画布 / 亮度与护眼 / 布局与动效 / 输入法与外设 / 默认应用与灯效)**：Cairo 多显示器空间画布（10s 自动回退）、DDC/CI 与内建背光/硬件夜览、Niri 平铺与动效、**置顶展开的 `Fcitx5` 输入法组件审阅与设置 (`fcitx5_studio/`: `input-fcitx5`，官方 Arch 拼音/Rime 套装 + 输入法排序/热键/候选框/主题/云拼音/Wayland Electron IME) + `/proc/bus/input/devices` 输入硬件检测器**、4 核心 + 5 扩展 XDG MIME 默认应用、灯效预览和已核实的 Razer 鼠标控制。
      - **Domain 4 (`AudioCapture`，4 分段子标签：设备与配置文件 / 混音与防爆音护盾 / 截图与硬件录屏 / 识字与取色历史)**：PipeWire 路由与 `150%` 增益、**声卡模式与已公布的蓝牙配置审阅、切换和撤销**，核实可见的采集活动、摄像头加载规则及动态共享范围、**隔离 PipeWire WebRTC 回声消除/降噪 (`52-niridesk-echo-cancel.conf`) 与 `EasyEffects` 检测**、单独审阅时钟覆盖值、USB 余量和 Pulse 缓冲下限、混音器、原生截图/录屏、离线 OCR 与 24 色取色板。
      - **Domain 5 (`NetworkRemote`，4 分段子标签：网络与连接 / VPN、代理与 Hosts / 蓝牙与设备 / 远程与门户)**：[无线接入和隧道](#41-网络连接与临时接入)、按活跃接口审阅 DNS、**NetworkManager 已保存配置管理**、**WireGuard 隧道与 NM VPN**、**隔离代理 `~/.config/environment.d/60-niridesk-proxy.conf`**、**可视化 `/etc/hosts` 隔离区块 (`# BEGIN NIRIDESK HOSTS`)**、BlueZ 蓝牙与电量、[远程服务与门户状态](#30-网络与远程服务)。
-     - **Domain 6 (`PerformanceGaming`，5 分段子标签：性能与调度 / 监控与传感器 / 游戏与绑核 / 任务管理器 / 外设与电源)**：[性能偏好与系统电源档位](#31-偏好与电源档位) + 查看当前内核调度器并审阅 `sched_ext` 配置 + CPU 调速器/EPP/睿频控制；CPU+GPU 实时波形 + GPU PCIe/ReBAR/Vulkan/VA-API 硬件深度 + **零子进程网络 RX/TX 与物理盘 Read/Write + IOPS 双波形 (`io_monitor/`)** + 全系统 `hwmon` 温度与风扇 RPM 矩阵 + **可检索 PCIe/IOMMU/USB 设备树与一键复制零 PII 脱敏诊断报告 (`device_tree_ui/`)**；MangoHud 4 预设 + 多厂商核显/独显单应用路由、按拓扑选择启动核心与 **统一单应用启动配方 (`GameMode`/`MangoHud`/`Force Wayland`/`custom_env` 写入 `app_launch_profiles.json`)**；2s 实时 `/proc` 与 GPU 任务管理器（**Windows 风格混合智能应用分组树 `task_manager_tree/` + `niridesk-sys/process_tree/`：跨 cgroup scope/容器/`.desktop`/`PPid` 5 阶段并查集归并、内核 `smaps_rollup` 真实按比例内存 PSS 聚合、懒展开子进程树与角色识别、整组/单进程绑核/暂停/终止与平铺视图一键切换**，含零特权单进程 Disk I/O、有界 `/proc/<pid>/fd` 与 TCP/UDP 套接字检视）；无线外设电量中心 + [USB、充电与电源键设置](#27-电源与唤醒)。
+     - **Domain 6 (`PerformanceGaming`，5 分段子标签：性能与调度 / 监控与传感器 / 游戏与绑核 / 任务管理器 / 外设与电源)**：[性能偏好与系统电源档位](#31-偏好与电源档位) + 查看当前内核调度器并审阅 `sched_ext` 配置 + [按组审阅调频、能效与加速](#32-处理器与显卡采样)；CPU+GPU 实时波形 + GPU PCIe/ReBAR/Vulkan/VA-API 硬件深度 + **零子进程网络 RX/TX 与物理盘 Read/Write + IOPS 双波形 (`io_monitor/`)** + 全系统 `hwmon` 温度与风扇 RPM 矩阵 + **可检索 PCIe/IOMMU/USB 设备树与一键复制零 PII 脱敏诊断报告 (`device_tree_ui/`)**；MangoHud 4 预设 + 多厂商核显/独显单应用路由、按拓扑选择启动核心与 **统一单应用启动配方 (`GameMode`/`MangoHud`/`Force Wayland`/`custom_env` 写入 `app_launch_profiles.json`)**；2s 实时 `/proc` 与 GPU 任务管理器（**Windows 风格混合智能应用分组树 `task_manager_tree/` + `niridesk-sys/process_tree/`：跨 cgroup scope/容器/`.desktop`/`PPid` 5 阶段并查集归并、内核 `smaps_rollup` 真实按比例内存 PSS 聚合、懒展开子进程树与角色识别、整组/单进程绑核/暂停/终止与平铺视图一键切换**，含零特权单进程 Disk I/O、有界 `/proc/<pid>/fd` 与 TCP/UDP 套接字检视）；无线外设电量中心 + [USB、充电与电源键设置](#27-电源与唤醒)。
      - **Domain 7 (`StorageServices`，4 分段子标签：磁盘与内存优化 / 内核引导与快照 / 系统服务与定时任务 / 实时系统日志)**：磁盘/NVMe/UDisks2 + **物理盘 SMART/NVMe 健康与只读 `/etc/fstab` 检验** + 可视化 ZRAM 隔离 drop-in (`/etc/systemd/zram-generator.conf.d/50-niridesk.conf`) 与 内存回收与定期整理的运行和开机状态 + 缓存清理；GRUB 生成菜单与可撤销的 `systemd-boot` 默认项 + Snapper 快照创建、差异预览、受管文件恢复与个人转储检查；User+System Polkit Systemd 管理 + **User+System `.timer` 定时任务管理与立即触发** + `systemd-analyze` 启动分析；`journalctl` 实时日志。
      - **Domain 8 (`PackagesSecurity`)**。五个子页分别管理商店、软件仓库与更新、已装软件与登录自启、防火墙与端口、容器与虚拟化。桌面应用的启动、硬件偏好、自启开关和所属包操作共用一个入口，Flatpak 沙箱权限和容器生命周期由各自的后端处理。软件变更的安全边界见第 7 节，应用、网络和容器的操作范围见第 14 节。
      - **Domain 9 (`NotificationsKeybinds`，3 分段子标签：通知规则与历史 / 快捷键管理与矩阵 / 应用窗口规则)**：单应用通知正则/紧急度规则 CRUD、**SQLite 通知历史与实时测试通知发送**、可视化自定义 Niri 快捷键管理器（识别键名别名、审阅单条修改并支持原位撤销）、可搜索全局快捷键矩阵、**可视化 Niri 应用窗口规则构建器（校验后隔离写入 `conf/custom-window-rules.kdl`）**。
@@ -265,8 +265,8 @@ Stage 直接使用协议与文件库。Wayland 的剪贴板和空闲工作线程
 ## 20. 输入法安装与隐私
 
 - 输入法套装共用软件包页的预演、清单和写入锁。安装前后分开核对，不在安装成功后自动保存偏好。缺少云拼音字段时按[上游默认值](https://github.com/fcitx/fcitx5-chinese-addons/blob/master/im/pinyin/pinyin.h#L179)关闭。开启联网或切换服务时先列出接收方，撤销也要复核。
-- 每份配置最多 256 KiB。确认绑定到当前文件与差异，先生成备份，再按文件写入并记录进度。中断后仅回退仍可核对的已写部分。检测到外部编辑、来源不明或权限异常时保留当前内容。
-- 运行中的输入法会保存[内存中的输入法列表](https://github.com/fcitx/fcitx5/blob/master/src/lib/fcitx/inputmethodmanager.cpp)。程序运行或无法核实状态时不改列表。其它设置按变更范围向已核实的运行实例请求重载。主题同步只更新资源，保留用户选择。
+- 每份配置最多 256 KiB。确认绑定到当前文件与差异，先生成备份，再按文件写入并记录进度。中断后仅回退仍可核对的已写部分。检测到外部编辑、来源不明或权限异常时保留当前内容。 撤销前从受管字段重新生成每份文件，逐字节比对。修改默认输入法只更新所选组的 `DefaultIM`。既有顺序、未用索引、手写选项、未选中的字体和主题原样保留。
+- 运行中的输入法会保存[内存中的输入法列表](https://github.com/fcitx/fcitx5/blob/master/src/lib/fcitx/inputmethodmanager.cpp)。程序运行或无法核实状态时不改列表。其它设置按变更范围向审阅时核实的同一运行实例请求重载。主题同步只更新资源，保留用户选择。
 
 ## 21. 快照与崩溃转储
 
@@ -306,6 +306,12 @@ USB 余量、PulseAudio 缓冲下限与回声消除各自持有版本化文件�
 `boot-v1` 请求只提交操作、版本、期望值摘要、随机凭据和带时限的文件摘要。助手在授权后基于当前启动重新确定目标，备份原始选择，调用受信 `bootctl set-default`，再读固件与镜像。撤销需双方记录一致，可以恢复原有的文件默认策略。没有原子条件写入或可引导性保证。失去回读时不自动重试，不改变固件启动顺序，也不触发重启。
 
 **蓝牙实验接口**。仅接收权限可核实且公开可读的现有文件，使用 [BlueZ 官方示例](https://github.com/bluez/bluez/blob/master/src/main.conf) 或已明确设定的布尔字段。保留其他文本、内核实验功能与配对数据。仅向已存在的系统管理器核对单元和进程。授权完成并收到助手就绪信号后再次核对，再提交内容。助手独立检查文件、单元、可执行文件和运行环境。有自定义覆盖、实际启动参数不明或身份变更时保留原状。写入与撤销均不主动启动或重启蓝牙服务。
+
+**蓝牙连接**
+
+- 状态栏和快捷面板只显示状态并打开 Studio。只读查询不启动 BlueZ。Studio 按[适配器](https://github.com/bluez/bluez/blob/master/doc/org.bluez.Adapter.rst)分组，核对本机总线、服务的唯一所有者、设备路径和所属适配器。同名设备和不同控制器下的同一地址都独立显示。
+- 用户主动查找时独占一条临时总线连接。停止、离开或超时只结束这条连接上的扫描。候选设备须在扫描期间出现新信号，停止后仍能按身份复核，且发现记录仍在 60 秒有效期内。
+- [设备配对](https://github.com/bluez/bluez/blob/master/doc/org.bluez.Device.rst)由系统处理，Studio 不记录口令。配对不会自动授予信任。调整信任和清除配对都要求先断开，清除配对单独确认且无法撤销。存在连接时禁止关闭适配器。无法排除输入设备的连接不提供主动断开。可逆操作只在重新读回、当前状态和逆向条件均满足时提供撤销。
 
 ## 26. 逐屏亮度
 
@@ -354,7 +360,10 @@ USB 余量、PulseAudio 缓冲下限与回声消除各自持有版本化文件�
 ## 32 处理器与显卡采样
 
 - `/proc/stat` 按逻辑处理器编号匹配前后两帧。新上线、计数回退或上一帧缺失时先建立基线。客机时间已计入用户时间，不能重复相加。
-- Linux [CPUFreq](https://docs.kernel.org/admin-guide/pm/cpufreq.html) 的一次调频可能覆盖多个逻辑处理器。优先枚举 `policyN`，按实际在线成员数加权频率。没有策略目录时才读取旧式每核路径。整机可选值取交集，不能用第一个策略代替其他策略。在线集合变化时重建缓存。
+- Linux [CPUFreq](https://docs.kernel.org/admin-guide/pm/cpufreq.html) 的一次调频可能覆盖多个逻辑处理器。优先枚举 `policyN`，按实际在线成员数加权频率。没有策略目录时才读取旧式每核路径。汇总读数不能作为写入依据。在线集合变化时重建缓存。
+- **调频与加速**。用户主动检查时，Studio 逐组列出 `affected_cpus` 和含离线成员的 `related_cpus`，与整机在线及在场列表交叉核对。同名驱动可以有多组。每次只审阅、授权一个字段。整机加速单独列出，有分组开关、范围不明或成员离线时禁止整机更改。
+- [Intel](https://docs.kernel.org/admin-guide/pm/intel_pstate.html) 与 [AMD](https://docs.kernel.org/admin-guide/pm/amd-pstate.html) 主动调频可能随调速器切换而重写能效偏好。无法保证恢复时禁止切换。能效仅接受可原样读回的具名选项，禁止代换调速器、猜测锁定读数或覆盖动态管理。`no_turbo` 的开关极性相反，可能改变最低性能限制时也不写入。
+- `cpu-v1` 不接收路径、内核命令或批量值。授权前后复核设备身份、休眠、拓扑、当前值和管理服务。系统侧串行处理，按范围独立保存 `/run/niridesk-config/cpu/` 和 `$XDG_RUNTIME_DIR/niridesk/cpu/` 回执。只有同一用户、范围、版本和操作凭据仍匹配才可撤销。内核属性不支持条件交换，外部更改与写入仍可能交错。读回不符时报告结果不确定，不盲目覆盖。
 - 显卡库存、驱动读数和应用路由相互独立。只有获得读数的设备才参与主卡仪表，未采样的设备仍可供启动选择。详细规则见[显卡监控与路由](GPU_MONITORING.md)。
 
 ## 33 外观发布与恢复

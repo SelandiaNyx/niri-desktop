@@ -1,21 +1,11 @@
-//! Pure sysfs scaling-driver probe, single-language label helpers, canonical Bidi/control
-//! display sanitizers, PCIe Gen/ReBAR formatters, and Polkit error copy formatter for `silicon_scx`.
-//!
-//! - **Owns**: `SiliconSnapshot`, `probe_silicon_snapshot`,
-//!   `MAX_SYSFS_DISPLAY_CHARS`, `MAX_TOAST_ERR_CHARS`, `sanitize_display_text_bounded`,
-//!   `sanitize_sysfs_display_token`, `scx_status`,
-//!   `localized_governor_label[_for]`, `effective_epp_for_ui`,
-//!   `localized_epp_label`, `pcie_speed_to_gen`, `format_pcie_link_summary`, `format_rebar_badge`,
-//!   and `format_polkit_outcome_err`.
-//! - **Safety invariant**: All untrusted sysfs/PCI/Polkit display strings pass through
-//!   [`sanitize_display_text_bounded`] (whitespace-first collapsing, 17-char Bidi/BOM/ZWSP +
-//!   control stripping, in-loop length bounding with `'…'` on truncation).
-
+//! Read-only scheduler and processor measurements, governor and EPP
+//! label helpers and sanitized PCIe/ReBAR descriptions. Typed control
+//! outcomes are localized separately. Never infer a missing EPP value.
 
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{
-    CpuSiliconStatus, GpuHardwareDepthInfo, ScxRuntimeStatus, SystemOpsError,
+    CpuSiliconStatus, GpuHardwareDepthInfo, ScxRuntimeStatus,
     probe_cpu_silicon, probe_scx_runtime,
 };
 
@@ -68,7 +58,7 @@ pub(super) fn scx_status(status: &ScxRuntimeStatus, loc: UiLocale) -> (crate::do
 }
 
 /// Pure single-language display label for common Linux `cpufreq` governors.
-/// When `has_epp` is true (modern Intel/AMD HWP/EPP active scaling), `powersave` is actually full
+/// When `has_epp` denotes active Intel/AMD HWP/EPP scaling, `powersave` is actually full
 /// dynamic frequency scaling governed by EPP, so we label it `"动态调频"` / `"Dynamic (Powersave)"`.
 /// Unknown driver-specific governor strings return `None` so the caller renders the raw token
 /// tagged with `.nd-user-content`.
@@ -90,28 +80,19 @@ pub fn localized_governor_label(raw: &str, loc: UiLocale) -> Option<&'static str
     localized_governor_label_for(raw, false, loc)
 }
 
-/// Resolve the effective highlighted EPP token for UI display.
-/// On `intel_pstate` active mode in `performance` governor, hardware locks EPP to peak performance
-/// (`0x00`), which sysfs often reads back as `"default"` on Arrow Lake / Core Ultra CPUs where
-/// `epp_default == 0`. Highlighting `"performance"` avoids misleading users into thinking clicking
-/// peak performance had no effect.
+/// Display only the observed preference. A governor lock is a separate
+/// condition and cannot prove any particular EPP readback.
 pub fn effective_epp_for_ui(cpu: &CpuSiliconStatus) -> Option<&str> {
-    if cpu.epp_locked_by_performance_governor
-        && matches!(cpu.epp.as_deref(), Some("default") | Some("performance") | None)
-        && cpu.available_epps.iter().any(|e| e == "performance")
-    {
-        return Some("performance");
-    }
     cpu.epp.as_deref()
 }
 
 /// Pure single-language display label for common x86/ACPI Energy Performance Preferences (EPP).
 pub fn localized_epp_label(raw: &str, loc: UiLocale) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "default" => Some(tr(loc, "默认平衡", "Default")),
+        "default" => Some(tr(loc, "驱动默认值", "Driver default")),
         "performance" => Some(tr(loc, "最高性能", "Performance")),
-        "balance_performance" => Some(tr(loc, "均衡偏性能", "Balance Perf")),
-        "balance_power" => Some(tr(loc, "均衡偏节能", "Balance Power")),
+        "balance_performance" => Some(tr(loc, "均衡偏性能", "Favor performance")),
+        "balance_power" => Some(tr(loc, "均衡偏节能", "Favor efficiency")),
         "power" => Some(tr(loc, "极致节能", "Power")),
         _ => None,
     }
@@ -191,30 +172,5 @@ pub fn format_rebar_badge(info: &GpuHardwareDepthInfo, loc: UiLocale) -> (BadgeK
             BadgeKind::Warn,
             tr(loc, "ReBAR：未开启", "ReBAR: Disabled"),
         )
-    }
-}
-
-pub(super) fn format_polkit_outcome_err(
-    err: &SystemOpsError,
-    cancel_zh: &'static str,
-    cancel_en: &'static str,
-    fail_zh: &'static str,
-    fail_en: &'static str,
-    loc: UiLocale,
-) -> String {
-    match err {
-        SystemOpsError::PermissionDenied(_) => tr(loc, cancel_zh, cancel_en).to_string(),
-        other => {
-            let detail = sanitize_display_text_bounded(&other.to_string(), MAX_TOAST_ERR_CHARS);
-            let prefix = tr(loc, fail_zh, fail_en);
-            if detail.is_empty() {
-                prefix.to_string()
-            } else {
-                match loc {
-                    UiLocale::ZhCn => format!("{prefix}：{detail}"),
-                    UiLocale::EnUs => format!("{prefix}: {detail}"),
-                }
-            }
-        }
     }
 }

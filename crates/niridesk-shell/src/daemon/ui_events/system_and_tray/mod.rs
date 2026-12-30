@@ -44,9 +44,7 @@ pub(super) fn handle_system_and_tray_event(
     match ev {
         ev @ (UiEvent::RefreshWifiCache
         | UiEvent::RefreshWifiScan(_)
-        | UiEvent::ToggleBluetoothPower
         | UiEvent::RefreshBluetooth
-        | UiEvent::ToggleBluetoothDevice { .. }
         | UiEvent::RefreshWirelessBatteries
         | UiEvent::CyclePerfMode
         | UiEvent::SetPerfMode(_)

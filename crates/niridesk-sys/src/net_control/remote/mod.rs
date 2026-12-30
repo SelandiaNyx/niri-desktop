@@ -15,6 +15,12 @@ use crate::system_ops::SystemdUnitAction;
 use crate::systemd_ctrl::{ServiceError, ServicePlan};
 pub(crate) use transaction::RemoteGate;
 
+/// Local peripheral control checks seat ownership. A running network
+/// listener alone has no bearing on an adapter or pairing operation.
+pub(crate) async fn can_manage_peripherals() -> Result<(), RemoteIssue> {
+    safety::local().await.map(|_| ())
+}
+
 /// A resolver change can disrupt a connection even when its addresses
 /// stay intact. Share our bounded session checks without releasing IDs.
 pub(crate) async fn can_edit_dns_locally() -> Result<(), RemoteIssue> {

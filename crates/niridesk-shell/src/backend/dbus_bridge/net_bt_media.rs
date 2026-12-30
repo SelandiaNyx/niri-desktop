@@ -1,10 +1,9 @@
-//! Timeout-bounded BlueZ, systemd-logind inhibit, and MPRIS controls,
+//! Passive, timeout-bounded BlueZ status, systemd-logind inhibit and MPRIS controls,
 //! plus Bidi-safe OSD media metadata sanitization.
 
 use std::time::Duration;
 
 use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
-use niridesk_sys::{BluetoothSnapshot, BluezClient};
 
 use super::{DBUS_OP_TIMEOUT, DbusBridge};
 use crate::state::UiEvent;
@@ -51,45 +50,17 @@ pub(super) fn sanitize_osd_text(raw: &str, max_chars: usize) -> String {
 }
 
 impl DbusBridge {
-    pub(in crate::backend) async fn set_bluetooth_powered(&self, powered: bool) {
-        if let Some(ref bz) = self.bluez_client {
-            let _ = tokio::time::timeout(DBUS_OP_TIMEOUT, bz.set_powered(powered)).await;
-            self.refresh_and_publish_bluetooth(bz).await;
-        } else {
-            let _ = self
-                .ui_tx
-                .send(UiEvent::BluetoothUpdated(BluetoothSnapshot::default()));
-        }
-    }
-
     pub(in crate::backend) async fn refresh_bluetooth(&self) {
-        if let Some(ref bz) = self.bluez_client {
-            self.refresh_and_publish_bluetooth(bz).await;
-        }
-    }
-
-    pub(in crate::backend) async fn set_bluetooth_device_connected(
-        &self,
-        object_path: &str,
-        connect: bool,
-    ) {
-        if let Some(ref bz) = self.bluez_client {
-            if connect {
-                let _ =
-                    tokio::time::timeout(DBUS_OP_TIMEOUT, bz.connect_device(object_path)).await;
-            } else {
-                let _ =
-                    tokio::time::timeout(DBUS_OP_TIMEOUT, bz.disconnect_device(object_path)).await;
-            }
-            self.refresh_and_publish_bluetooth(bz).await;
-        }
-    }
-
-    async fn refresh_and_publish_bluetooth(&self, bz: &BluezClient) {
-        if let Ok(Ok(snap)) = tokio::time::timeout(DBUS_OP_TIMEOUT, bz.snapshot()).await {
-            self.latest_bt_tx.send_replace(Some(snap.clone()));
-            let _ = self.ui_tx.send(UiEvent::BluetoothUpdated(snap));
-        }
+        let snapshot = match self.bluez_client.as_ref() {
+            Some(bz) => tokio::time::timeout(DBUS_OP_TIMEOUT, bz.snapshot())
+                .await
+                .ok()
+                .and_then(Result::ok),
+            None => None,
+        };
+        // Never show a previous controller or link after an owner loss.
+        self.latest_bt_tx.send_replace(snapshot.clone());
+        let _ = self.ui_tx.send(UiEvent::BluetoothUpdated(snapshot.unwrap_or_default()));
     }
 
     pub(in crate::backend) async fn set_idle_inhibit_guard(&mut self, inhibited: bool) {

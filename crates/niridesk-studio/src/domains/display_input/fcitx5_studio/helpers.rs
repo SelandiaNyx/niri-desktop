@@ -157,21 +157,37 @@ pub(super) fn available_im_dropdown_label(im: &Fcitx5AvailableIm, loc: UiLocale)
     }
 }
 
-/// Move `target_im` into the primary `DefaultIM` slot respected by `render_fcitx5_profile_ims`
-/// (first non-`keyboard-*` slot, or index 0 when promoting a keyboard layout).
-pub(super) fn promote_im_to_default(ims: &mut Vec<String>, target_im: &str) {
-    let Some(pos) = ims.iter().position(|id| id == target_im) else {
-        return;
+/// Describe one existing row in one displayed group. Setting a default
+/// must never reorder a list or move an input method to its inactive slot.
+pub(super) fn row_action(
+    group: Option<&str>,
+    methods: &[String],
+    index: usize,
+    action: niridesk_sys::fcitx5_manager::Fcitx5ProfileAction,
+) -> Option<niridesk_sys::fcitx5_manager::Fcitx5Edit> {
+    use niridesk_sys::fcitx5_manager::{Fcitx5Edit, Fcitx5ProfileAction::*};
+    let name = group.filter(|name| !name.is_empty())?;
+    let id = methods.get(index)?;
+    if methods.iter().filter(|s| *s == id).count() != 1 {
+        return None;
+    }
+    let allowed = match action {
+        Up | Default => index > 0,
+        Down => index + 1 < methods.len(),
+        Remove => {
+            methods.len() > 1
+                && (!id.starts_with("keyboard-")
+                    || methods
+                        .iter()
+                        .any(|s| s != id && s.starts_with("keyboard-")))
+        }
+        Add => false,
     };
-    let item = ims.remove(pos);
-    let insert_at = if item.starts_with("keyboard-") {
-        0
-    } else {
-        ims.iter()
-            .position(|id| !id.starts_with("keyboard-"))
-            .unwrap_or(ims.len())
-    };
-    ims.insert(insert_at, item);
+    allowed.then(|| Fcitx5Edit::Method {
+        group: Some(name.to_owned()),
+        id: id.clone(),
+        action,
+    })
 }
 
 pub(super) fn populate_string_dropdown(

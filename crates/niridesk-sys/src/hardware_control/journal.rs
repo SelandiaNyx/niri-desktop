@@ -1,4 +1,4 @@
-//! Per-user runtime receipts for hardware settings. USB, battery and platform
+//! Per-user runtime receipts for hardware settings. USB, battery, CPU and platform
 //! records share directory checks but use distinct roots. A user-side
 //! receipt is only a hint. The administrator separately verifies its
 //! root-owned journal, nonce and the current device before restoring.
@@ -15,6 +15,7 @@ pub(crate) enum Kind {
     Usb,
     Charge,
     Platform,
+    Cpu,
 }
 
 #[derive(Clone)]
@@ -52,6 +53,7 @@ impl Session {
                     Kind::Usb => "usb",
                     Kind::Charge => "charge",
                     Kind::Platform => "platform",
+                    Kind::Cpu => "cpu",
                 }
                 .as_ref(),
                 create,

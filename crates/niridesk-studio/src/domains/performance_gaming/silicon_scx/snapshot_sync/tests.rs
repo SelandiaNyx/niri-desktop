@@ -1,5 +1,5 @@
 //! Unit tests for `silicon_scx::snapshot_sync` sysfs sanitization, clock badge formatting,
-//! scheduler/governor/EPP fallbacks, PCIe/ReBAR summaries, and Polkit error copy.
+//! scheduler/governor/EPP fallbacks, PCIe/ReBAR summaries.
 //!
 //! - **What this file owns**: Pure-Rust edge-case verification for Bidi/control stripping,
 //!   bounded CJK truncation, zero/partial/extreme CPU clocks, missing/empty hardware fallback
@@ -7,11 +7,11 @@
 
 use niridesk_design::{UiLocale as DesignLocale, validate_single_language_copy};
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{CpuSiliconStatus, GpuHardwareDepthInfo, ScxRuntimeStatus, SystemOpsError};
+use niridesk_sys::{CpuSiliconStatus, GpuHardwareDepthInfo, ScxRuntimeStatus};
 
 use super::super::formatters::{
     MAX_SYSFS_DISPLAY_CHARS, MAX_TOAST_ERR_CHARS, effective_epp_for_ui, format_pcie_link_summary,
-    format_polkit_outcome_err, format_rebar_badge, localized_epp_label,
+    format_rebar_badge, localized_epp_label,
     localized_governor_label, localized_governor_label_for, pcie_speed_to_gen,
     sanitize_display_text_bounded, sanitize_sysfs_display_token, scx_status,
 };
@@ -164,7 +164,7 @@ fn governor_and_epp_helpers_handle_case_whitespace_unknown_and_perf_lock() {
 
     assert_eq!(
         localized_epp_label("  Balance_Performance  ", UiLocale::EnUs),
-        Some("Balance Perf")
+        Some("Favor performance")
     );
     assert_eq!(
         localized_epp_label("  BALANCE_POWER\n", UiLocale::ZhCn),
@@ -183,7 +183,7 @@ fn governor_and_epp_helpers_handle_case_whitespace_unknown_and_perf_lock() {
         epp_locked_by_performance_governor: true,
         ..CpuSiliconStatus::default()
     };
-    assert_eq!(effective_epp_for_ui(&locked_default), Some("performance"));
+    assert_eq!(effective_epp_for_ui(&locked_default), Some("default"));
 
     let locked_none = CpuSiliconStatus {
         epp: None,
@@ -191,7 +191,7 @@ fn governor_and_epp_helpers_handle_case_whitespace_unknown_and_perf_lock() {
         epp_locked_by_performance_governor: true,
         ..CpuSiliconStatus::default()
     };
-    assert_eq!(effective_epp_for_ui(&locked_none), Some("performance"));
+    assert_eq!(effective_epp_for_ui(&locked_none), None);
 
     let locked_missing_perf = CpuSiliconStatus {
         epp: Some("default".into()),
@@ -326,35 +326,6 @@ fn pcie_link_and_rebar_handle_all_gens_idle_width_only_and_disabled_fallback() {
 }
 
 #[test]
-fn polkit_outcome_err_distinguishes_cancel_validation_and_empty_messages() {
-    let cancelled = SystemOpsError::PermissionDenied("user cancelled\u{202E}".into());
-    assert_eq!(
-        format_polkit_outcome_err(&cancelled, "已取消", "Cancelled", "失败", "Failed", UiLocale::ZhCn),
-        "已取消"
-    );
-    assert_eq!(
-        format_polkit_outcome_err(&cancelled, "已取消", "Cancelled", "失败", "Failed", UiLocale::EnUs),
-        "Cancelled"
-    );
-
-    let invalid = SystemOpsError::Validation("bad\n\tgov\u{202E}\x07".into());
-    assert_eq!(
-        format_polkit_outcome_err(&invalid, "已取消", "Cancelled", "失败", "Failed", UiLocale::ZhCn),
-        "失败：validation error: bad gov"
-    );
-    assert_eq!(
-        format_polkit_outcome_err(&invalid, "已取消", "Cancelled", "失败", "Failed", UiLocale::EnUs),
-        "Failed: validation error: bad gov"
-    );
-
-    let empty_cmd = SystemOpsError::CommandFailed(String::new());
-    assert_eq!(
-        format_polkit_outcome_err(&empty_cmd, "已取消", "Cancelled", "失败", "Failed", UiLocale::EnUs),
-        "Failed: command failed:"
-    );
-}
-
-#[test]
 fn sysfs_sanitizer_exhaustively_covers_17_bidi_65_controls_18_ws_and_saturation() {
     for ch in ALL_17_BIDI_CHARS {
         assert_eq!(sanitize_sysfs_display_token(&format!("a{ch}b")), "ab", "bidi {ch:?}");
@@ -463,7 +434,7 @@ fn all_governors_epps_and_fallbacks_pass_single_language_purity_checks() {
 }
 
 #[test]
-fn pcie_rebar_and_polkit_err_cover_equality_width_extremes_and_truncation() {
+fn pcie_rebar_covers_equality_width_extremes_and_truncation() {
     let base = GpuHardwareDepthInfo {
         pci_bdf: "0000:03:00.0".into(),
         model_name: String::new(),
@@ -528,21 +499,4 @@ fn pcie_rebar_and_polkit_err_cover_equality_width_extremes_and_truncation() {
         (BadgeKind::Ok, "ReBAR: Enabled")
     );
 
-    // Polkit error detail exceeding `MAX_TOAST_ERR_CHARS` is sanitized and capped with `…`.
-    let long_err = SystemOpsError::CommandFailed(format!(
-        "boom\u{202E}\x07\n\u{0085}{}",
-        "x".repeat(MAX_TOAST_ERR_CHARS + 50)
-    ));
-    let formatted_zh =
-        format_polkit_outcome_err(&long_err, "已取消", "Cancelled", "失败", "Failed", UiLocale::ZhCn);
-    assert!(formatted_zh.starts_with("失败：command failed: boom "));
-    assert!(formatted_zh.ends_with('…'));
-    let detail_part = formatted_zh.strip_prefix("失败：").expect("zh prefix");
-    assert_eq!(detail_part.chars().count(), MAX_TOAST_ERR_CHARS);
-
-    let cancelled_bidi = SystemOpsError::PermissionDenied("\u{202E}\x00\u{3000}".into());
-    assert_eq!(
-        format_polkit_outcome_err(&cancelled_bidi, "已取消", "Cancelled", "失败", "Failed", UiLocale::ZhCn),
-        "已取消"
-    );
 }

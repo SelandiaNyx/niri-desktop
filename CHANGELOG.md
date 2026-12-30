@@ -5,6 +5,12 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Hardware and input preferences
+
+- Review one CPU frequency policy, energy preference or boost switch at a time. Check the processor group and any active power manager again after authorization.
+- Manage Bluetooth devices per adapter. Pairing, trust and removing a pairing use separate confirmations. Stop the current discovery session when leaving the page.
+- Keep input method order and custom settings when choosing a new default. Verify each reversible edit before restoring Fcitx and application settings.
+
 ### Studio desktop controls
 
 - Review a single shortcut, window rule or group of desktop preferences before writing it. Preserve handwritten KDL and keep executable arguments out of the search index. Ask separately before extending lock-screen access.

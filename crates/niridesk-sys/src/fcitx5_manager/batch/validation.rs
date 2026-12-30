@@ -123,7 +123,12 @@ pub(in crate::fcitx5_manager) fn put(
         } else if current == section && entry(line).is_some_and(|(k, _)| k == key) {
             if let Some(val) = value {
                 let body = raw.trim_end_matches(['\r', '\n']);
-                out.replace_range(offset..offset + body.len(), &format!("{key}={val}"));
+                // Replace just the value. Even the selected line may
+                // have intentional indentation, spacing or a trailing tab.
+                if let Some((_, previous)) = body.split_once('=') {
+                    let start = offset + body.len() - previous.trim_start().len();
+                    out.replace_range(start..start + previous.trim().len(), val);
+                }
             } else {
                 out.replace_range(offset..offset + raw.len(), "");
             }

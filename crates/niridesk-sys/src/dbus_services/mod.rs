@@ -1,6 +1,6 @@
 //! Pure `zbus` async D-Bus clients and desktop agents for system & session orchestration.
 //!
-//! Manages `NetworkManagerClient` (Wi-Fi/VPN), `BluezClient` (adapters/devices/pairing),
+//! Manages `NetworkManagerClient` (Wi-Fi/VPN), `bluez` (passive snapshots and adapter-bound reviews),
 //! `PowerProfilesClient` & `PerfOrchestrator`, `MprisController`, `LogindManager` / `InhibitGuard`,
 //! and `PolkitAgentRegistration` (`POLKIT_AGENT_OBJECT_PATH`) for interactive privilege elevation.
 //! Does NOT own `/proc`/DRM hardware telemetry (`hardware.rs`), `systemd` unit files (`systemd_ctrl.rs`),
@@ -21,7 +21,7 @@ pub(super) const DBUS_LONG_TIMEOUT: Duration = Duration::from_secs(15);
 /// Bounded timeout for opening a system or session D-Bus connection.
 pub(super) const DBUS_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 
-mod bluez;
+pub mod bluez;
 mod mpris_client;
 mod network_manager;
 pub mod nm_settings;

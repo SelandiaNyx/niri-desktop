@@ -459,7 +459,7 @@ fn quick_deck_all_widgets_and_tooltips_obey_strict_single_language_copy() {
                 frequency_mhz: 5180,
                 active: true,
             }];
-            model.bluetooth.adapter = Some(BluetoothAdapterInfo {
+            model.bluetooth.adapters.push(BluetoothAdapterInfo {
                 object_path: "/org/bluez/hci0".to_string(),
                 address: "AA:BB:CC:DD:EE:01".to_string(),
                 alias: "NiriDesk".to_string(),

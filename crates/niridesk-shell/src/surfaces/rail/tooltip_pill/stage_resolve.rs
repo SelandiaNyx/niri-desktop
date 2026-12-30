@@ -258,7 +258,7 @@ pub(crate) fn resolve_stage_rail_tooltip_rich(
             ),
         }),
         "bt" => {
-            let enabled = model.bluetooth.adapter.as_ref().is_some_and(|a| a.powered);
+            let enabled = model.bluetooth.powered() == Some(true);
             let connected: Vec<&str> = model
                 .bluetooth
                 .devices
@@ -268,7 +268,11 @@ pub(crate) fn resolve_stage_rail_tooltip_rich(
                 .collect();
             Some(if !enabled {
                 RailTooltipCopy::new(
-                    tr(loc, "蓝牙已关闭", "Bluetooth Off"),
+                    if model.bluetooth.powered().is_none() {
+                        tr(loc, "蓝牙状态未知", "Bluetooth unavailable")
+                    } else {
+                        tr(loc, "蓝牙已关闭", "Bluetooth Off")
+                    },
                     None,
                     Some(tr(loc, "点击管理", "Click to manage").to_string()),
                 )
@@ -276,7 +280,7 @@ pub(crate) fn resolve_stage_rail_tooltip_rich(
                 RailTooltipCopy::new(
                     tr(loc, "蓝牙已开启", "Bluetooth On"),
                     None,
-                    Some(tr(loc, "点击连接设备", "Click to connect").to_string()),
+                    Some(tr(loc, "点击管理", "Click to manage").to_string()),
                 )
             } else {
                 let joined = connected

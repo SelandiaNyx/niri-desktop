@@ -30,6 +30,12 @@ impl Activity {
             Self::Unknown => Err(Problem::UnknownActivity),
         }
     }
+
+    /// The preview cannot authorize a reload of an instance started
+    /// later. Controller1 checks the owner again on every bus round trip.
+    pub(super) fn same_instance(self, reviewed: Self) -> bool {
+        matches!(self, Self::Running(_)) && self == reviewed
+    }
 }
 
 pub(super) struct Monitor {
@@ -183,7 +189,7 @@ impl Fcitx5Review {
             self.commit()?;
             let targets = self.reload_targets();
             let activity = self.snapshot.0.runtime.activity();
-            let watch = if !targets.is_empty() && matches!(activity, Activity::Running(_)) {
+            let watch = if !targets.is_empty() && activity.same_instance(self.snapshot.activity()) {
                 Some(Watch::committed(&self).map_err(|_| Problem::Partial)?)
             } else {
                 None

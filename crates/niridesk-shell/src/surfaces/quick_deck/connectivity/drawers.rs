@@ -192,7 +192,9 @@ impl ConnectivitySection {
     }
 
     pub(super) fn sync_bluetooth_drawer(&self, model: &ShellModel, loc: UiLocale) {
-        let bt_on = model.bluetooth.adapter.as_ref().is_some_and(|a| a.powered);
+        let snapshot = &model.bluetooth;
+        let power = snapshot.powered();
+        let bt_on = power == Some(true);
         set_active_class(&self.bt_card, bt_on);
         let has_connected_dev = bt_on
             && model
@@ -202,13 +204,22 @@ impl ConnectivitySection {
                 .find(|d| d.connected)
                 .is_some_and(|d| !sanitize_device_display_name(&d.name).is_empty());
         set_user_content_class(&self.bt_subtitle, has_connected_dev);
-        let bt_sub = format_bluetooth_tile_subtitle(bt_on, &model.bluetooth.devices, loc);
+        let bt_sub = match power {
+            Some(on) => format_bluetooth_tile_subtitle(on, &snapshot.devices, loc),
+            None if snapshot.incomplete => tr(loc, "状态不完整", "Partial status").into(),
+            None => tr(loc, "暂不可用", "Unavailable").into(),
+        };
         self.bt_subtitle.set_text(&bt_sub);
 
         let bt_sig = {
             let mut h = DefaultHasher::new();
             loc.as_code().hash(&mut h);
-            bt_on.hash(&mut h);
+            power.hash(&mut h);
+            snapshot.incomplete.hash(&mut h);
+            for adapter in &snapshot.adapters {
+                adapter.object_path.hash(&mut h);
+                adapter.address.hash(&mut h);
+            }
             model.bluetooth.devices.len().hash(&mut h);
             for dev in model.bluetooth.devices.iter().take(6) {
                 dev.object_path.hash(&mut h);
@@ -224,43 +235,50 @@ impl ConnectivitySection {
         self.bt_sig.set(Some(bt_sig));
         clear_box_children(&self.bt_list_box);
 
-        if model.bluetooth.devices.is_empty() {
-            append_drawer_caption(
-                &self.bt_list_box,
-                if bt_on {
-                    tr(loc, "无已配对蓝牙外设", "No paired Bluetooth devices")
-                } else {
-                    tr(loc, "蓝牙适配器已关闭", "Bluetooth is turned off")
-                },
-            );
-            let pair_jump = make_ellipsized_list_row(tr(
-                loc,
-                "前往 Studio 配对与管理蓝牙设备…",
-                "Open Bluetooth Pairing in Studio…",
-            ));
+        if snapshot.incomplete || snapshot.devices.is_empty() {
+            let caption = match power {
+                Some(true) => tr(loc, "无已配对蓝牙外设", "No paired Bluetooth devices"),
+                Some(false) => tr(loc, "蓝牙适配器已关闭", "Bluetooth is turned off"),
+                None if snapshot.incomplete => tr(
+                    loc,
+                    "部分设备的状态不可用",
+                    "Some device details are unavailable",
+                ),
+                None => tr(loc, "未检测到可用适配器", "No adapter available"),
+            };
+            append_drawer_caption(&self.bt_list_box, caption);
+        }
+        let manage = tr(loc, "在设置中管理蓝牙设备", "Manage Bluetooth in Studio");
+        for dev in snapshot.devices.iter().take(6) {
+            let mut row_text = format_bluetooth_device_row(dev, loc);
+            // A peer can be visible from more than one radio. Show its
+            // controller in the drawer, but never forward a cached path.
+            if snapshot.adapters.len() > 1
+                && let Some((path, _)) = dev.object_path.rsplit_once('/')
+                && let Some(adapter) = snapshot.adapters.iter().find(|a| a.object_path == path)
+            {
+                row_text.push_str(" · ");
+                row_text.push_str(&sanitize_device_display_name(&adapter.address));
+            }
+            let row = make_ellipsized_list_row(&row_text);
+            row.add_css_class("nd-user-content");
+            if let Some(label) = row.child() {
+                label.add_css_class("nd-user-content");
+            }
+            set_active_class(&row, dev.connected);
+            set_accessible_tooltip(&row, manage);
             let tx = self.ui_tx.clone();
-            pair_jump.connect_clicked(move |_| {
+            row.connect_clicked(move |_| {
                 send_open_studio_card(&tx, StudioTab::NetworkRemote, "net-bluetooth");
             });
-            self.bt_list_box.append(&pair_jump);
-        } else {
-            for dev in model.bluetooth.devices.iter().take(6) {
-                let row_text = format_bluetooth_device_row(dev, loc);
-                let b = make_ellipsized_list_row(&row_text);
-                b.add_css_class("nd-user-content");
-                set_active_class(&b, dev.connected);
-                let path = dev.object_path.clone();
-                let next_conn = !dev.connected;
-                let tx = self.ui_tx.clone();
-                b.connect_clicked(move |_| {
-                    let _ = tx.send(UiEvent::ToggleBluetoothDevice {
-                        object_path: path.clone(),
-                        connect: next_conn,
-                    });
-                });
-                self.bt_list_box.append(&b);
-            }
+            self.bt_list_box.append(&row);
         }
+        let jump = make_ellipsized_list_row(manage);
+        let tx = self.ui_tx.clone();
+        jump.connect_clicked(move |_| {
+            send_open_studio_card(&tx, StudioTab::NetworkRemote, "net-bluetooth");
+        });
+        self.bt_list_box.append(&jump);
     }
 }
 

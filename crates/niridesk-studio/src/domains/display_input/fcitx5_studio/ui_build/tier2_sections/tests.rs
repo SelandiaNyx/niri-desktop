@@ -14,7 +14,7 @@ use niridesk_sys::{
 
 use super::super::super::helpers::{
     CloudBackendChoice, TriggerHotkeyChoice, available_im_dropdown_label, bundle_cta_label,
-    friendly_im_name, promote_im_to_default,
+    friendly_im_name, row_action,
 };
 use super::sanitize::{
     PAGE_SIZE_DEFAULT, PAGE_SIZE_MAX, PAGE_SIZE_MIN, PAGE_SIZE_STEP, RO_TIP_MAX_CHARS,
@@ -335,35 +335,7 @@ fn share_input_state_and_tier2_configs_deduplicate_clamp_and_guard_injection() {
 }
 
 #[test]
-fn promote_im_to_default_and_im_label_helpers_cover_edge_cases() {
-    let mut empty: Vec<String> = Vec::new();
-    promote_im_to_default(&mut empty, "pinyin");
-    assert!(empty.is_empty());
-
-    let mut ims = vec![
-        "keyboard-us".to_string(),
-        "keyboard-jp".to_string(),
-        "pinyin".to_string(),
-        "rime".to_string(),
-    ];
-    promote_im_to_default(&mut ims, "missing");
-    assert_eq!(ims, vec!["keyboard-us", "keyboard-jp", "pinyin", "rime"]);
-
-    promote_im_to_default(&mut ims, "keyboard-jp");
-    assert_eq!(ims, vec!["keyboard-jp", "keyboard-us", "pinyin", "rime"]);
-
-    promote_im_to_default(&mut ims, "rime");
-    assert_eq!(ims, vec!["keyboard-jp", "keyboard-us", "rime", "pinyin"]);
-
-    // When a non-keyboard IM precedes keyboard entries, promoting another inserts at index 0.
-    let mut mixed = vec![
-        "pinyin".to_string(),
-        "keyboard-us".to_string(),
-        "rime".to_string(),
-    ];
-    promote_im_to_default(&mut mixed, "rime");
-    assert_eq!(mixed, vec!["rime", "pinyin", "keyboard-us"]);
-
+fn im_label_helpers_cover_edge_cases() {
     let available = vec![
         Fcitx5AvailableIm::keyboard_us(),
         Fcitx5AvailableIm {
@@ -510,20 +482,18 @@ fn fcitx5_core_and_ui_config_edge_cases_for_length_and_unicode() {
 }
 
 #[test]
-fn promote_im_to_default_handles_single_and_already_default_entries() {
-    let mut single = vec!["pinyin".to_string()];
-    promote_im_to_default(&mut single, "pinyin");
-    assert_eq!(single, vec!["pinyin"]);
-
-    let mut already_first_kb = vec!["keyboard-us".to_string(), "pinyin".to_string()];
-    promote_im_to_default(&mut already_first_kb, "keyboard-us");
-    assert_eq!(already_first_kb, vec!["keyboard-us", "pinyin"]);
-
-    let mut already_first_im = vec![
-        "keyboard-us".to_string(),
-        "pinyin".to_string(),
-        "rime".to_string(),
-    ];
-    promote_im_to_default(&mut already_first_im, "pinyin");
-    assert_eq!(already_first_im, vec!["keyboard-us", "pinyin", "rime"]);
+fn inactive_first_slot_and_last_keyboard_are_not_removed_by_shortcuts() {
+    use niridesk_sys::fcitx5_manager::Fcitx5ProfileAction::*;
+    let one = ["pinyin".to_string()];
+    for action in [Up, Down, Default, Remove] {
+        assert!(row_action(Some("A"), &one, 0, action).is_none());
+    }
+    let pair = ["keyboard-us".to_string(), "pinyin".to_string()];
+    assert!(row_action(Some("A"), &pair, 0, Remove).is_none());
+    assert!(row_action(Some("A"), &pair, 0, Default).is_none());
+    assert!(row_action(Some("A"), &pair, 1, Remove).is_some());
+    assert!(row_action(Some("A"), &pair, 1, Default).is_some());
+    let layouts = ["keyboard-us".to_string(), "keyboard-jp".to_string()];
+    assert!(row_action(Some("A"), &layouts, 0, Remove).is_some());
+    assert!(row_action(Some("A"), &layouts, 1, Default).is_some());
 }

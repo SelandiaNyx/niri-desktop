@@ -254,7 +254,8 @@ fn probes_sysfs_power_supply_with_capacity_and_capacity_level() {
 #[test]
 fn deduplicates_across_bluez_upower_and_sysfs_while_keeping_distinct_macs() {
     let bt_snap = BluetoothSnapshot {
-        adapter: None,
+        adapters: vec![],
+        incomplete: false,
         devices: vec![
             BluetoothDeviceInfo {
                 object_path: "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF".into(),

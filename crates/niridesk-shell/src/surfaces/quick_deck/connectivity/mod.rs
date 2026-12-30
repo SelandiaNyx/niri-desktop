@@ -2,7 +2,7 @@
 //!
 //! ## What This Module Owns
 //! - Bento Row 0 Wi-Fi review tile + inline access point cache and explicit scan (`drawers.rs`).
-//! - Bento Row 0 Bluetooth power tile + inline paired device connect/disconnect drawer (`drawers.rs`).
+//! - Bento Row 0 Bluetooth status and device links to reviewed Studio controls (`drawers.rs`).
 //! - Glanceable Wireless Peripheral Batteries card (`wireless_batteries.rs`) displaying UPower,
 //!   kernel HID, BlueZ, and Razer `hidraw` peripheral battery levels with udev quick-fix CTA.
 //! - One-click deep-jump buttons routing directly into Studio's `NetworkRemote` (`"net-wifi"`,
@@ -18,6 +18,9 @@
 
 mod drawers;
 mod wireless_batteries;
+
+#[cfg(test)]
+mod bluetooth_tests;
 
 #[cfg(test)]
 mod tests;
@@ -90,7 +93,6 @@ impl ConnectivitySection {
             rev_dur,
             jump_icon,
             "net-wifi",
-            None,
             &ui_tx,
         );
         bento_grid.attach(&wifi.card, 0, 0, 1, 1);
@@ -100,7 +102,6 @@ impl ConnectivitySection {
             rev_dur,
             jump_icon,
             "net-bluetooth",
-            Some(UiEvent::ToggleBluetoothPower),
             &ui_tx,
         );
         bento_grid.attach(&bt.card, 1, 0, 1, 1);
@@ -111,11 +112,7 @@ impl ConnectivitySection {
         wireless_card.set_visible(false);
 
         let wireless_hdr_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        let wireless_title = gtk4::Label::new(Some(tr(
-            loc,
-            "无线外设电量",
-            "Wireless Batteries",
-        )));
+        let wireless_title = gtk4::Label::new(Some(tr(loc, "无线外设电量", "Wireless Batteries")));
         wireless_title.set_halign(gtk4::Align::Start);
         wireless_title.set_xalign(0.0);
         wireless_title.set_hexpand(true);
@@ -227,7 +224,7 @@ impl ConnectivitySection {
         self.bt_title.set_text(tr(loc, "蓝牙设备", "Bluetooth"));
         set_accessible_tooltip(
             &self.bt_toggle_btn,
-            tr(loc, "点击切换蓝牙开关", "Click to toggle Bluetooth"),
+            tr(loc, "在设置中管理蓝牙设备", "Manage Bluetooth in Studio"),
         );
         set_accessible_tooltip(
             &self.bt_expand_btn,
@@ -241,7 +238,7 @@ impl ConnectivitySection {
             &self.bt_studio_btn,
             tr(
                 loc,
-                "前往 Studio 蓝牙配对与设备管理",
+                "前往蓝牙配对与设备管理",
                 "Open Studio Bluetooth Devices",
             ),
         );
@@ -285,7 +282,6 @@ fn build_connectivity_tile(
     rev_dur: u32,
     jump_icon: &str,
     studio_card_id: &'static str,
-    toggle_event: Option<UiEvent>,
     ui_tx: &UnboundedSender<UiEvent>,
 ) -> ConnectivityTileWidgets {
     let card = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
@@ -308,11 +304,7 @@ fn build_connectivity_tile(
     {
         let tx = ui_tx.clone();
         toggle_btn.connect_clicked(move |_| {
-            if let Some(event) = &toggle_event {
-                let _ = tx.send(event.clone());
-            } else {
-                send_open_studio_card(&tx, StudioTab::NetworkRemote, studio_card_id);
-            }
+            send_open_studio_card(&tx, StudioTab::NetworkRemote, studio_card_id);
         });
     }
 

@@ -27,7 +27,7 @@ pub use probe_and_parse::{
     probe_network_interfaces, select_display_interfaces,
 };
 pub(crate) use remote::RemoteGate;
-pub(crate) use remote::can_edit_dns_locally;
+pub(crate) use remote::{can_edit_dns_locally, can_manage_peripherals};
 pub use remote::{RemoteChange, RemoteField, RemoteIssue, RemotePanel, RemoteStatus, RemoteValue};
 
 /// Strictly allowlisted system remote-access units controllable via Polkit.

@@ -14,15 +14,6 @@ pub(super) struct WeakSiliconWidgets {
     pub cpu_freq_badge: glib::WeakRef<gtk4::Label>,
     pub cpu_driver_badge: glib::WeakRef<gtk4::Label>,
     pub cpu_model_val: glib::WeakRef<gtk4::Label>,
-    pub gov_row: glib::WeakRef<gtk4::Box>,
-    pub gov_flow: glib::WeakRef<gtk4::FlowBox>,
-    pub epp_row: glib::WeakRef<gtk4::Box>,
-    pub epp_flow: glib::WeakRef<gtk4::FlowBox>,
-    pub epp_hint_row: glib::WeakRef<gtk4::Box>,
-    pub turbo_state_lbl: glib::WeakRef<gtk4::Label>,
-    pub turbo_switch: glib::WeakRef<gtk4::Switch>,
-    pub cpu_fallback_row: glib::WeakRef<gtk4::Box>,
-    pub cpu_fallback_lbl: glib::WeakRef<gtk4::Label>,
     pub init_cpu_model: String,
 }
 
@@ -32,15 +23,6 @@ pub(super) struct LiveSiliconWidgets {
     pub cpu_freq_badge: gtk4::Label,
     pub cpu_driver_badge: gtk4::Label,
     pub cpu_model_val: gtk4::Label,
-    pub gov_row: gtk4::Box,
-    pub gov_flow: gtk4::FlowBox,
-    pub epp_row: gtk4::Box,
-    pub epp_flow: gtk4::FlowBox,
-    pub epp_hint_row: gtk4::Box,
-    pub turbo_state_lbl: gtk4::Label,
-    pub turbo_switch: gtk4::Switch,
-    pub cpu_fallback_row: gtk4::Box,
-    pub cpu_fallback_lbl: gtk4::Label,
 }
 
 impl WeakSiliconWidgets {
@@ -51,15 +33,6 @@ impl WeakSiliconWidgets {
             cpu_freq_badge: w.cpu_freq_badge.downgrade(),
             cpu_driver_badge: w.cpu_driver_badge.downgrade(),
             cpu_model_val: w.cpu_model_val.downgrade(),
-            gov_row: w.gov_row.downgrade(),
-            gov_flow: w.gov_flow.downgrade(),
-            epp_row: w.epp_row.downgrade(),
-            epp_flow: w.epp_flow.downgrade(),
-            epp_hint_row: w.epp_hint_row.downgrade(),
-            turbo_state_lbl: w.turbo_state_lbl.downgrade(),
-            turbo_switch: w.turbo_switch.downgrade(),
-            cpu_fallback_row: w.cpu_fallback_row.downgrade(),
-            cpu_fallback_lbl: w.cpu_fallback_lbl.downgrade(),
             init_cpu_model: sanitize_sysfs_display_token(&w.init_cpu_model),
         }
     }
@@ -71,15 +44,6 @@ impl WeakSiliconWidgets {
             cpu_freq_badge: self.cpu_freq_badge.upgrade()?,
             cpu_driver_badge: self.cpu_driver_badge.upgrade()?,
             cpu_model_val: self.cpu_model_val.upgrade()?,
-            gov_row: self.gov_row.upgrade()?,
-            gov_flow: self.gov_flow.upgrade()?,
-            epp_row: self.epp_row.upgrade()?,
-            epp_flow: self.epp_flow.upgrade()?,
-            epp_hint_row: self.epp_hint_row.upgrade()?,
-            turbo_state_lbl: self.turbo_state_lbl.upgrade()?,
-            turbo_switch: self.turbo_switch.upgrade()?,
-            cpu_fallback_row: self.cpu_fallback_row.upgrade()?,
-            cpu_fallback_lbl: self.cpu_fallback_lbl.upgrade()?,
         })
     }
 }

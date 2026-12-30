@@ -44,7 +44,7 @@ fn sections(input: &str) -> Vec<Section<'_>> {
 }
 
 fn is_index(raw: &str) -> bool {
-    raw.parse::<u32>().is_ok_and(|n| n.to_string() == raw)
+    super::list_index(raw).is_some()
 }
 
 fn active<'a>(input: &'a str, parts: &[Section<'a>]) -> Option<&'a str> {
@@ -109,21 +109,41 @@ pub(super) fn validate(input: &str) -> Result<(), SystemOpsError> {
     let order = parts.iter().find(|s| s.name == "GroupOrder");
     if let Some(order) = order {
         let mut seen = BTreeSet::new();
+        let mut positions = BTreeSet::new();
         for line in order.raw.lines().map(str::trim) {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
             };
-            if is_index(k.trim()) && (!names.contains(v.trim()) || !seen.insert(v.trim())) {
+            let key = k.trim();
+            let Some(position) = super::list_index(key) else {
+                // Leave unrelated extension keys alone. A numeric alias
+                // accepted by another reader is ambiguous, never repair it.
+                if key.parse::<u32>().is_ok() {
+                    return Err(invalid());
+                }
+                continue;
+            };
+            if !positions.insert(position) || !names.contains(v.trim()) || !seen.insert(v.trim()) {
                 return Err(invalid());
             }
         }
-        if !names.is_empty() && active(input, &parts).is_none() {
+        if positions.iter().copied().ne(0..positions.len() as u32)
+            || !names.is_empty() && active(input, &parts).is_none()
+        {
             return Err(invalid());
         }
+    } else if indices.len() > 1 {
+        return Err(invalid());
     }
     let current = active(input, &parts).unwrap_or("Groups/0");
-    if !indices.is_empty() && !item_indices.contains_key(current.trim_start_matches("Groups/")) {
-        return Err(invalid());
+    if !indices.is_empty() {
+        let viewed = crate::input_devices::parse_fcitx5_profile(input);
+        if !item_indices.contains_key(current.trim_start_matches("Groups/"))
+            || viewed.active_group.as_deref() != get(input, current, "Name")
+            || viewed.default_layout.as_deref() != get(input, current, "Default Layout")
+        {
+            return Err(invalid());
+        }
     }
     Ok(())
 }
@@ -156,8 +176,25 @@ pub(super) fn render(
     layout: &str,
     requested: Option<&str>,
 ) -> Result<String, SystemOpsError> {
+    update(input, ims, layout, requested, true)
+}
+
+/// A row interaction has a narrower scope than an explicitly supplied
+/// complete profile. It cannot adopt another layout, create a missing
+/// default in an existing group or append an unrelated keyboard.
+pub(super) fn update(
+    input: &str,
+    ims: &[String],
+    layout: &str,
+    requested: Option<&str>,
+    whole_list: bool,
+) -> Result<String, SystemOpsError> {
     let parts = sections(input);
     let group = active(input, &parts).unwrap_or("Groups/0");
+    let existing = get(input, group, "Name").is_some();
+    if !whole_list && existing && get(input, group, "Default Layout") != Some(layout) {
+        return Err(invalid());
+    }
     let prefix = format!("{group}/Items/");
     let name = get(input, group, "Name")
         .filter(|s| !s.is_empty())
@@ -176,9 +213,10 @@ pub(super) fn render(
             target.push(im.to_owned());
         }
     }
-    if !target
-        .iter()
-        .any(|s| s.starts_with("keyboard-") && s.len() > 9)
+    if (whole_list || !existing)
+        && !target
+            .iter()
+            .any(|s| s.starts_with("keyboard-") && s.len() > 9)
     {
         target.insert(0, format!("keyboard-{layout}"));
     }
@@ -197,6 +235,14 @@ pub(super) fn render(
         .or_else(|| get(input, group, "DefaultIM").filter(|s| selectable(s)))
         .or_else(|| candidates.first().map(String::as_str))
         .ok_or_else(invalid)?;
+    let keep_implicit = !whole_list
+        && existing
+        && requested.is_none()
+        && get(input, group, "DefaultIM").is_none_or(|id| {
+            !parts.iter().any(|part| {
+                part.name.starts_with(&prefix) && get(part.raw, part.name, "Name") == Some(id)
+            })
+        });
     let mut positions: BTreeMap<_, _> = target
         .iter()
         .enumerate()
@@ -216,7 +262,9 @@ pub(super) fn render(
             if part.name == new_name {
                 out.push_str(part.raw);
             } else {
-                out.push_str(&format!("[{new_name}]{eol}{body}"));
+                // Only the decimal index of this header changes. Keep
+                // indentation, trailing whitespace and mixed EOLs intact.
+                out.push_str(&part.raw.replacen(part.name, &new_name, 1));
             }
         } else {
             // Removing a custom per-entry extension needs a raw review,
@@ -238,6 +286,9 @@ pub(super) fn render(
         ("Default Layout", layout),
         ("DefaultIM", default),
     ] {
+        if key == "DefaultIM" && keep_implicit {
+            continue;
+        }
         if get(&out, group, key) != Some(value) {
             out = put(&out, group, key, Some(value));
         }

@@ -99,13 +99,16 @@ pub(super) fn build_core_im_sections(
             if ro {
                 return;
             }
-            let mut config=core_c.borrow_mut();
-            let value=choice.as_fcitx_key();
-            // Only the first trigger is a selector. Keep custom secondary
-            // triggers and dedicated keyboard keys untouched.
-            let extras:Vec<_>=config.trigger_keys.iter().skip(1)
-                .filter(|key|key.as_str()!=value).cloned().collect();
-            config.trigger_keys=std::iter::once(value.to_owned()).chain(extras).collect();
+            let mut config = core_c.borrow_mut();
+            let value = choice.as_fcitx_key();
+            // Only index 0 belongs to this selector. A collision with a
+            // secondary trigger is rejected in review, never deduplicated
+            // here because that would renumber the remaining shortcuts.
+            if let Some(first) = config.trigger_keys.first_mut() {
+                *first = value.to_owned();
+            } else {
+                config.trigger_keys.push(value.to_owned());
+            }
             if let Some(b) = hk_custom_w.upgrade() {
                 b.set_visible(false);
             }

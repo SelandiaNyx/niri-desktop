@@ -141,9 +141,7 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
         }
         ev @ (UiEvent::RefreshWifiCache
         | UiEvent::RefreshWifiScan(_)
-        | UiEvent::ToggleBluetoothPower
         | UiEvent::RefreshBluetooth
-        | UiEvent::ToggleBluetoothDevice { .. }
         | UiEvent::RefreshWirelessBatteries
         | UiEvent::CyclePerfMode
         | UiEvent::SetPerfMode(_)

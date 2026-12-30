@@ -13,6 +13,7 @@
 
 pub(crate) mod charge;
 mod config;
+pub(crate) mod cpu;
 pub(crate) mod firewall;
 pub(crate) mod greeter;
 mod hostname;

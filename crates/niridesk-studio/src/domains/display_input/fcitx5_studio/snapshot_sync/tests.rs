@@ -15,7 +15,6 @@ use niridesk_sys::{Fcitx5AvailableIm, Fcitx5CoreConfig};
 
 use super::super::helpers::{
     CloudBackendChoice, TriggerHotkeyChoice, available_im_dropdown_label, friendly_im_name,
-    promote_im_to_default,
 };
 use super::apply::resolve_theme_dropdown_options;
 use super::sanitize::{
@@ -462,27 +461,6 @@ fn snapshot_apply_helpers_handle_hotkeys_cloud_backends_and_im_edge_cases() {
         CloudBackendChoice::from_raw("unknown-provider"),
         CloudBackendChoice::Custom
     );
-
-    // promote_im_to_default edge cases.
-    let mut missing = vec!["keyboard-us".to_string(), "pinyin".to_string()];
-    promote_im_to_default(&mut missing, "nonexistent");
-    assert_eq!(missing, vec!["keyboard-us", "pinyin"]);
-
-    let mut keyboards_only = vec!["keyboard-us".to_string(), "keyboard-jp".to_string()];
-    promote_im_to_default(&mut keyboards_only, "keyboard-jp");
-    assert_eq!(keyboards_only, vec!["keyboard-jp", "keyboard-us"]);
-
-    let mut single = vec!["pinyin".to_string()];
-    promote_im_to_default(&mut single, "pinyin");
-    assert_eq!(single, vec!["pinyin"]);
-
-    let mut mixed = vec![
-        "pinyin".to_string(),
-        "keyboard-us".to_string(),
-        "rime".to_string(),
-    ];
-    promote_im_to_default(&mut mixed, "rime");
-    assert_eq!(mixed, vec!["rime", "pinyin", "keyboard-us"]);
 
     // friendly_im_name & available_im_dropdown_label fallback and label dedup.
     let available = vec![

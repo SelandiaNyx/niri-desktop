@@ -3,11 +3,7 @@
 //! to send typed text from changing a page size or a local candidate option.
 
 use super::super::{
-    Fcitx5ShareInputState,
-    ini_primitives::{
-        format_fcitx_bool as boolean, format_fcitx_font_value, replace_ini_indexed_section,
-    },
-    parse_fcitx5_core_config, parse_fcitx5_ui_config, profile,
+    Fcitx5ShareInputState, parse_fcitx5_core_config, parse_fcitx5_ui_config, profile,
 };
 use super::*;
 use crate::input_devices::parse_fcitx5_profile;
@@ -26,6 +22,9 @@ impl Fcitx5Snapshot {
             proposals: BTreeMap::new(),
         };
         match edit {
+            Fcitx5Edit::Method { group, id, action } => {
+                plan.method(group.as_deref(), &id, action)?;
+            }
             Fcitx5Edit::Core(config) => plan.core(&config)?,
             Fcitx5Edit::Panel { ui, page_size } => {
                 plan.panel(&ui)?;
@@ -74,7 +73,7 @@ impl Fcitx5Snapshot {
     /// the versions being compared at save time.
     pub(super) fn populate(&self, state: &mut super::super::Fcitx5FullState) {
         let read = |s| self.text(s).ok().flatten();
-        state.core = parse_fcitx5_core_config(read(Slot::Core).unwrap_or_default());
+        state.core = settings::effective(read(Slot::Core).unwrap_or_default());
         state.ui = parse_fcitx5_ui_config(read(Slot::ClassicUi).unwrap_or_default());
         state.pinyin = effective_pinyin(
             read(Slot::Pinyin),
@@ -112,7 +111,13 @@ impl Fcitx5Review {
     fn propose(&mut self, slot: Slot, text: String) -> Result<()> {
         validation::text(&text)?;
         validation::existing(slot, &text)?;
-        if self.snapshot.text(slot)?.unwrap_or_default() != text {
+        let source = self.snapshot.text(slot)?;
+        if source.unwrap_or_default() != text {
+            // Never publish a change whose receipt cannot later prove
+            // that it affected only the requested component.
+            if !replay::written(slot, source, &text) {
+                return Err(Problem::InvalidChoice);
+            }
             self.proposals.insert(slot, Some(text));
         }
         Ok(())
@@ -137,94 +142,64 @@ impl Fcitx5Review {
         self.propose(Slot::Profile, text)
     }
 
-    fn core(&mut self, config: &Fcitx5CoreConfig) -> Result<()> {
-        let mut text = self.source(Slot::Core)?;
-        let old = parse_fcitx5_core_config(&text);
-        let new_file = self.snapshot.text(Slot::Core)?.is_none();
-        if new_file || old.trigger_keys != config.trigger_keys {
-            let clean = config.sanitized().map_err(|_| Problem::InvalidChoice)?;
-            if clean.trigger_keys != config.trigger_keys {
-                return Err(Problem::InvalidChoice);
-            }
-            text = replace_ini_indexed_section(&text, "Hotkey/TriggerKeys", &clean.trigger_keys);
+    fn method(&mut self, group: Option<&str>, id: &str, action: Fcitx5ProfileAction) -> Result<()> {
+        use Fcitx5ProfileAction::*;
+        self.snapshot.activity().require_stopped()?;
+        let original = self.source(Slot::Profile)?;
+        let source = parse_fcitx5_profile(&original);
+        if source.active_group.as_deref() != group {
+            return Err(Problem::Changed);
         }
-        if !(1..=10).contains(&config.page_size) {
+        let mut items: Vec<String> = source
+            .groups
+            .first()
+            .map(|g| g.items.iter().map(|i| i.name.clone()).collect())
+            .unwrap_or_default();
+        if items.len() > 128 {
             return Err(Problem::InvalidChoice);
         }
-        for (key, before, after) in [
-            (
-                "DefaultPageSize",
-                old.page_size.to_string(),
-                config.page_size.to_string(),
-            ),
-            (
-                "ShareInputState",
-                old.share_input_state.as_fcitx_value().into(),
-                config.share_input_state.as_fcitx_value().into(),
-            ),
-            (
-                "ShowInputMethodInformation",
-                boolean(old.show_im_info_on_focus).into(),
-                boolean(config.show_im_info_on_focus).into(),
-            ),
-            (
-                "PreeditEnabledByDefault",
-                boolean(old.preedit_enabled_by_default).into(),
-                boolean(config.preedit_enabled_by_default).into(),
-            ),
-            (
-                "ActiveByDefault",
-                boolean(old.active_by_default).into(),
-                boolean(config.active_by_default).into(),
-            ),
-        ] {
-            if new_file || before != after {
-                text = put(&text, "Behavior", key, Some(&after));
+        let index = items.iter().position(|name| name == id);
+        let mut default = None;
+        // Only the selected row is mutable. Never let an old control
+        // supply another group's full list, layout or default.
+        match (action, index) {
+            (Add, None) if items.len() < 128 && id.trim() == id && !id.is_empty() => {
+                items.push(id.to_owned())
             }
+            (Up, Some(i)) if i > 0 => items.swap(i, i - 1),
+            (Down, Some(i)) if i + 1 < items.len() => items.swap(i, i + 1),
+            (Default, Some(i)) if i > 0 => default = Some(id),
+            (Remove, Some(i)) if items.len() > 1 => {
+                items.remove(i);
+                if id.starts_with("keyboard-") && !items.iter().any(|s| s.starts_with("keyboard-"))
+                {
+                    return Err(Problem::InvalidChoice);
+                }
+            }
+            _ => return Err(Problem::InvalidChoice),
         }
-        self.propose(Slot::Core, text)
+        let layout = source.default_layout.as_deref().unwrap_or("us");
+        let text = profile::update(&original, &items, layout, default, false)
+            .map_err(|_| Problem::InvalidChoice)?;
+        self.propose(Slot::Profile, text)
+    }
+
+    fn core(&mut self, config: &Fcitx5CoreConfig) -> Result<()> {
+        self.snapshot.check(Slot::Core)?;
+        self.checked.insert(Slot::Core);
+        self.propose(
+            Slot::Core,
+            settings::core(self.snapshot.text(Slot::Core)?, config)?,
+        )
     }
 
     fn panel(&mut self, config: &Fcitx5UiConfig) -> Result<()> {
-        let mut text = self.source(Slot::ClassicUi)?;
-        let old = parse_fcitx5_ui_config(&text);
-        let clean = config.sanitized().map_err(|_| Problem::InvalidChoice)?;
-        let new_file = self.snapshot.text(Slot::ClassicUi)?.is_none();
-        if new_file || old.theme != clean.theme {
-            text = put(&text, "", "Theme", Some(&clean.theme));
-        }
-        if old.font != clean.font {
-            let font = (!clean.font.is_empty()).then(|| format_fcitx_font_value(&clean.font));
-            text = put(&text, "", "Font", font.as_deref());
-        }
-        for (key, before, after) in [
-            (
-                "Vertical Candidate List",
-                old.vertical_candidate_list,
-                clean.vertical_candidate_list,
-            ),
-            ("PerScreenDPI", old.per_screen_dpi, clean.per_screen_dpi),
-            (
-                "EnableFractionalScale",
-                old.enable_fractional_scale,
-                clean.enable_fractional_scale,
-            ),
-            (
-                "PreferTextIcon",
-                old.prefer_text_icon,
-                clean.prefer_text_icon,
-            ),
-            (
-                "UseInputMethodLanguageToDisplayText",
-                old.use_im_lang_for_text,
-                clean.use_im_lang_for_text,
-            ),
-        ] {
-            if new_file || before != after {
-                text = put(&text, "", key, Some(boolean(after)));
-            }
-        }
-        self.propose(Slot::ClassicUi, text)
+        self.snapshot.check(Slot::ClassicUi)?;
+        self.checked.insert(Slot::ClassicUi);
+        self.propose(
+            Slot::ClassicUi,
+            settings::panel(self.snapshot.text(Slot::ClassicUi)?, config)?,
+        )
     }
 
     fn pinyin(&mut self, config: &Fcitx5PinyinConfig) -> Result<()> {
@@ -307,17 +282,19 @@ impl Fcitx5Review {
     }
 
     fn preset(&mut self, id: &str) -> Result<()> {
+        self.snapshot.activity().require_stopped()?;
         let profile = parse_fcitx5_profile(&self.source(Slot::Profile)?);
-        let mut ims: Vec<_> = profile
+        if !profile
             .groups
             .first()
-            .map(|g| g.items.iter().map(|i| i.name.clone()).collect())
-            .unwrap_or_default();
-        if !ims.iter().any(|name| name == id) {
-            ims.push(id.to_owned());
+            .is_some_and(|g| g.items.iter().any(|item| item.name == id))
+        {
+            self.method(
+                profile.active_group.as_deref(),
+                id,
+                Fcitx5ProfileAction::Add,
+            )?;
         }
-        let layout = profile.default_layout.as_deref().unwrap_or("us");
-        self.profile(&ims, layout, None)?;
         // The setup preset fills missing defaults. Existing hotkeys,
         // themes and layouts are deliberate choices, not defaults to reset.
         if self.source(Slot::Core)?.trim().is_empty() {

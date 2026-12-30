@@ -90,8 +90,8 @@ pub(crate) fn build_stage_rail_state(model: &ShellModel) -> StageRailState {
         ),
         None => (true, false),
     };
-    let bt_enabled = model.bluetooth.adapter.as_ref().is_some_and(|a| a.powered);
-    let bt_connected = model.bluetooth.devices.iter().any(|d| d.connected);
+    let bt_enabled = model.bluetooth.powered() == Some(true);
+    let bt_connected = bt_enabled && model.bluetooth.devices.iter().any(|d| d.connected);
     let ui_icons: Vec<StageRailUiIcon> = build_ui_icon_specs(model)
         .iter()
         .map(|spec| StageRailUiIcon {

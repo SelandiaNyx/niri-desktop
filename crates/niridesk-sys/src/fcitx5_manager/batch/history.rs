@@ -63,7 +63,7 @@ pub(super) fn version(slot: Slot, dir: (u64, u64), file: Option<&Snapshot>) -> S
 }
 
 impl Item {
-    fn position(&self, snapshot: &Fcitx5Snapshot) -> Result<bool> {
+    fn position(&self, snapshot: &Fcitx5Snapshot, pending: bool) -> Result<bool> {
         let image = snapshot.image(self.slot)?;
         let parent = image.parent.ok_or(Problem::Changed)?;
         let current = version(self.slot, parent, image.file.as_ref());
@@ -72,8 +72,38 @@ impl Item {
         }
         if self.installed.as_ref() == Some(&current)
             && self.desired == proof::content(self.slot.relative(), image.text()?)
+            && image
+                .file
+                .as_ref()
+                .is_none_or(|file| file.stamp.mode == self.mode)
+            && (self.original.is_some()
+                || self.mode == 0o600 && self.base == version(self.slot, parent, None))
         {
-            return Ok(true);
+            let installed = image.text()?;
+            if installed
+                .is_some_and(|text| replay::written(self.slot, self.original.as_deref(), text))
+            {
+                return Ok(true);
+            }
+            // During an interrupted Undo, the pending transition has
+            // the opposite direction. Only the matching earlier receipt
+            // can establish that fact, including when Undo deleted a file.
+            if pending
+                && let Some(old) = snapshot
+                    .ledger()?
+                    .receipt
+                    .previous
+                    .as_ref()
+                    .and_then(|record| record.items.iter().find(|old| old.slot == self.slot))
+                && old.installed.as_ref() == Some(&self.base)
+                && old.mode == self.mode
+                && old.original.as_deref() == installed
+                && let Some(before_undo) = self.original.as_deref()
+                && old.desired == proof::content(self.slot.relative(), Some(before_undo))
+                && replay::written(self.slot, installed, before_undo)
+            {
+                return Ok(true);
+            }
         }
         Err(Problem::Changed)
     }
@@ -101,7 +131,9 @@ impl Record {
             }
             if let Some(text) = &item.original {
                 validation::text(text).map_err(|_| Problem::History)?;
-                validation::existing(item.slot, text).map_err(|_| Problem::History)?;
+                // A former schema may have accepted an ambiguous profile.
+                // Replay validates its grammar before offering restoration.
+                // Its presence alone must not disable unrelated controls.
             }
         }
         Ok(())
@@ -267,7 +299,7 @@ impl Fcitx5Snapshot {
             .and_then(Ledger::pending)
             .into_iter()
             .flat_map(|r| r.items.iter())
-            .map(|item| (item.slot, item.position(self).ok()))
+            .map(|item| (item.slot, item.position(self, true).ok()))
             .collect()
     }
 
@@ -277,7 +309,7 @@ impl Fcitx5Snapshot {
             let mut installed = 0;
             let mut conflict = false;
             for item in &record.items {
-                match item.position(self) {
+                match item.position(self, true) {
                     Ok(true) => installed += 1,
                     Ok(false) => (),
                     Err(_) => conflict = true,
@@ -296,7 +328,7 @@ impl Fcitx5Snapshot {
             if previous
                 .items
                 .iter()
-                .all(|item| item.position(self) == Ok(true))
+                .all(|item| item.position(self, false) == Ok(true))
             {
                 Fcitx5History::Undo
             } else {
@@ -329,7 +361,7 @@ impl Fcitx5Snapshot {
         for item in &record.items {
             if keep {
                 proposals.insert(item.slot, self.text(item.slot)?.map(String::from));
-            } else if item.position(self)? {
+            } else if item.position(self, true)? {
                 proposals.insert(item.slot, item.original.clone());
             }
         }

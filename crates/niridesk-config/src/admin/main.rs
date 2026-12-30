@@ -7,6 +7,7 @@ mod boot;
 mod channel;
 mod charge;
 mod coredump;
+mod cpu;
 mod greeter;
 mod hardware;
 mod install;
@@ -74,6 +75,15 @@ fn run(args: &[String]) -> io::Result<()> {
     }
     if args
         .first()
+        .is_some_and(|v| v == niridesk_config::cpu::VERSION)
+    {
+        let request =
+            niridesk_config::cpu::Request::parse(args).ok_or(io::ErrorKind::InvalidInput)?;
+        let body = channel::receive_parts(request.operation, niridesk_config::cpu::LIMIT)?;
+        return channel::confirm(&cpu::execute(&request, actor, body)?);
+    }
+    if args
+        .first()
         .is_some_and(|v| v == niridesk_config::usb::VERSION)
     {
         let request =
@@ -118,6 +128,7 @@ fn main() -> ExitCode {
     if args.as_slice() == ["--self-test"] {
         return if Request::parse(&[]).is_none()
             && LiveRequest::parse(&[]).is_none()
+            && niridesk_config::cpu::Request::parse(&[]).is_none()
             && niridesk_config::usb::Request::parse(&[]).is_none()
             && niridesk_config::charge::Request::parse(&[]).is_none()
             && niridesk_config::profile::Request::parse(&[]).is_none()

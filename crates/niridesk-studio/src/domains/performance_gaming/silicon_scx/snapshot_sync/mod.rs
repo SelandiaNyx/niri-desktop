@@ -1,14 +1,6 @@
-//! Live snapshot syncing, Governor/EPP pill rebuilds, async probe refresh slot, and Turbo Boost
-//! Polkit switch wiring for Card `"perf-scx-silicon"`.
-//!
-//! Decomposed into cohesive submodules:
-//! - `weak_widgets`: `WeakSiliconWidgets` / `LiveSiliconWidgets` and clock formatter.
-//! - `cpu_pills`: Governor & EPP pill rebuilders with weak `FlowBox` references.
-//! - `turbo_wire`: Turbo Boost Polkit switch with weak widget captures and guaranteed sensitivity recovery.
-//! - `tests`: Sysfs token sanitization and clock badge unit tests.
-//!
-//! - **Lifecycle invariant**: `apply_snapshot` and `run_refresh` hold zero strong GTK widget refs,
-//!   and `card.connect_destroy` clears `refresh_slot` to break all `Rc` cycles.
+//! Passive scheduler and processor sampling only. The separate CPU
+//! control panel handles authorization and its own explicit refresh.
+//! All widget references in deferred callbacks are weak.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -26,8 +18,6 @@ use super::scx_card_widgets::SiliconCardWidgets;
 use crate::domains::{BadgeKind, DomainCoordinator, set_badge_state};
 use crate::runtime::StudioRuntime;
 
-mod cpu_pills;
-mod turbo_wire;
 mod weak_widgets;
 
 #[cfg(test)]
@@ -44,21 +34,10 @@ pub(super) fn attach_silicon_refresh(
     let weak = WeakSiliconWidgets::from_widgets(&w);
     let card = w.card;
     let btn_refresh = w.btn_refresh;
-    let turbo_switch = w.turbo_switch;
-    let busy_cpu = w.busy_cpu;
-    let turbo_syncing = w.turbo_syncing;
-    let refresh_slot = w.refresh_slot;
-    let refresh_slot_weak = w.refresh_slot_weak;
     let refresh_gen = Rc::new(Cell::new(0_u64));
 
     let apply_snapshot: Rc<dyn Fn(&SiliconSnapshot)> = {
-        let rt_c = runtime.clone();
-        let coord_c = coord.clone();
         let weak_c = weak.clone();
-        let t_sync = Rc::clone(&turbo_syncing);
-        let busy_cp = Rc::clone(&busy_cpu);
-        let ref_slot_w = refresh_slot_weak.clone();
-
         Rc::new(move |snap: &SiliconSnapshot| {
             let Some(ui) = weak_c.upgrade() else {
                 return;
@@ -102,73 +81,6 @@ pub(super) fn attach_silicon_refresh(
                 loc,
             ));
 
-            cpu_pills::rebuild_governor_pills(
-                &rt_c,
-                &coord_c,
-                &ui.gov_row,
-                &ui.gov_flow,
-                cpu,
-                &busy_cp,
-                &ref_slot_w,
-                loc,
-            );
-            cpu_pills::rebuild_epp_pills(
-                &rt_c,
-                &coord_c,
-                &ui.epp_row,
-                &ui.epp_flow,
-                &ui.epp_hint_row,
-                cpu,
-                &busy_cp,
-                &ref_slot_w,
-                loc,
-            );
-
-            // Update Turbo Boost switch
-            t_sync.set(true);
-            let turbo_on = cpu.turbo_enabled.unwrap_or(false);
-            ui.turbo_switch.set_active(turbo_on);
-            ui.turbo_switch.set_state(turbo_on);
-            t_sync.set(false);
-
-            if !cpu.turbo_supported {
-                ui.turbo_switch.set_sensitive(false);
-                ui.turbo_state_lbl.set_text(tr(
-                    loc,
-                    "当前硬件或虚拟化环境未开放睿频控制",
-                    "Turbo control unavailable on this CPU/VM",
-                ));
-            } else {
-                ui.turbo_switch
-                    .set_sensitive(!rt_c.read_only_mode && !busy_cp.get());
-                ui.turbo_state_lbl.set_text(if turbo_on {
-                    tr(
-                        loc,
-                        "已开启睿频加速（高负载自动升频）",
-                        "Turbo Boost enabled (dynamic boost active)",
-                    )
-                } else {
-                    tr(
-                        loc,
-                        "已关闭睿频（锁定基准频率以控温静音）",
-                        "Turbo Boost disabled (capped at base clock for cool acoustics)",
-                    )
-                });
-            }
-
-            if cpu.available_governors.is_empty()
-                && cpu.available_epps.is_empty()
-                && !cpu.turbo_supported
-            {
-                ui.cpu_fallback_lbl.set_text(tr(
-                    loc,
-                    "提示：虚拟机或部分固件受限处理器不暴露 cpufreq 调节接口，已安全降级为只读展示。",
-                    "Note: this CPU or VM does not expose cpufreq controls; silicon tuning is safely disabled.",
-                ));
-                ui.cpu_fallback_row.set_visible(true);
-            } else {
-                ui.cpu_fallback_row.set_visible(false);
-            }
         })
     };
 
@@ -247,31 +159,10 @@ pub(super) fn attach_silicon_refresh(
         })
     };
 
-    *refresh_slot.borrow_mut() = Some(Rc::clone(&run_refresh));
-    {
-        let slot_clear = Rc::clone(&refresh_slot);
-        let gen_invalidate = Rc::clone(&refresh_gen);
-        card.connect_destroy(move |_| {
-            gen_invalidate.set(gen_invalidate.get().wrapping_add(1));
-            *slot_clear.borrow_mut() = None;
-        });
-    }
-
-    {
-        let rf = Rc::clone(&run_refresh);
-        btn_refresh.connect_clicked(move |_| rf());
-    }
-
-    turbo_wire::wire_turbo_switch(
-        runtime,
-        coord,
-        &turbo_switch,
-        busy_cpu,
-        turbo_syncing,
-        refresh_slot_weak,
-        loc,
-    );
-
-    // Trigger non-blocking initial probe off the UI thread
+    card.connect_destroy(move |_| {
+        refresh_gen.set(refresh_gen.get().wrapping_add(1));
+    });
+    let rerun = run_refresh.clone();
+    btn_refresh.connect_clicked(move |_| rerun());
     run_refresh();
 }

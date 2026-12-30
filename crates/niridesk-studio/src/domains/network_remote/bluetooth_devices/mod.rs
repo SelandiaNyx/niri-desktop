@@ -1,229 +1,200 @@
-//! Domain 5 Sub-tab 3 (`"bluetooth"`) — Bluetooth Adapter, Discovery, BlueZ Experimental Battery
-//! Reporting & Peripheral Management (`"net-bluetooth"`).
-//!
-//! - `mod.rs`: Card shell, shared renderer slot aliases (`BtUiRenderer*`), `render_bt_ui`, and
-//!   `connect_destroy` cleanup.
-//! - `bluez_experimental`: Passive battery navigation and separate, on-demand
-//!   configuration of global experimental interfaces. No daemon restart.
-//! - `adapter_controls`: Manual refresh, map/unmap/destroy discovery polling timer, power switch & scan.
-//! - `device_rows`: Per-device list rows with battery pills, Connect/Disconnect, Pair & Forget.
-//! - **Does NOT own**: Wi-Fi/NICs (`wifi_interfaces/`), VPN/Proxy/Hosts (`vpn_proxy_hosts/`),
-//!   SSH/Tailscale/Portal (`remote_services.rs`), or HID/UPower/Razer batteries.
-//! - **Fault-isolation & safety boundaries**: Never invokes `pkexec` or BlueZ D-Bus writes during
-//!   `read_only_mode` or unit tests; external device names wear `"nd-user-content"`.
+//! Native net-bluetooth card. Every control belongs to a specific radio.
+//! Only mapped, non-preview visits request a passive inventory. Discovery
+//! and changes require a separate, one-shot review. The battery extension
+//! has its own transaction and remains independent of runtime controls.
 
+mod actions;
 mod adapter_controls;
 mod bluez_experimental;
+mod confirm;
+mod copy;
 mod device_rows;
+#[cfg(test)]
+mod tests;
 
-use std::cell::{Cell, RefCell};
-use std::rc::{Rc, Weak};
-
+use crate::domains::{DomainCoordinator, build_list, build_section_card, set_pointer};
+use crate::runtime::{StudioInitialData, StudioRuntime};
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::BluetoothSnapshot;
-
-use crate::domains::{
-    BadgeKind, DomainCoordinator, build_list, build_section_card, set_badge_state, set_pointer,
+use niridesk_sys::dbus_services::bluez::{Action, Issue, Request, Stop};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
 };
-use crate::runtime::{StudioInitialData, StudioRuntime};
 
-pub(super) type BtUiRenderer = Rc<dyn Fn(&BluetoothSnapshot)>;
-pub(super) type BtUiRendererSlot = Rc<RefCell<Option<BtUiRenderer>>>;
-pub(super) type BtUiRendererWeakSlot = Weak<RefCell<Option<BtUiRenderer>>>;
+#[derive(Default)]
+struct State {
+    epoch: Cell<u64>,
+    busy: Cell<bool>,
+    prompt: confirm::Prompt,
+    undo: RefCell<Option<Request>>,
+    scan: RefCell<Option<Stop>>,
+    outcome: Cell<Option<Result<(Action, bool), Issue>>>,
+}
 
-/// Build the `"net-bluetooth"` card inside Domain 5 Sub-tab 3 (`"bluetooth"`).
+/// Widget handlers retain the controller. It may never own those same
+/// widgets or a dialog that indirectly keeps their window open.
+#[derive(Clone)]
+struct Card {
+    runtime: StudioRuntime,
+    coord: DomainCoordinator,
+    loc: UiLocale,
+    state: Rc<State>,
+    refresh: glib::WeakRef<gtk4::Button>,
+    stop: glib::WeakRef<gtk4::Button>,
+    undo: glib::WeakRef<gtk4::Button>,
+    rows: glib::WeakRef<gtk4::Box>,
+    feedback: glib::WeakRef<gtk4::Label>,
+    badge: glib::WeakRef<gtk4::Label>,
+}
+
+impl Card {
+    fn mapped(&self) -> bool {
+        !self.runtime.read_only_mode && self.refresh.upgrade().is_some_and(|b| b.is_mapped())
+    }
+
+    fn current(&self, epoch: u64) -> bool {
+        self.mapped() && self.state.epoch.get() == epoch
+    }
+
+    fn advance(&self) -> u64 {
+        self.state.epoch.set(self.state.epoch.get().wrapping_add(1));
+        self.state.prompt.withdraw();
+        self.state.epoch.get()
+    }
+
+    fn sensitive(&self, yes: bool) {
+        let ready = yes && !self.runtime.read_only_mode && !self.state.busy.get();
+        if let Some(list) = self.rows.upgrade() {
+            list.set_sensitive(ready);
+        }
+        for b in [&self.refresh, &self.undo]
+            .into_iter()
+            .filter_map(glib::WeakRef::upgrade)
+        {
+            b.set_sensitive(ready);
+        }
+    }
+
+    fn notice(&self, message: &str) {
+        if let Some(label) = self.feedback.upgrade() {
+            label.set_text(message);
+            label.set_visible(!message.is_empty());
+        }
+    }
+
+    fn stop_search(&self) {
+        if let Some(stop) = self.state.scan.borrow_mut().take() {
+            stop.stop();
+            if let Some(b) = self.stop.upgrade() {
+                b.set_sensitive(false);
+            }
+            self.notice(tr(self.loc, "正在停止搜索…", "Stopping discovery…"));
+        }
+    }
+}
+
+fn button(text: &str) -> gtk4::Button {
+    let action = gtk4::Button::with_label(text);
+    action.add_css_class("nd-pill-btn");
+    action.set_valign(gtk4::Align::Center);
+    set_pointer(&action);
+    action
+}
+
+fn caption(text: &str) -> gtk4::Label {
+    let label = gtk4::Label::new(Some(text));
+    label.set_wrap(true);
+    label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    label.set_xalign(0.0);
+    label.set_hexpand(true);
+    label.add_css_class("nd-caption");
+    label
+}
+
 pub(super) fn build_bluetooth_card(
     runtime: &StudioRuntime,
-    initial: &StudioInitialData,
+    _initial: &StudioInitialData,
     coord: &DomainCoordinator,
     loc: UiLocale,
 ) -> gtk4::Box {
-    let suppress_bt_switch = Rc::new(Cell::new(false));
-
-    let (bt_card, bt_actions, bt_body) = build_section_card(
+    let (card, actions, body) = build_section_card(
         tr(loc, "蓝牙设备与电量", "Bluetooth Devices & Battery"),
         Some(tr(
             loc,
-            "控制蓝牙适配器电源、搜索周边设备并查看已连接无线外设的实时电量。",
-            "Toggle Bluetooth adapter power, discover nearby peripherals, and view wireless battery levels.",
+            "按适配器管理外设。刷新只读取状态，搜索附近设备需手动开启。",
+            "Manage devices by adapter. Refresh reads status only. Start discovery to find nearby devices.",
         )),
     );
-
-    let bt_has_adapter = initial.bluetooth.adapter.is_some();
-    let bt_init_on = initial
-        .bluetooth
-        .adapter
-        .as_ref()
-        .is_some_and(|a| a.powered);
-    let bt_adapter_badge = gtk4::Label::new(Some(tr(loc, "蓝牙适配器", "Bluetooth Adapter")));
-    bt_adapter_badge.add_css_class("nd-badge");
-
-    let bt_sw_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let bt_sw_lbl = gtk4::Label::new(Some(tr(loc, "蓝牙开关", "Bluetooth")));
-    bt_sw_lbl.add_css_class("nd-caption");
-    let bt_switch = gtk4::Switch::builder()
-        .active(bt_init_on)
-        .sensitive(bt_has_adapter && !runtime.read_only_mode)
-        .valign(gtk4::Align::Center)
-        .build();
-    bt_switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
-        bt_sw_lbl.upcast_ref()
-    ])]);
-    if runtime.read_only_mode {
-        bt_switch.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
-    } else {
-        bt_switch.set_tooltip_text(Some(tr(
-            loc,
-            "开关蓝牙适配器电源",
-            "Toggle Bluetooth adapter power",
-        )));
+    let badge = gtk4::Label::new(Some(tr(loc, "待检查", "Pending")));
+    badge.add_css_class("nd-badge");
+    actions.append(&badge);
+    let undo = button(tr(loc, "撤销", "Undo"));
+    let stop = button(tr(loc, "停止搜索", "Stop discovery"));
+    for b in [&undo, &stop] {
+        b.set_visible(false);
+        actions.append(b);
     }
-    set_pointer(&bt_switch);
-    bt_sw_box.append(&bt_sw_lbl);
-    bt_sw_box.append(&bt_switch);
+    let refresh = gtk4::Button::from_icon_name("view-refresh-symbolic");
+    refresh.add_css_class("nd-icon-btn");
+    let tip = tr(loc, "刷新蓝牙状态", "Refresh Bluetooth status");
+    refresh.set_tooltip_text(Some(tip));
+    refresh.update_property(&[gtk4::accessible::Property::Label(tip)]);
+    set_pointer(&refresh);
+    actions.append(&refresh);
 
-    let bt_scan_btn = gtk4::ToggleButton::with_label(tr(loc, "搜索外设", "Scan Devices"));
-    bt_scan_btn.add_css_class("nd-pill-btn");
-    bt_scan_btn.set_active(
-        initial
-            .bluetooth
-            .adapter
-            .as_ref()
-            .is_some_and(|a| a.discovering),
-    );
-    bt_scan_btn.set_sensitive(bt_init_on && !runtime.read_only_mode);
-    bt_scan_btn.set_tooltip_text(Some(tr(
+    body.append(&bluez_experimental::battery_link(coord, loc));
+    let feedback = caption("");
+    feedback.set_visible(false);
+    body.append(&feedback);
+    let rows = build_list();
+    body.append(&rows);
+    body.append(&bluez_experimental::build(runtime, coord, loc));
+    let view = Card {
+        runtime: runtime.clone(),
+        coord: coord.clone(),
         loc,
-        "开启或停止周边蓝牙外设广播扫描",
-        "Start or stop Bluetooth peripheral discovery scan",
-    )));
-    set_pointer(&bt_scan_btn);
-
-    let bt_refresh_tip = tr(loc, "刷新蓝牙设备列表", "Refresh Bluetooth devices");
-    let bt_refresh_btn = gtk4::Button::from_icon_name("view-refresh-symbolic");
-    bt_refresh_btn.add_css_class("nd-icon-btn");
-    bt_refresh_btn.set_valign(gtk4::Align::Center);
-    bt_refresh_btn.set_tooltip_text(Some(bt_refresh_tip));
-    bt_refresh_btn.update_property(&[gtk4::accessible::Property::Label(bt_refresh_tip)]);
-    set_pointer(&bt_refresh_btn);
-
-    bt_actions.append(&bt_adapter_badge);
-    bt_actions.append(&bt_sw_box);
-    bt_actions.append(&bt_scan_btn);
-    bt_actions.append(&bt_refresh_btn);
-
-    let bt_devices_box = build_list();
-
-    // Hold `render_bt_ui` in `render_bt_slot`, clear it on card destroy, and pass only `Weak`
-    // references into `render_bt_ui` and child callbacks so zero strong `Rc` self-cycles exist.
-    let render_bt_slot: BtUiRendererSlot = Rc::new(RefCell::new(None));
-    let render_bt_weak: BtUiRendererWeakSlot = Rc::downgrade(&render_bt_slot);
-    let discovering_flag = Rc::new(Cell::new(
-        initial
-            .bluetooth
-            .adapter
-            .as_ref()
-            .is_some_and(|a| a.discovering),
-    ));
-
-    bt_body.append(&bluez_experimental::battery_link(coord, loc));
-    bt_body.append(&bt_devices_box);
-    bt_body.append(&bluez_experimental::build(runtime, coord, loc));
-
-    let render_bt_ui: BtUiRenderer = {
-        let rt = runtime.clone();
-        let coord_c = coord.clone();
-        let bt_badge = bt_adapter_badge.clone();
-        let bt_sw = bt_switch.clone();
-        let bt_scan = bt_scan_btn.clone();
-        let suppress_bt = Rc::clone(&suppress_bt_switch);
-        let devs_box = bt_devices_box;
-        let bt_slot_w = render_bt_weak.clone();
-        let disc_flag = Rc::clone(&discovering_flag);
-
-        Rc::new(move |snap| {
-            suppress_bt.set(true);
-            let adapter_powered = snap.adapter.as_ref().is_some_and(|a| a.powered);
-            let is_discovering = snap.adapter.as_ref().is_some_and(|a| a.discovering);
-            disc_flag.set(is_discovering);
-            if let Some(ref ad) = snap.adapter {
-                if ad.powered {
-                    set_badge_state(
-                        &bt_badge,
-                        BadgeKind::Ok,
-                        tr(loc, "蓝牙适配器已就绪", "Adapter Powered On"),
-                    );
-                } else {
-                    set_badge_state(
-                        &bt_badge,
-                        BadgeKind::Neutral,
-                        tr(loc, "蓝牙适配器已关闭", "Adapter Off"),
-                    );
-                }
-                let safe_addr = adapter_controls::sanitize_bluez_text(
-                    &ad.address,
-                    adapter_controls::BLUEZ_ADDR_MAX_CHARS,
-                );
-                bt_badge.set_tooltip_text(if safe_addr.is_empty() {
-                    None
-                } else {
-                    Some(&safe_addr)
-                });
-                bt_sw.set_sensitive(!rt.read_only_mode);
-                bt_sw.set_active(ad.powered);
-                bt_sw.set_state(ad.powered);
-                bt_scan.set_sensitive(ad.powered && !rt.read_only_mode);
-                bt_scan.set_active(ad.discovering);
-            } else {
-                set_badge_state(
-                    &bt_badge,
-                    BadgeKind::Warn,
-                    tr(loc, "未检测到蓝牙硬件", "No Adapter"),
-                );
-                bt_badge.set_tooltip_text(None);
-                bt_sw.set_sensitive(false);
-                bt_sw.set_active(false);
-                bt_sw.set_state(false);
-                bt_scan.set_sensitive(false);
-                bt_scan.set_active(false);
-            }
-            suppress_bt.set(false);
-            device_rows::rebuild_bt_devices(
-                &devs_box,
-                &snap.devices,
-                adapter_powered,
-                &rt,
-                &bt_badge,
-                &coord_c,
-                &bt_slot_w,
-                loc,
-            );
-        })
+        state: Rc::default(),
+        refresh: refresh.downgrade(),
+        stop: stop.downgrade(),
+        undo: undo.downgrade(),
+        rows: rows.downgrade(),
+        feedback: feedback.downgrade(),
+        badge: badge.downgrade(),
     };
-    *render_bt_slot.borrow_mut() = Some(Rc::clone(&render_bt_ui));
-    {
-        let slot_clear = Rc::clone(&render_bt_slot);
-        bt_card.connect_destroy(move |_| {
-            *slot_clear.borrow_mut() = None;
-        });
+    view.sensitive(false);
+    if runtime.read_only_mode {
+        badge.set_text(tr(loc, "只读预览", "Preview"));
+        view.notice(tr(
+            loc,
+            "预览不会读取或更改蓝牙设备。",
+            "Preview does not read or change Bluetooth devices.",
+        ));
+        return card;
     }
-    render_bt_ui(&initial.bluetooth);
 
-    adapter_controls::wire_adapter_controls(
-        &bt_card,
-        &bt_adapter_badge,
-        &bt_switch,
-        &bt_scan_btn,
-        &bt_refresh_btn,
-        suppress_bt_switch,
-        discovering_flag,
-        render_bt_weak,
-        runtime,
-        coord,
-        loc,
-    );
-
-    bt_card
+    let on_map = view.clone();
+    refresh.connect_map(move |_| on_map.load());
+    let off = view.clone();
+    refresh.connect_unmap(move |_| {
+        off.advance();
+        off.stop_search();
+    });
+    let closing = view.clone();
+    card.connect_destroy(move |_| {
+        closing.advance();
+        closing.stop_search();
+    });
+    let reload = view.clone();
+    refresh.connect_clicked(move |_| reload.load());
+    let cancel = view.clone();
+    stop.connect_clicked(move |_| cancel.stop_search());
+    undo.connect_clicked(move |_| {
+        let inverse = view.state.undo.borrow().clone();
+        if let Some(request) = inverse {
+            view.prepare(request, true);
+        }
+    });
+    card
 }

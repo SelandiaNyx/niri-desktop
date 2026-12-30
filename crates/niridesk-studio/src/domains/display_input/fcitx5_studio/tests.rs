@@ -12,7 +12,7 @@ use niridesk_sys::{Fcitx5AvailableIm, Fcitx5CoreConfig, Fcitx5Diagnostics, Fcitx
 
 use super::helpers::{
     CloudBackendChoice, TriggerHotkeyChoice, available_im_dropdown_label, bundle_cta_label,
-    fcitx5_status_badge_copy, friendly_im_name, promote_im_to_default,
+    fcitx5_status_badge_copy, friendly_im_name, row_action,
 };
 use crate::domains::BadgeKind;
 
@@ -418,66 +418,22 @@ fn friendly_im_name_and_dropdown_label_handle_locales_fallbacks_and_unsanitized_
 }
 
 #[test]
-fn promote_im_to_default_covers_keyboard_engine_duplicate_and_missing_cases() {
-    let mut empty: Vec<String> = Vec::new();
-    promote_im_to_default(&mut empty, "rime");
-    assert!(empty.is_empty());
-
-    let mut ims = vec![
-        "keyboard-us".to_string(),
-        "pinyin".to_string(),
-        "rime".to_string(),
-    ];
-    promote_im_to_default(&mut ims, "rime");
-    assert_eq!(ims, vec!["keyboard-us", "rime", "pinyin"]);
-
-    // Missing target is a no-op.
-    promote_im_to_default(&mut ims, "mozc");
-    assert_eq!(ims, vec!["keyboard-us", "rime", "pinyin"]);
-
-    // Promoting a keyboard layout moves it to index 0.
-    let mut two_kb = vec![
-        "keyboard-us".to_string(),
-        "pinyin".to_string(),
-        "keyboard-gb".to_string(),
-    ];
-    promote_im_to_default(&mut two_kb, "keyboard-gb");
-    assert_eq!(two_kb, vec!["keyboard-gb", "keyboard-us", "pinyin"]);
-
-    // All-keyboard list with a trailing engine keeps it after all keyboards.
-    let mut all_kb = vec![
-        "keyboard-us".to_string(),
-        "keyboard-jp".to_string(),
-        "mozc".to_string(),
-    ];
-    promote_im_to_default(&mut all_kb, "mozc");
-    assert_eq!(all_kb, vec!["keyboard-us", "keyboard-jp", "mozc"]);
-
-    // "keyboard" (no trailing hyphen) is treated as a non-keyboard engine.
-    let mut prefix_edge = vec![
-        "keyboard-".to_string(),
-        "pinyin".to_string(),
-        "keyboard".to_string(),
-    ];
-    promote_im_to_default(&mut prefix_edge, "keyboard");
-    assert_eq!(prefix_edge, vec!["keyboard-", "keyboard", "pinyin"]);
-
-    // Sandwiched keyboard: first non-keyboard slot is index 0.
-    let mut sandwiched = vec![
-        "pinyin".to_string(),
-        "keyboard-us".to_string(),
-        "rime".to_string(),
-    ];
-    promote_im_to_default(&mut sandwiched, "rime");
-    assert_eq!(sandwiched, vec!["rime", "pinyin", "keyboard-us"]);
-
-    // NOTE: Duplicate target IDs are not deduplicated; only the first matching occurrence moves.
-    let mut dupes = vec![
-        "keyboard-us".to_string(),
-        "pinyin".to_string(),
-        "rime".to_string(),
-        "rime".to_string(),
-    ];
-    promote_im_to_default(&mut dupes, "rime");
-    assert_eq!(dupes, vec!["keyboard-us", "rime", "pinyin", "rime"]);
+fn an_existing_row_passes_its_exact_identity_without_supplanting_its_neighbours() {
+    use niridesk_sys::fcitx5_manager::{Fcitx5Edit as Edit, Fcitx5ProfileAction::*};
+    let ids = ["keyboard-us".to_string(), "pinyin".to_string(), "rime".to_string()];
+    for action in [Up, Default, Remove] {
+        let Some(Edit::Method { group, id, action: op }) = row_action(Some("正确"), &ids, 2, action) else {
+            panic!("missing single-method action");
+        };
+        assert_eq!(group.as_deref(), Some("正确"));
+        assert_eq!(id, "rime");
+        assert_eq!(op, action);
+    }
+    assert!(row_action(None, &ids, 2, Default).is_none());
+    assert!(row_action(Some("A"), &ids, 3, Default).is_none());
+    assert!(row_action(Some("A"), &ids, 2, Down).is_none());
+    assert!(row_action(Some("A"), &ids, 2, Add).is_none());
+    let duplicates = ["rime".to_string(), "rime".to_string()];
+    assert!(row_action(Some("A"), &duplicates, 1, Default).is_none());
+    assert_eq!(ids, ["keyboard-us", "pinyin", "rime"]);
 }

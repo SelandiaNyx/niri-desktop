@@ -36,12 +36,10 @@ pub(in crate::fcitx5_manager) fn effective(
     }
 }
 
-pub(in crate::fcitx5_manager) fn render(
-    original: &str,
-    cloud: &str,
-    config: &Fcitx5PinyinConfig,
-) -> Result<(String, String)> {
-    let old = effective(Some(original), Some(cloud), true);
+/// Reconstruct only fields belonging to pinyin.conf. Provider choice
+/// belongs to a different file and is rechecked by the review guard.
+pub(super) fn local(original: &str, config: &Fcitx5PinyinConfig) -> Result<String> {
+    let old = effective(Some(original), None, true);
     let mut text = original.to_string();
     if !(3..=10).contains(&config.page_size) {
         return Err(Problem::InvalidChoice);
@@ -75,6 +73,16 @@ pub(in crate::fcitx5_manager) fn render(
         }
     }
 
+    Ok(text)
+}
+
+pub(in crate::fcitx5_manager) fn render(
+    original: &str,
+    cloud: &str,
+    config: &Fcitx5PinyinConfig,
+) -> Result<(String, String)> {
+    let old = effective(Some(original), Some(cloud), true);
+    let text = local(original, config)?;
     // A default on one installation is not a guarantee about another.
     // Pin the chosen recipient on first enable, without touching an inactive
     // configuration or reformatting an already selected third-party value.

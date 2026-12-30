@@ -1,38 +1,40 @@
-//! Pure `zbus` async client for `org.bluez` (adapters, paired/connected devices, Battery1).
-//!
-//! Background snapshots neither start BlueZ nor change adapter or daemon state.
+//! BlueZ runtime controls. Passive snapshots never start the service.
+//! Studio operates on reviewed, adapter-bound objects, never on names,
+//! arbitrary addresses or a default controller. No daemon configuration,
+//! pairing credentials or secret agent registration belongs here.
 
-use std::collections::HashMap;
-
-use serde::{Deserialize, Serialize};
-use zbus::{Connection, OwnedObjectPath, OwnedVariant, Proxy};
+mod bus;
+mod discovery;
+mod graph;
+mod policy;
+#[cfg(test)]
+mod tests;
+mod transaction;
 
 use super::{
-    DBUS_CALL_TIMEOUT, DBUS_CONNECT_TIMEOUT, DBUS_LONG_TIMEOUT, DbusServiceError,
-    is_bidi_or_format_char, sanitize_display_text, variant_as_bool, variant_as_str, variant_as_u8,
+    DBUS_CALL_TIMEOUT, DBUS_CONNECT_TIMEOUT, DbusServiceError, is_bidi_or_format_char,
     with_dbus_timeout,
 };
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use zbus::Connection;
 
-const MAX_BLUEZ_MANAGED_OBJECTS: usize = 2048;
-const MAX_BLUEZ_DEVICES: usize = 256;
-const MAX_BT_NAME_CHARS: usize = 128;
-const MAX_BT_ADDR_CHARS: usize = 64;
-const MAX_BT_ICON_CHARS: usize = 128;
-const MAX_BT_PATH_BYTES: usize = 256;
+pub use discovery::{Discovery, Stop};
+pub use transaction::{Change, Receipt, Request};
 
-#[inline]
+const READ: Duration = Duration::from_secs(6);
+const FRESH: Duration = Duration::from_secs(60);
+static WRITER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub(super) fn is_valid_bluez_path(path: &str) -> bool {
     path.strip_prefix("/org/bluez/")
         .is_some_and(|rest| !rest.is_empty())
-        && path.len() <= MAX_BT_PATH_BYTES
+        && path.len() <= 256
         && !path
             .chars()
             .any(|c| c.is_control() || c.is_whitespace() || is_bidi_or_format_char(c))
 }
-
-// ============================================================================
-// 2. BlueZ (`org.bluez`, System Bus — `/org/bluez/hci0` + `org.bluez.Battery1`)
-// ============================================================================
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BluetoothAdapterInfo {
@@ -55,13 +57,24 @@ pub struct BluetoothDeviceInfo {
     pub battery_percent: Option<u8>,
 }
 
+/// Public status for the Shell, dashboard and battery hub. Display fields
+/// cannot be converted back to a mutation capability.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BluetoothSnapshot {
-    pub adapter: Option<BluetoothAdapterInfo>,
+    #[serde(default)]
+    pub adapters: Vec<BluetoothAdapterInfo>,
     pub devices: Vec<BluetoothDeviceInfo>,
+    #[serde(default)]
+    pub incomplete: bool,
 }
 
-type ManagedObjectsMap = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedVariant>>>;
+impl BluetoothSnapshot {
+    /// No verified controller is not evidence that Bluetooth is off.
+    pub fn powered(&self) -> Option<bool> {
+        (!self.incomplete && !self.adapters.is_empty())
+            .then(|| self.adapters.iter().any(|a| a.powered))
+    }
+}
 
 #[derive(Clone)]
 pub struct BluezClient {
@@ -81,253 +94,137 @@ impl BluezClient {
         Ok(Self::new(conn))
     }
 
-    /// Fetch adapter state + all paired/discovered devices + `org.bluez.Battery1` percentages
-    /// in a single atomic `ObjectManager.GetManagedObjects` call.
     pub async fn snapshot(&self) -> Result<BluetoothSnapshot, DbusServiceError> {
-        let objects: ManagedObjectsMap =
-            with_dbus_timeout(DBUS_CALL_TIMEOUT, "BlueZ GetManagedObjects", async {
-                let service = super::passive::Service::existing(&self.conn, "org.bluez").await?;
-                let om = service
-                    .proxy("/", "org.freedesktop.DBus.ObjectManager")
-                    .await?;
-                let objects = om
-                    .call_with_flags(
-                        "GetManagedObjects",
-                        zbus::proxy::MethodFlags::NO_AUTO_START,
-                        &(),
-                    )
-                    .await?
-                    .ok_or_else(|| DbusServiceError::Rejected("BlueZ did not reply".into()))?;
-                service.verify().await?;
-                Ok(objects)
-            })
-            .await?;
-
-        let mut adapter: Option<BluetoothAdapterInfo> = None;
-        let mut devices: Vec<BluetoothDeviceInfo> = Vec::new();
-
-        for (path, ifaces) in objects.iter().take(MAX_BLUEZ_MANAGED_OBJECTS) {
-            if let Some(ad) = ifaces.get("org.bluez.Adapter1") {
-                let raw_alias = ad
-                    .get("Alias")
-                    .and_then(variant_as_str)
-                    .unwrap_or_else(|| "hci0".into());
-                let alias = sanitize_display_text(&raw_alias, MAX_BT_NAME_CHARS);
-                let candidate = BluetoothAdapterInfo {
-                    object_path: path.to_string(),
-                    address: ad
-                        .get("Address")
-                        .and_then(variant_as_str)
-                        .map(|s| sanitize_display_text(&s, MAX_BT_ADDR_CHARS))
-                        .unwrap_or_default(),
-                    alias: if alias.is_empty() {
-                        "hci0".into()
-                    } else {
-                        alias
-                    },
-                    powered: ad.get("Powered").and_then(variant_as_bool).unwrap_or(false),
-                    discovering: ad
-                        .get("Discovering")
-                        .and_then(variant_as_bool)
-                        .unwrap_or(false),
-                };
-                if adapter.is_none() || path.as_str() == "/org/bluez/hci0" {
-                    adapter = Some(candidate);
-                }
-            }
-
-            if let Some(dev) = ifaces.get("org.bluez.Device1") {
-                let address = dev
-                    .get("Address")
-                    .and_then(variant_as_str)
-                    .map(|s| sanitize_display_text(&s, MAX_BT_ADDR_CHARS))
-                    .unwrap_or_default();
-                let name = dev
-                    .get("Alias")
-                    .and_then(variant_as_str)
-                    .map(|s| sanitize_display_text(&s, MAX_BT_NAME_CHARS))
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        dev.get("Name")
-                            .and_then(variant_as_str)
-                            .map(|s| sanitize_display_text(&s, MAX_BT_NAME_CHARS))
-                            .filter(|s| !s.is_empty())
-                    })
-                    .unwrap_or_else(|| address.clone());
-                if name.is_empty() {
-                    continue;
-                }
-                let icon = dev
-                    .get("Icon")
-                    .and_then(variant_as_str)
-                    .map(|s| sanitize_display_text(&s, MAX_BT_ICON_CHARS))
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "network-bluetooth-symbolic".into());
-                let paired = dev.get("Paired").and_then(variant_as_bool).unwrap_or(false);
-                let trusted = dev
-                    .get("Trusted")
-                    .and_then(variant_as_bool)
-                    .unwrap_or(false);
-                let connected = dev
-                    .get("Connected")
-                    .and_then(variant_as_bool)
-                    .unwrap_or(false);
-                let battery_percent = ifaces
-                    .get("org.bluez.Battery1")
-                    .and_then(|b| b.get("Percentage"))
-                    .and_then(variant_as_u8)
-                    .filter(|percentage| *percentage <= 100);
-
-                devices.push(BluetoothDeviceInfo {
-                    object_path: path.to_string(),
-                    address,
-                    name,
-                    icon,
-                    paired,
-                    trusted,
-                    connected,
-                    battery_percent,
-                });
-            }
-        }
-
-        devices.sort_by(|a, b| {
-            b.connected
-                .cmp(&a.connected)
-                .then_with(|| b.paired.cmp(&a.paired))
-                .then_with(|| a.name.cmp(&b.name))
-        });
-        devices.truncate(MAX_BLUEZ_DEVICES);
-
-        Ok(BluetoothSnapshot { adapter, devices })
-    }
-
-    async fn resolve_adapter_path(&self) -> Result<String, DbusServiceError> {
-        if let Ok(snap) = self.snapshot().await
-            && let Some(ad) = snap.adapter
-            && is_valid_bluez_path(&ad.object_path)
-        {
-            return Ok(ad.object_path);
-        }
-        Ok("/org/bluez/hci0".into())
-    }
-
-    /// Power on/off `/org/bluez/hci0` (`org.bluez.Adapter1.Powered`).
-    pub async fn set_powered(&self, powered: bool) -> Result<(), DbusServiceError> {
-        with_dbus_timeout(DBUS_CALL_TIMEOUT, "BlueZ set_powered", async {
-            let path = self.resolve_adapter_path().await?;
-            let proxy =
-                Proxy::new(&self.conn, "org.bluez", path.as_str(), "org.bluez.Adapter1").await?;
-            proxy.set_property("Powered", powered).await?;
-            Ok(())
+        with_dbus_timeout(DBUS_CALL_TIMEOUT, "BlueZ GetManagedObjects", async {
+            bus::read(&self.conn)
+                .await
+                .map(|data| data.snapshot())
+                .map_err(|_| DbusServiceError::Rejected("Bluetooth status unavailable".into()))
         })
         .await
     }
+}
 
-    /// Start or stop Bluetooth peripheral discovery on `/org/bluez/hci0`.
-    pub async fn set_discovery(&self, active: bool) -> Result<(), DbusServiceError> {
-        with_dbus_timeout(DBUS_CALL_TIMEOUT, "BlueZ set_discovery", async {
-            let path = self.resolve_adapter_path().await?;
-            let proxy =
-                Proxy::new(&self.conn, "org.bluez", path.as_str(), "org.bluez.Adapter1").await?;
-            if active {
-                proxy.call::<_, _, ()>("StartDiscovery", &()).await?;
-            } else {
-                let _: Result<(), _> = proxy.call("StopDiscovery", &()).await;
-            }
-            Ok(())
-        })
-        .await
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Power(bool),
+    Scan,
+    Connect,
+    Disconnect,
+    Pair,
+    Trust(bool),
+    Forget,
+}
 
-    async fn resolve_device_path(&self, path_or_addr: &str) -> Result<String, DbusServiceError> {
-        if path_or_addr.starts_with("/org/bluez/") {
-            if !is_valid_bluez_path(path_or_addr) {
-                return Err(DbusServiceError::Rejected(
-                    "invalid BlueZ device object path".into(),
-                ));
-            }
-            return Ok(path_or_addr.to_string());
-        }
-        let snap = self.snapshot().await?;
-        snap.devices
-            .into_iter()
-            .find(|d| d.address.eq_ignore_ascii_case(path_or_addr))
-            .map(|d| d.object_path)
-            .ok_or_else(|| {
-                DbusServiceError::Rejected(format!(
-                    "Bluetooth device not found: {}",
-                    sanitize_display_text(path_or_addr, MAX_BT_ADDR_CHARS)
-                ))
-            })
-    }
+/// Expose only fixed categories. BlueZ or a pairing agent may return raw
+/// device identifiers and authentication details in its error strings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Issue {
+    Unavailable,
+    Permission,
+    Session,
+    Incomplete,
+    Busy,
+    Changed,
+    PowerOff,
+    Occupied,
+    ProtectedInput,
+    UnknownInput,
+    Blocked,
+    PairFirst,
+    ScanFirst,
+    Discovering,
+    Cancelled,
+    Authentication,
+    Unsupported,
+    Failed,
+    Timeout,
+    Unverified,
+}
 
-    async fn device_proxy(&self, path_or_addr: &str) -> Result<Proxy<'_>, DbusServiceError> {
-        let obj_path = self.resolve_device_path(path_or_addr).await?;
-        Ok(Proxy::new(&self.conn, "org.bluez", obj_path, "org.bluez.Device1").await?)
-    }
+#[derive(Clone, PartialEq, Eq)]
+struct Authority {
+    bus: String,
+    owner: String,
+}
 
-    pub async fn connect_device(&self, path_or_addr: &str) -> Result<(), DbusServiceError> {
-        with_dbus_timeout(DBUS_LONG_TIMEOUT, "BlueZ Connect", async {
-            let proxy = self.device_proxy(path_or_addr).await?;
-            proxy.call::<_, _, ()>("Connect", &()).await?;
-            Ok(())
-        })
-        .await
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Input,
+    Other,
+    Unknown,
+}
 
-    pub async fn disconnect_device(&self, path_or_addr: &str) -> Result<(), DbusServiceError> {
-        with_dbus_timeout(DBUS_CALL_TIMEOUT, "BlueZ Disconnect", async {
-            let proxy = self.device_proxy(path_or_addr).await?;
-            proxy.call::<_, _, ()>("Disconnect", &()).await?;
-            Ok(())
-        })
-        .await
-    }
+#[derive(Clone)]
+pub struct Device {
+    info: BluetoothDeviceInfo,
+    address_type: String,
+    kind: Kind,
+    blocked: bool,
+    bonded: Option<bool>,
+    signal: Option<i16>,
+    observed: Option<Instant>,
+}
 
-    /// Initiate BlueZ pairing (`org.bluez.Device1.Pair`) for a device object path or MAC address.
-    pub async fn pair_device(&self, object_path: &str) -> Result<(), DbusServiceError> {
-        with_dbus_timeout(DBUS_LONG_TIMEOUT, "BlueZ Pair", async {
-            let proxy = self.device_proxy(object_path).await?;
-            proxy.call::<_, _, ()>("Pair", &()).await?;
-            Ok(())
-        })
-        .await
+impl Device {
+    pub fn info(&self) -> &BluetoothDeviceInfo {
+        &self.info
     }
+    pub fn is_input(&self) -> bool {
+        self.kind == Kind::Input
+    }
+    pub fn is_blocked(&self) -> bool {
+        self.blocked
+    }
+    pub fn discovered(&self) -> bool {
+        self.observed.is_some_and(|seen| seen.elapsed() < FRESH)
+    }
+}
 
-    /// Update `org.bluez.Device1.Trusted` for a Bluetooth peripheral.
-    pub async fn set_device_trusted(
-        &self,
-        object_path: &str,
-        trusted: bool,
-    ) -> Result<(), DbusServiceError> {
-        with_dbus_timeout(DBUS_CALL_TIMEOUT, "BlueZ set Trusted", async {
-            let proxy = self.device_proxy(object_path).await?;
-            proxy.set_property("Trusted", trusted).await?;
-            Ok(())
-        })
-        .await
-    }
+#[derive(Clone)]
+struct Group {
+    authority: Authority,
+    info: BluetoothAdapterInfo,
+    address_type: String,
+    devices: Vec<Device>,
+    incomplete: bool,
+}
 
-    /// Remove/unpair a Bluetooth peripheral via `org.bluez.Adapter1.RemoveDevice`.
-    pub async fn remove_device(&self, object_path: &str) -> Result<(), DbusServiceError> {
-        with_dbus_timeout(DBUS_CALL_TIMEOUT, "BlueZ RemoveDevice", async {
-            let dev_path = self.resolve_device_path(object_path).await?;
-            let adapter_path = dev_path
-                .rsplit_once("/dev_")
-                .map(|(prefix, _)| prefix.to_string())
-                .filter(|p| is_valid_bluez_path(p))
-                .unwrap_or_else(|| "/org/bluez/hci0".to_string());
-            let dev_obj = OwnedObjectPath::try_from(dev_path.as_str()).map_err(|err| {
-                DbusServiceError::Rejected(format!("invalid BlueZ device path {dev_path}: {err}"))
-            })?;
-            let adapter_proxy =
-                Proxy::new(&self.conn, "org.bluez", adapter_path, "org.bluez.Adapter1").await?;
-            adapter_proxy
-                .call::<_, _, ()>("RemoveDevice", &(dev_obj,))
-                .await?;
-            Ok(())
-        })
-        .await
+#[derive(Clone)]
+pub struct Adapter(Arc<Group>);
+
+impl Adapter {
+    pub fn info(&self) -> &BluetoothAdapterInfo {
+        &self.0.info
     }
+    pub fn devices(&self) -> &[Device] {
+        &self.0.devices
+    }
+    pub fn incomplete(&self) -> bool {
+        self.0.incomplete
+    }
+}
+
+#[derive(Clone)]
+pub struct Catalog {
+    adapters: Vec<Adapter>,
+    incomplete: bool,
+}
+
+impl Catalog {
+    pub fn adapters(&self) -> &[Adapter] {
+        &self.adapters
+    }
+    pub fn incomplete(&self) -> bool {
+        self.incomplete
+    }
+}
+
+pub async fn catalog() -> Result<Catalog, Issue> {
+    tokio::time::timeout(READ, async {
+        let conn = bus::local().await?;
+        bus::read(&conn).await
+    })
+    .await
+    .map_err(|_| Issue::Timeout)?
 }

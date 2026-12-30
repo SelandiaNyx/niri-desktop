@@ -5,11 +5,11 @@
 
 use niridesk_design::{tr, validate_single_language_copy};
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{CpuSiliconStatus, GpuHardwareDepthInfo, ScxRuntimeStatus, SystemOpsError};
+use niridesk_sys::{CpuSiliconStatus, GpuHardwareDepthInfo, ScxRuntimeStatus};
 
 use super::formatters::{
-    MAX_SYSFS_DISPLAY_CHARS, MAX_TOAST_ERR_CHARS, effective_epp_for_ui, format_pcie_link_summary,
-    format_polkit_outcome_err, format_rebar_badge, localized_epp_label,
+    MAX_SYSFS_DISPLAY_CHARS, effective_epp_for_ui, format_pcie_link_summary,
+    format_rebar_badge, localized_epp_label,
     localized_governor_label, localized_governor_label_for, pcie_speed_to_gen,
     sanitize_display_text_bounded, sanitize_sysfs_display_token, scx_status,
 };
@@ -230,7 +230,7 @@ fn governor_and_epp_labels_handle_epp_mode_case_and_unknown_tokens() {
 
     assert_eq!(
         localized_epp_label("  BALANCE_PERFORMANCE \r\n", UiLocale::EnUs),
-        Some("Balance Perf")
+        Some("Favor performance")
     );
     assert_eq!(
         localized_epp_label("Balance_Power", UiLocale::ZhCn),
@@ -244,16 +244,14 @@ fn governor_and_epp_labels_handle_epp_mode_case_and_unknown_tokens() {
 }
 
 #[test]
-fn effective_epp_for_ui_resolves_performance_governor_lock_safely() {
+fn effective_epp_for_ui_never_guesses_from_the_governor() {
     let mut cpu = sample_cpu();
     assert_eq!(effective_epp_for_ui(&cpu), Some("default"));
 
     cpu.epp_locked_by_performance_governor = true;
-    assert_eq!(effective_epp_for_ui(&cpu), Some("performance"));
-
+    assert_eq!(effective_epp_for_ui(&cpu), Some("default"));
     cpu.epp = None;
-    assert_eq!(effective_epp_for_ui(&cpu), Some("performance"));
-
+    assert_eq!(effective_epp_for_ui(&cpu), None);
     cpu.epp = Some("performance".into());
     assert_eq!(effective_epp_for_ui(&cpu), Some("performance"));
 
@@ -261,7 +259,7 @@ fn effective_epp_for_ui_resolves_performance_governor_lock_safely() {
     cpu.epp = Some("power".into());
     assert_eq!(effective_epp_for_ui(&cpu), Some("power"));
 
-    // Without "performance" in available_epps, fall back to raw sysfs readback.
+    // The advertised choices do not change the observed value.
     cpu.epp = Some("default".into());
     cpu.available_epps = vec!["default".into(), "power".into()];
     assert_eq!(effective_epp_for_ui(&cpu), Some("default"));
@@ -380,7 +378,7 @@ fn gpu_pcie_gen_and_rebar_helpers_handle_all_gens_mixed_fields_and_locales() {
 }
 
 #[test]
-fn pcie_ops_and_polkit_error_helpers_strip_bidi_and_bound_length() {
+fn pcie_ops_strip_bidi_and_bound_length() {
     assert_eq!(
         pcie_speed_to_gen("Unknown\u{202E}\u{200B}\n\tSpeed\u{FEFF}"),
         "Unknown Speed"
@@ -396,50 +394,4 @@ fn pcie_ops_and_polkit_error_helpers_strip_bidi_and_bound_length() {
         ("x8".into(), true)
     );
 
-    let denied = SystemOpsError::PermissionDenied("secret\u{202E}\x07detail".into());
-    assert_eq!(
-        format_polkit_outcome_err(&denied, "已取消", "Canceled", "失败", "Failed", UiLocale::ZhCn),
-        "已取消"
-    );
-    assert_eq!(
-        format_polkit_outcome_err(&denied, "已取消", "Canceled", "失败", "Failed", UiLocale::EnUs),
-        "Canceled"
-    );
-
-    let mut hostile = String::from("pkexec");
-    hostile.extend(ALL_17_BIDI);
-    hostile.extend(['\r', '\n', '\x00', '\x07', '\x1b', '\x7f']);
-    hostile.push_str("boom");
-    let dirty_err = SystemOpsError::CommandFailed(hostile);
-    assert_eq!(
-        format_polkit_outcome_err(
-            &dirty_err,
-            "取消",
-            "Cancel",
-            "失败",
-            "Failed",
-            UiLocale::EnUs
-        ),
-        "Failed: command failed: pkexec boom"
-    );
-    let empty_err = SystemOpsError::CommandFailed("\u{202E}\u{200B}\u{FEFF}\x07".into());
-    assert_eq!(
-        format_polkit_outcome_err(
-            &empty_err,
-            "取消",
-            "Cancel",
-            "失败",
-            "Failed",
-            UiLocale::ZhCn
-        ),
-        "失败：command failed:"
-    );
-    let long_err = SystemOpsError::CommandFailed("错".repeat(MAX_TOAST_ERR_CHARS + 50));
-    let formatted =
-        format_polkit_outcome_err(&long_err, "取消", "Cancel", "失败", "Failed", UiLocale::EnUs);
-    assert!(formatted.ends_with('…'));
-    assert_eq!(
-        formatted.strip_prefix("Failed: ").unwrap().chars().count(),
-        MAX_TOAST_ERR_CHARS
-    );
 }

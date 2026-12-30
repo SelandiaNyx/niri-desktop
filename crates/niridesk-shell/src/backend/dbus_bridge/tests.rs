@@ -526,16 +526,13 @@ async fn dbus_bridge_degrades_gracefully_with_all_clients_absent() {
         }) if access_points.is_empty()
     ));
 
-    bridge.set_bluetooth_powered(true).await;
+    bridge.refresh_bluetooth().await;
     assert!(matches!(
         ui_rx.try_recv(),
-        Ok(UiEvent::BluetoothUpdated(_))
+        Ok(UiEvent::BluetoothUpdated(snapshot)) if snapshot.powered().is_none() && snapshot.devices.is_empty()
     ));
+    assert!(bridge.latest_bt_rx.borrow().is_none());
 
-    bridge.refresh_bluetooth().await;
-    bridge
-        .set_bluetooth_device_connected("/org/bluez/hci0/dev_AA_BB_CC", true)
-        .await;
     bridge.set_idle_inhibit_guard(true).await;
     bridge.set_idle_inhibit_guard(false).await;
     bridge.media_control(niridesk_ipc::MediaCommand::PlayPause).await;

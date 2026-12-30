@@ -66,7 +66,7 @@ pub(super) const FCITX5_TRACKED_PACKAGES: &[&str] = &[
 pub use batch::notify_fcitx5_theme_updated;
 pub use batch::{
     Fcitx5Activity, Fcitx5Edit, Fcitx5File, Fcitx5History, Fcitx5Operation, Fcitx5Problem,
-    Fcitx5Reload, Fcitx5Review, Fcitx5Snapshot,
+    Fcitx5ProfileAction, Fcitx5Reload, Fcitx5Review, Fcitx5Snapshot,
 };
 pub use config_codec::{
     parse_fcitx5_core_config, parse_fcitx5_pinyin_config, parse_fcitx5_ui_config,
@@ -90,3 +90,11 @@ pub use ops::{
     set_electron_wayland_ime_flags, set_electron_wayland_ime_flags_in,
 };
 pub use profile::render_fcitx5_profile_ims;
+
+/// Fcitx's vector reader requests the exact decimal strings "0", "1", …
+/// until the first absent key. Parsing "00" or "+0" as the first entry
+/// can direct a change to a different group than the one shown in Studio.
+pub(crate) fn list_index(key: &str) -> Option<u32> {
+    let number = key.parse::<u32>().ok()?;
+    (number.to_string() == key).then_some(number)
+}

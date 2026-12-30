@@ -220,7 +220,7 @@ pub(super) fn populate_model_fixtures_for_locale(model: &mut ShellModel, locale:
         frequency_mhz: 5180,
         active: true,
     }];
-    model.bluetooth.adapter = Some(BluetoothAdapterInfo {
+    model.bluetooth.adapters.push(BluetoothAdapterInfo {
         object_path: "/org/bluez/hci0".to_string(),
         address: "11:22:33:44:55:66".to_string(),
         alias: "NiriDesk".to_string(),

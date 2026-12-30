@@ -1,5 +1,5 @@
 //! Shared kernel mount checks for authenticated, one-attribute changes.
-//! Only USB and system battery policies select fixed leaf names. Live
+//! USB, battery, platform and CPU policies select fixed leaf names. Live
 //! probing and the helper use the same owner, mount and sleep checks.
 //! Neither the caller nor a configuration file supplies a sysfs path.
 

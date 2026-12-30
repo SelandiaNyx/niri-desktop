@@ -82,9 +82,7 @@ pub enum UiEvent {
     // connections require a freshly bound Studio review, never an SSID.
     RefreshWifiCache,
     RefreshWifiScan(u64),
-    ToggleBluetoothPower,
     RefreshBluetooth,
-    ToggleBluetoothDevice { object_path: String, connect: bool },
     RefreshWirelessBatteries,
 
     // Performance, Focus, Idle, Theme, Wallpaper, Capture

@@ -456,7 +456,7 @@ fn rail_state_projects_media_edge_cases_app_grouping_and_scalar_clamps() {
         vpn_active: false,
         active_vpn_names: Vec::new(),
     });
-    model.bluetooth.adapter = Some(BluetoothAdapterInfo {
+    model.bluetooth.adapters.push(BluetoothAdapterInfo {
         object_path: "/org/bluez/hci0".into(),
         address: "00:11:22:33:44:55".into(),
         alias: "hci0".into(),

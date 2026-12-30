@@ -5,7 +5,7 @@
 use std::rc::Rc;
 
 use gtk4::prelude::*;
-use niridesk_sys::fcitx5_manager::Fcitx5Edit as Edit;
+use niridesk_sys::fcitx5_manager::{Fcitx5Edit as Edit, Fcitx5ProfileAction};
 
 use super::handles::Fcitx5Ui;
 
@@ -27,15 +27,13 @@ pub(super) fn wire_tier2_actions(ui: &Fcitx5Ui) {
                 return;
             };
             let profile = &current.diagnostics.profile;
-            let mut ims = profile.configured_ims.clone();
-            if ims.contains(&id) {
+            if profile.configured_ims.contains(&id) {
                 return;
             }
-            ims.push(id);
-            changes.save(Edit::Profile {
-                ims,
-                layout: profile.default_layout.clone().unwrap_or_default(),
-                default: None,
+            changes.save(Edit::Method {
+                group: profile.active_group.clone(),
+                id,
+                action: Fcitx5ProfileAction::Add,
             });
         });
     }
@@ -95,20 +93,33 @@ pub(super) fn wire_tier2_actions(ui: &Fcitx5Ui) {
         let fractional = ui.frac_scale_sw.downgrade();
         let text = ui.tray_text_sw.downgrade();
         let size = ui.page_size_spin.downgrade();
-        ui.save_ui_btn.connect_clicked(move |_|{
-            let (Some(dropdown),Some(follow),Some(dpi),Some(fractional),Some(text),Some(size))=
-                (dropdown.upgrade(),follow.upgrade(),dpi.upgrade(),fractional.upgrade(),text.upgrade(),size.upgrade())
-                else{return;};
-            let mut draft=state.borrow().clone();
-            if follow.is_active(){draft.theme="niridesk".into();}
-            else if let Some(selected)=themes.borrow().get(dropdown.selected()as usize){
-                draft.theme=selected.clone();
+        ui.save_ui_btn.connect_clicked(move |_| {
+            let (Some(dropdown), Some(follow), Some(dpi), Some(fractional), Some(text), Some(size)) =
+                (dropdown.upgrade(), follow.upgrade(), dpi.upgrade(), fractional.upgrade(),
+                    text.upgrade(), size.upgrade())
+            else {
+                return;
+            };
+            let mut draft = state.borrow().clone();
+            let options = themes.borrow();
+            let selected = if follow.is_active() {
+                Some("niridesk")
+            } else {
+                options.get(dropdown.selected() as usize).map(String::as_str)
+            };
+            // Dropdown entries are trimmed for display. Saving another
+            // switch must not rewrite the original quoted theme value.
+            if let Some(id) = selected
+                && id != draft.theme.trim()
+            {
+                draft.theme = id.to_owned();
             }
-            draft.per_screen_dpi=dpi.is_active();
-            draft.enable_fractional_scale=fractional.is_active();
-            draft.prefer_text_icon=text.is_active();
-            let page_size=size.is_sensitive().then(||size.value_as_int().clamp(1,10)as u8);
-            changes.save(Edit::Panel{ui:draft,page_size});
+            drop(options);
+            draft.per_screen_dpi = dpi.is_active();
+            draft.enable_fractional_scale = fractional.is_active();
+            draft.prefer_text_icon = text.is_active();
+            let page_size = size.is_sensitive().then(|| size.value_as_int().clamp(1, 10) as u8);
+            changes.save(Edit::Panel { ui: draft, page_size });
         });
     }
 

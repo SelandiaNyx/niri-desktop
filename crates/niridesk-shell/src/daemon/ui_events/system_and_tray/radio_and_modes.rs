@@ -2,7 +2,7 @@
 //! live theme reload handlers for `daemon::ui_events::system_and_tray`.
 //!
 //! ## What This File Owns
-//! - Passive Wi-Fi cache, explicit scans, BlueZ toggles and wireless batteries.
+//! - Passive Wi-Fi cache, explicit Wi-Fi scans, read-only BlueZ status and wireless batteries.
 //! - Performance mode transitions and `ApplyDesktopMode` forwarding to `ipc_dispatch`.
 //! - Do-Not-Disturb, idle inhibit, archetype cycling, dark/light toggle, and live theme reload.
 //!
@@ -47,44 +47,11 @@ pub(super) fn handle_radio_or_mode_event(rc_coord: &Rc<RefCell<ShellCoordinator>
             guard.quick_deck.sync_from_model(&guard.model);
             guard.backend.send(BackendCommand::RequestWifiScan(revision));
         }
-        UiEvent::ToggleBluetoothPower => {
-            let mut guard = rc_coord.borrow_mut();
-            let cur = guard
-                .model
-                .bluetooth
-                .adapter
-                .as_ref()
-                .is_some_and(|a| a.powered);
-            let next = !cur;
-            if let Some(ref mut ad) = guard.model.bluetooth.adapter {
-                ad.powered = next;
-            }
-            if guard.is_quick_deck_open() {
-                guard.quick_deck.sync_from_model(&guard.model);
-            } else {
-                guard.quick_deck_dirty = true;
-            }
-            guard
-                .backend
-                .send(BackendCommand::SetBluetoothPowered(next));
-        }
         UiEvent::RefreshBluetooth => {
             rc_coord
                 .borrow()
                 .backend
                 .send(BackendCommand::RefreshBluetooth);
-        }
-        UiEvent::ToggleBluetoothDevice {
-            object_path,
-            connect,
-        } => {
-            rc_coord
-                .borrow()
-                .backend
-                .send(BackendCommand::SetBluetoothDeviceConnected {
-                    object_path,
-                    connect,
-                });
         }
         UiEvent::RefreshWirelessBatteries => {
             rc_coord

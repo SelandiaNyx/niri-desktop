@@ -22,7 +22,9 @@ mod history;
 pub(super) mod pinyin;
 mod plan;
 mod publish;
+mod replay;
 pub(super) mod runtime;
+mod settings;
 #[cfg(test)]
 mod tests;
 mod theme_notice;
@@ -138,7 +140,23 @@ impl From<Problem> for SystemOpsError {
     }
 }
 
+/// One row interaction on one displayed group. A default selection is
+/// independent of list ordering and never changes the inactive first slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fcitx5ProfileAction {
+    Add,
+    Up,
+    Down,
+    Default,
+    Remove,
+}
+
 pub enum Fcitx5Edit {
+    Method {
+        group: Option<String>,
+        id: String,
+        action: Fcitx5ProfileAction,
+    },
     Profile {
         ims: Vec<String>,
         layout: String,

@@ -57,18 +57,7 @@ pub(super) async fn dispatch_backend_command(
         }
         BackendCommand::RequestWifiScan(revision) => rt.dbus.request_wifi_scan(revision),
         BackendCommand::RefreshNetwork => rt.dbus.refresh_network(),
-        BackendCommand::SetBluetoothPowered(powered) => {
-            rt.dbus.set_bluetooth_powered(powered).await;
-        }
         BackendCommand::RefreshBluetooth => rt.dbus.refresh_bluetooth().await,
-        BackendCommand::SetBluetoothDeviceConnected {
-            object_path,
-            connect,
-        } => {
-            rt.dbus
-                .set_bluetooth_device_connected(&object_path, connect)
-                .await;
-        }
         BackendCommand::RefreshWirelessBatteries => {
             if !rt.ephemeral {
                 rt.wireless_prober.trigger(rt.dbus.latest_bt_rx());

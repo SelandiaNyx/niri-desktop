@@ -8,6 +8,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod choices;
+mod identity;
 mod recovery;
 
 struct Fixture {

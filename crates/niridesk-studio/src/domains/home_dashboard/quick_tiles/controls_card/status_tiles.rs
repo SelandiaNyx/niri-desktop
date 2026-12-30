@@ -80,8 +80,8 @@ pub(super) fn wire_bluetooth_tile(
     coord: &DomainCoordinator,
     loc: UiLocale,
 ) {
-    match initial.bluetooth.adapter.as_ref() {
-        Some(a) if a.powered => {
+    match initial.bluetooth.powered() {
+        Some(true) => {
             let connected = initial
                 .bluetooth
                 .devices

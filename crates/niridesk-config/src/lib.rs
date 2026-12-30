@@ -11,6 +11,7 @@ mod bounded_command;
 pub mod camera;
 pub mod charge;
 pub mod coredump;
+pub mod cpu;
 pub mod firewall;
 pub mod greeter;
 pub mod history;

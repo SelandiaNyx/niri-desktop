@@ -110,8 +110,8 @@ pub(in crate::daemon::stage_rail_bridge) fn build_ui_icon_specs(
         )
     };
 
-    let bt_enabled = model.bluetooth.adapter.as_ref().is_some_and(|a| a.powered);
-    let bt_connected = model.bluetooth.devices.iter().any(|d| d.connected);
+    let bt_enabled = model.bluetooth.powered() == Some(true);
+    let bt_connected = bt_enabled && model.bluetooth.devices.iter().any(|d| d.connected);
     let (bt_icon, bt_tint) = if bt_connected {
         (
             resolve_first_available_icon(&[

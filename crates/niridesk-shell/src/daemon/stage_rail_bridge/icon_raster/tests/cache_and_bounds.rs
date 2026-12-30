@@ -212,7 +212,7 @@ fn ui_specs_cover_all_branches_and_slot_hashes_are_nonzero_and_sensitive() {
     assert!(find_slot(&model, "net").icon_name.contains("wireless"));
 
     // Bluetooth powered off -> powered on -> connected.
-    model.bluetooth.adapter = Some(BluetoothAdapterInfo {
+    model.bluetooth.adapters.push(BluetoothAdapterInfo {
         object_path: "/org/bluez/hci0".into(),
         address: "00:11:22:33:44:55".into(),
         alias: "Adapter".into(),
@@ -220,7 +220,7 @@ fn ui_specs_cover_all_branches_and_slot_hashes_are_nonzero_and_sensitive() {
         discovering: false,
     });
     assert_eq!(find_slot(&model, "bt").tint, Some(model.theme.roles.ink_muted));
-    model.bluetooth.adapter.as_mut().expect("bt").powered = true;
+    model.bluetooth.adapters.first_mut().expect("bt").powered = true;
     assert_eq!(find_slot(&model, "bt").tint, Some(model.theme.roles.ink));
     model.bluetooth.devices.push(BluetoothDeviceInfo {
         object_path: "/org/bluez/hci0/dev_1".into(),

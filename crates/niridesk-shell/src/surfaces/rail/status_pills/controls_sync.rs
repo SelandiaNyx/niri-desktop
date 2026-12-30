@@ -311,11 +311,7 @@ impl ControlsAndActionsSection {
     }
 
     fn sync_bluetooth_pill(&self, model: &ShellModel, loc: UiLocale) {
-        let bt_powered = model
-            .bluetooth
-            .adapter
-            .as_ref()
-            .is_some_and(|a| a.powered);
+        let bt_powered = model.bluetooth.powered() == Some(true);
         let bt_connected_count = model
             .bluetooth
             .devices
@@ -363,12 +359,11 @@ impl ControlsAndActionsSection {
                         "bluetooth-disabled-symbolic",
                     ],
                     true,
-                    tr(
-                        loc,
-                        "蓝牙已关闭 · 点击打开快捷控制舱",
-                        "Bluetooth Off · Click for Quick Deck",
-                    )
-                    .to_string(),
+                    if model.bluetooth.powered().is_none() {
+                        tr(loc, "蓝牙状态未知 · 点击打开快捷控制舱", "Bluetooth unavailable · Click for Quick Deck")
+                    } else {
+                        tr(loc, "蓝牙已关闭 · 点击打开快捷控制舱", "Bluetooth Off · Click for Quick Deck")
+                    }.to_string(),
                 )
             };
         self.bt_icon

@@ -2,7 +2,7 @@
 //!
 //! Coordinates four focused submodules:
 //! - `scx_sched`: read-only `sched_ext` BPF scheduler state and identity.
-//! - `cpu_power`: CPU governor, EPP, frequency, and turbo/boost probing & Polkit control.
+//! - `cpu_power`: read-only samples and separately reviewed CPUFreq controls.
 //! - `pcie_rebar`: PCIe link speed/width, VRAM/ReBAR, Vulkan ICD & VA-API driver inspection.
 //! - `bootloader_snapper`: read-only GRUB and verified systemd-boot selection & Snapper snapshots.
 //!
@@ -12,10 +12,8 @@
 use std::path::Path;
 use std::time::Duration;
 
-use crate::system_ops::SystemOpsError;
-
 mod bootloader_snapper;
-mod cpu_power;
+pub mod cpu_power;
 mod pcie_rebar;
 mod scx_sched;
 
@@ -28,12 +26,7 @@ pub use bootloader_snapper::{
     create_snapper_snapshot_via_polkit, probe_boot_and_kernels, probe_boot_and_kernels_in,
     read_boot_menu,
 };
-pub use cpu_power::{
-    CpuSiliconStatus, build_cpu_epp_polkit_args, build_cpu_epp_polkit_args_for_status,
-    build_cpu_governor_polkit_args, build_cpu_turbo_polkit_args_for, probe_cpu_silicon,
-    probe_cpu_silicon_in, set_cpu_epp_via_polkit, set_cpu_governor_via_polkit,
-    set_cpu_turbo_via_polkit, validate_cpu_policy_token,
-};
+pub use cpu_power::{CpuSiliconStatus, probe_cpu_silicon, probe_cpu_silicon_in};
 pub use pcie_rebar::{
     GpuHardwareDepthInfo, parse_pci_resource_rebar, probe_gpu_hardware_depth,
     probe_gpu_hardware_depth_from, scan_vaapi_drivers_in, scan_vulkan_icds_in,
@@ -72,25 +65,6 @@ pub(crate) fn read_trimmed_file(path: &Path) -> Option<String> {
 
 pub(crate) fn read_u64_file(path: &Path) -> Option<u64> {
     read_trimmed_file(path)?.parse::<u64>().ok()
-}
-
-pub(crate) fn run_pkexec_sync(args: &[String]) -> Result<String, SystemOpsError> {
-    let out = crate::polkit::run_pkexec_strict_sync(
-        args,
-        Duration::from_secs(90),
-        "privileged kernel/system operation",
-    )
-    .map_err(|err| match err {
-        crate::polkit::PkexecError::NotFound => SystemOpsError::CommandFailed(
-            "pkexec is not installed for privileged kernel/system operations".into(),
-        ),
-        crate::polkit::PkexecError::Dismissed => {
-            SystemOpsError::PermissionDenied("Polkit authentication cancelled".into())
-        }
-        crate::polkit::PkexecError::AuthOrExecFailed(msg) => SystemOpsError::PermissionDenied(msg),
-        other => SystemOpsError::CommandFailed(other.to_string()),
-    })?;
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 pub(crate) fn is_bidi_or_control(ch: char) -> bool {
