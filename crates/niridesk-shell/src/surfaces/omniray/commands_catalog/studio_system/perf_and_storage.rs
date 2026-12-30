@@ -192,9 +192,9 @@ pub(super) const ENTRIES_PERF_AND_STORAGE: &[StudioSettingEntry] = &[
         icon_name: "user-trash-symbolic",
         title_zh: "缩略图缓存与回收站安全清理",
         title_en: "Thumbnail Cache & Trash Cleaner",
-        subtitle_zh: "统计并一键清理用户缩略图缓存与桌面回收站占用空间",
-        subtitle_en: "Inspect and safely clear thumbnail cache and trash directories",
-        keywords: "clean cache trash thumbnails free space 清理 缓存 回收站",
+        subtitle_zh: "检查个人缩略图或回收站，确认后仅删除已核对的项目",
+        subtitle_en: "Review thumbnails or home trash and confirm the items to delete",
+        keywords: "cache trash thumbnails clean review free space 缓存 回收站 缩略图 清理 检查",
     },
     StudioSettingEntry {
         tab: StudioTab::StorageServices,

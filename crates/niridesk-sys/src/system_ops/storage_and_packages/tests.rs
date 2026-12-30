@@ -1,17 +1,12 @@
-//! Unit tests for `storage_and_packages` (pacman guardrails, cache cleaner, mounts, journald, UDisks2).
+//! Unit tests for `storage_and_packages` (pacman guardrails, mounts, journald, UDisks2).
 //!
 //! - **What this file owns**: Pure-logic and RAII temp-directory unit tests covering pacman argv
-//!   guards, desc parsing, symlink/depth-safe cache cleanup, `/proc/mounts` unescaping, journald
+//!   guards, desc parsing, `/proc/mounts` unescaping, journald
 //!   ANSI/Bidi/control/JSON sanitization, systemd unit enums, and UDisks2 filtering/validation.
 //! - **Explicitly does NOT touch**: Never calls `env::set_var`, never spawns privileged commands,
 //!   never hits D-Bus, and never hardcodes host paths.
 
 use std::collections::HashSet;
-use std::env;
-use std::fs;
-use std::os::unix::fs::symlink;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 
 use super::packages_and_virt::parse_pacman_desc_entry;
@@ -22,7 +17,6 @@ use super::systemd_journal::{
     JournalLogFilter, SystemdUnitAction, parse_journalctl_json_lines, sanitize_journal_message,
     sanitize_single_line_text,
 };
-use super::user_caches::clean_specific_cache_dir;
 use crate::system_ops::SystemOpsError;
 
 const ALL_17_BIDI: [char; 17] = [
@@ -45,34 +39,8 @@ fn all_65_controls() -> Vec<char> {
         .collect()
 }
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let path = env::temp_dir().join(format!(
-            "niridesk-sp-test-{label}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create RAII temp dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 #[test]
-fn terminal_pacman_cmd_desc_parser_and_safe_cache_cleaner_enforce_guards() {
+fn terminal_pacman_cmd_desc_parser_enforce_guards() {
     // Native package changes always include an explicit end-of-options boundary.
     let cmd = build_polkit_install_packages_args(&["yazi".into(), "tesseract".into(), "yazi".into()]).unwrap();
     let sep = cmd.iter().position(|a| a == "--").unwrap();
@@ -98,14 +66,6 @@ fn terminal_pacman_cmd_desc_parser_and_safe_cache_cleaner_enforce_guards() {
         Err(SystemOpsError::CommandFailed(_)) => {}
         Err(other) => panic!("unexpected AUR error: {other:?}"),
     }
-
-    let tmp_cache = TempDir::new("cache-clean");
-    fs::create_dir_all(tmp_cache.path().join("large")).unwrap();
-    fs::write(tmp_cache.path().join("large/thumb1.png"), vec![0_u8; 2048]).unwrap();
-    let freed = clean_specific_cache_dir(tmp_cache.path()).unwrap();
-    assert_eq!(freed, 2048);
-    assert!(tmp_cache.path().is_dir(), "root cache dir itself is preserved");
-    assert_eq!(fs::read_dir(tmp_cache.path()).unwrap().count(), 0);
 }
 
 #[test]
@@ -179,60 +139,6 @@ fn pacman_desc_parser_handles_bounds_overflow_bidi_controls_and_unicode_ws() {
     assert!(!parse_pacman_desc_entry(dep_desc, &foreign, &orphans).unwrap().explicit);
     let bidi_name = format!("%NAME%\n{bidi_all}\x00\n\n%VERSION%\n1.0\n");
     assert!(parse_pacman_desc_entry(&bidi_name, &foreign, &orphans).is_none());
-}
-
-#[test]
-fn safe_cache_cleaner_enforces_symlink_file_missing_and_depth_guards() {
-    let base = TempDir::new("cache-guards");
-
-    // Missing directory is a no-op returning 0.
-    assert_eq!(clean_specific_cache_dir(&base.path().join("missing")).unwrap(), 0);
-
-    // Regular file as root is rejected with Validation.
-    let regular_file = base.path().join("not-a-dir");
-    fs::write(&regular_file, b"abc").unwrap();
-    assert!(matches!(
-        clean_specific_cache_dir(&regular_file),
-        Err(SystemOpsError::Validation(_))
-    ));
-
-    // Symlinked cache root is rejected with PermissionDenied and target stays intact.
-    let outside = base.path().join("outside");
-    fs::create_dir_all(&outside).unwrap();
-    let sentinel = outside.join("keep.txt");
-    fs::write(&sentinel, b"do-not-delete").unwrap();
-    let root_link = base.path().join("root-link");
-    symlink(&outside, &root_link).unwrap();
-    assert!(matches!(
-        clean_specific_cache_dir(&root_link),
-        Err(SystemOpsError::PermissionDenied(_))
-    ));
-    assert!(sentinel.is_file());
-
-    // Symlinked child file and child dir inside a real cache root are unlinked without
-    // deleting or counting external targets.
-    let cache_root = base.path().join("cache");
-    fs::create_dir_all(&cache_root).unwrap();
-    fs::write(cache_root.join("real.bin"), vec![1_u8; 100]).unwrap();
-    symlink(&sentinel, cache_root.join("file-link")).unwrap();
-    symlink(&outside, cache_root.join("dir-link")).unwrap();
-    let freed = clean_specific_cache_dir(&cache_root).unwrap();
-    assert_eq!(freed, 100);
-    assert!(sentinel.is_file(), "external target file must survive");
-    assert_eq!(fs::read_dir(&cache_root).unwrap().count(), 0);
-
-    // NOTE: In `user_caches.rs`, `measure_dir_non_symlink_inner` silently returns `(0, 0)` past
-    // `MAX_CACHE_DEPTH` (32), while `clear_children_preserve_root` returns `Err(InvalidData)` after
-    // walking into depth 33 (so sibling files earlier in iteration may already be removed).
-    let mut deep = base.path().join("deep");
-    for i in 0..34 {
-        deep = deep.join(format!("d{i}"));
-    }
-    fs::create_dir_all(&deep).unwrap();
-    assert!(matches!(
-        clean_specific_cache_dir(&base.path().join("deep")),
-        Err(SystemOpsError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData
-    ));
 }
 
 #[test]

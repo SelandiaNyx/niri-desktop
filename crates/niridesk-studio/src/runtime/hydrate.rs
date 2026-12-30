@@ -14,7 +14,7 @@ use niridesk_sys::{
     PowerProfilesClient, ProcessSampler, UserDesktopState, WallpaperItem, WallpaperKind,
     WallpaperLibrarySnapshot, WallpaperResolution, WallpaperSource, WallpaperStateFile,
     default_color_swatches_json_path, detect_cpu_topology, detect_optional_tools,
-    inspect_user_caches, list_available_timezones, load_swatches_json, probe_arch_packages,
+    list_available_timezones, load_swatches_json, probe_arch_packages,
     app_store_and_netsec::container_services::installed_clients, probe_mangohud_status, probe_remote_and_security,
     probe_scx_and_gamemode, probe_storage_overview, query_default_apps,
     run_seven_layer_health_audit, scan_desktop_apps, scan_wallpaper_library,
@@ -285,7 +285,7 @@ pub(super) async fn hydrate_all_domains_async(
         }
         let desktop_apps = scan_desktop_apps();
         let desktop_index = crate::domains::DesktopAppIndex::from_apps(&desktop_apps);
-        let caches = inspect_user_caches();
+        // The cache card inspects exactly one scope on an explicit click.
         let swatches = load_swatches_json(&default_color_swatches_json_path());
         // The notification card opens its own reviewed database snapshot
         // on demand. Never seed it from a potentially stale legacy JSON file.
@@ -297,7 +297,6 @@ pub(super) async fn hydrate_all_domains_async(
         (
             wp_lib,
             (desktop_apps, desktop_index),
-            caches,
             swatches,
             opt_tools,
             avail_tz,
@@ -373,7 +372,6 @@ pub(super) async fn hydrate_all_domains_async(
     if let Ok((
         wp_lib,
         (apps, index),
-        caches,
         swatches,
         opt_tools,
         avail_tz,
@@ -385,7 +383,6 @@ pub(super) async fn hydrate_all_domains_async(
         data.wallpaper_library = wp_lib;
         data.desktop_apps = apps;
         data.desktop_index = index;
-        data.cache_inspection = caches;
         data.color_swatches = swatches;
         data.hidraw_devices = hidraw_devs;
         data.mangohud = mangohud;

@@ -6,7 +6,7 @@
 //!   ANSI-sanitizing `journalctl -o json` parser and query helper.
 //! - `storage_drives`: passive mountinfo and sysfs inventory. Capacity and
 //!   UDisks2 actions require separate, non-serialized device receipts.
-//! - `user_caches`: symlink-refusing `~/.cache/thumbnails` and Trash inspection/cleanup.
+//! - `user_caches`: explicit, one-shot XDG thumbnail and home trash reviews.
 //! - `packages_and_virt`: pacman local DB parser, optional tool detection, local inventory, container/virt & remote/security probes.
 //! - `tests`: unit tests migrated verbatim from the former `storage_and_packages.rs` monolith.
 //!
@@ -35,6 +35,5 @@ pub use systemd_journal::{
     query_journalctl_logs, sanitize_journal_message, systemctl_is_active,
 };
 pub use user_caches::{
-    SafeCacheTarget, UserCacheInspection, clean_specific_cache_dir, clean_user_cache,
-    inspect_user_caches,
+    SafeCacheTarget, CleanupIssue, CleanupReview, CleanupSummary, CleanupResult, TrashCandidate,
 };

@@ -1,257 +1,239 @@
-//! `"storage-cleaner"` card: symlink-safe `~/.cache/thumbnails` and `~/.local/share/Trash`
-//! inspection and user-confirmed cleanup controls.
+//! “storage-cleaner” owns two independent on-demand reviews. Only a live,
+//! explicitly confirmed row can consume its manifest. Never inspect caches
+//! while hydrating, refreshing a tab or rendering a gallery.
+
+use std::cell::Cell;
+use std::rc::Rc;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{SafeCacheTarget, clean_user_cache, inspect_user_caches};
+use niridesk_sys::{CleanupIssue, CleanupReview, SafeCacheTarget as Target};
 
-use super::mounts_card::{MAX_ERROR_DISPLAY_CHARS, sanitize_display_text};
 use crate::domains::{
-    BadgeKind, DomainCoordinator, append_tile_to_grid, build_section_card, build_tile_grid,
-    confirm_destructive, set_badge_state, set_pointer,
+    DomainCoordinator, append_tile_to_grid, build_section_card, build_tile_grid, set_pointer,
 };
-use crate::i18n_helpers::format_bytes_compact;
-use crate::runtime::{StudioInitialData, StudioRuntime};
+use crate::runtime::StudioRuntime;
 
-/// Build `"storage-cleaner"` (symlink-safe thumbnail cache & user trash cleaner).
+mod copy;
+mod dialog;
+#[cfg(test)]
+mod mapped_tests;
+#[cfg(test)]
+pub(super) use copy::format_cache_stat;
+use copy::{feedback, issue, overview};
+
 pub(in crate::domains::storage_services) fn build_cleaner_card(
     runtime: &StudioRuntime,
-    initial: &StudioInitialData,
     coord: &DomainCoordinator,
     loc: UiLocale,
 ) -> gtk4::Box {
-    let (clean_card, clean_actions, clean_body) = build_section_card(
+    let (card, actions, body) = build_section_card(
         tr(loc, "缓存与回收站清理", "Cache & Trash Cleaner"),
         Some(tr(
             loc,
-            "不跟随符号链接安全统计并释放用户缩略图缓存与回收站空间。",
-            "Safely measure and reclaim space from user thumbnail cache and trash directories.",
+            "分别检查个人目录，确认后只删除核对通过的项目。链接、其他挂载和无法识别的内容会保留。",
+            "Review one folder at a time. Links, other mounts and unrecognized items are left alone.",
         )),
     );
-
-    let clean_status_badge = gtk4::Label::new(Some(tr(loc, "安全保护已启用", "Symlink-Safe")));
-    clean_status_badge.add_css_class("nd-badge");
-    clean_status_badge.add_css_class("nd-badge-ok");
-    clean_actions.append(&clean_status_badge);
-
-    let clean_grid = build_tile_grid(2);
-
-    let ci = &initial.cache_inspection;
-    let thumb_pane = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-    thumb_pane.add_css_class("nd-tile");
-    let thumb_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-    thumb_col.set_hexpand(true);
-    let thumb_title = gtk4::Label::new(Some(tr(loc, "缩略图缓存", "Thumbnail Cache")));
-    thumb_title.set_tooltip_text(Some("~/.cache/thumbnails"));
-    thumb_title.add_css_class("nd-row-title");
-    thumb_title.set_halign(gtk4::Align::Start);
-    let thumb_sub = gtk4::Label::new(Some(&format_cache_stat(
-        ci.thumbnails_bytes,
-        ci.thumbnails_files,
-        loc,
-    )));
-    thumb_sub.add_css_class("nd-caption");
-    thumb_sub.set_halign(gtk4::Align::Start);
-    thumb_col.append(&thumb_title);
-    thumb_col.append(&thumb_sub);
-
-    let btn_clean_thumb = gtk4::Button::with_label(tr(loc, "清理缩略图", "Clean Cache"));
-    btn_clean_thumb.add_css_class("nd-pill-btn");
-    set_pointer(&btn_clean_thumb);
-    thumb_pane.append(&thumb_col);
-    thumb_pane.append(&btn_clean_thumb);
-
-    let trash_pane = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-    trash_pane.add_css_class("nd-tile");
-    let trash_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-    trash_col.set_hexpand(true);
-    let trash_title = gtk4::Label::new(Some(tr(loc, "用户回收站", "Recycle Trash")));
-    trash_title.set_tooltip_text(Some("~/.local/share/Trash"));
-    trash_title.add_css_class("nd-row-title");
-    trash_title.set_halign(gtk4::Align::Start);
-    let trash_sub = gtk4::Label::new(Some(&format_cache_stat(
-        ci.trash_bytes,
-        ci.trash_files,
-        loc,
-    )));
-    trash_sub.add_css_class("nd-caption");
-    trash_sub.set_halign(gtk4::Align::Start);
-    trash_col.append(&trash_title);
-    trash_col.append(&trash_sub);
-
-    let btn_clean_trash = gtk4::Button::with_label(tr(loc, "清空回收站", "Empty Trash"));
-    btn_clean_trash.add_css_class("nd-action-danger");
-    set_pointer(&btn_clean_trash);
-    trash_pane.append(&trash_col);
-    trash_pane.append(&btn_clean_trash);
-
-    append_tile_to_grid(&clean_grid, &thumb_pane, 0);
-    append_tile_to_grid(&clean_grid, &trash_pane, 0);
-    clean_body.append(&clean_grid);
-
-    if runtime.read_only_mode {
-        btn_clean_thumb.set_sensitive(false);
-        btn_clean_thumb.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
-        btn_clean_trash.set_sensitive(false);
-        btn_clean_trash.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+    let badge = gtk4::Label::new(Some(tr(loc, "按需检查", "On demand")));
+    badge.add_css_class("nd-badge");
+    actions.append(&badge);
+    let grid = build_tile_grid(2);
+    for target in [Target::Thumbnails, Target::Trash] {
+        append_tile_to_grid(&grid, &row(runtime, coord, target, loc), 0);
     }
-
-    {
-        let rt = runtime.clone();
-        let sub_lbl = thumb_sub;
-        let badge = clean_status_badge.clone();
-        let coord_c = coord.clone();
-        btn_clean_thumb.connect_clicked(move |btn| {
-            if rt.read_only_mode {
-                return;
-            }
-            btn.set_sensitive(false);
-            let btn_done = btn.clone();
-            let sub_done = sub_lbl.clone();
-            let badge_done = badge.clone();
-            let coord_done = coord_c.clone();
-            coord_c.spawn_scoped(
-                &rt,
-                async move {
-                    tokio::task::spawn_blocking(|| {
-                        let freed =
-                            clean_user_cache(SafeCacheTarget::Thumbnails).map_err(|e| e.to_string())?;
-                        let after = inspect_user_caches();
-                        Ok::<_, String>((freed, after))
-                    })
-                    .await
-                    .map_err(|e| e.to_string())?
-                },
-                move |res| {
-                    btn_done.set_sensitive(true);
-                    match res {
-                        Ok((freed, after)) => {
-                            sub_done.set_text(&format_cache_stat(
-                                after.thumbnails_bytes,
-                                after.thumbnails_files,
-                                loc,
-                            ));
-                            let freed_str = format_bytes_compact(freed);
-                            let msg = match loc {
-                                UiLocale::ZhCn => format!("已释放 {freed_str}"),
-                                UiLocale::EnUs => format!("Freed {freed_str}"),
-                            };
-                            set_badge_state(&badge_done, BadgeKind::Ok, &msg);
-                            coord_done.toast(&msg);
-                        }
-                        Err(err) => {
-                            let err_disp = sanitize_display_text(&err, MAX_ERROR_DISPLAY_CHARS);
-                            set_badge_state(
-                                &badge_done,
-                                BadgeKind::Err,
-                                tr(loc, "清理失败", "Clean Failed"),
-                            );
-                            badge_done.set_tooltip_text(Some(&err_disp));
-                            coord_done.toast(&match loc {
-                                UiLocale::ZhCn => format!("清理缩略图缓存失败：{err_disp}"),
-                                UiLocale::EnUs => format!("Failed cleaning thumbnails: {err_disp}"),
-                            });
-                        }
-                    }
-                },
-            );
-        });
-    }
-    {
-        let rt = runtime.clone();
-        let sub_lbl = trash_sub;
-        let badge = clean_status_badge;
-        let coord_c = coord.clone();
-        btn_clean_trash.connect_clicked(move |btn| {
-            if rt.read_only_mode {
-                return;
-            }
-            let rt_bg = rt.clone();
-            let sub_done = sub_lbl.clone();
-            let badge_done = badge.clone();
-            let coord_done = coord_c.clone();
-            let btn_confirm = btn.clone();
-            confirm_destructive(
-                Some(btn),
-                tr(loc, "永久清空用户回收站？", "Empty User Trash Permanently?"),
-                tr(
-                    loc,
-                    "回收站中的所有文件将被永久删除且无法恢复。",
-                    "All files currently in user Trash will be permanently deleted and cannot be recovered.",
-                ),
-                tr(loc, "清空回收站", "Empty Trash"),
-                move || {
-                    btn_confirm.set_sensitive(false);
-                    let btn_fin = btn_confirm.clone();
-                    let sub_fin = sub_done.clone();
-                    let badge_fin = badge_done.clone();
-                    let coord_fin = coord_done.clone();
-                    coord_done.spawn_scoped(
-                        &rt_bg,
-                        async move {
-                            tokio::task::spawn_blocking(|| {
-                                let freed = clean_user_cache(SafeCacheTarget::Trash)
-                                    .map_err(|e| e.to_string())?;
-                                let after = inspect_user_caches();
-                                Ok::<_, String>((freed, after))
-                            })
-                            .await
-                            .map_err(|e| e.to_string())?
-                        },
-                        move |res| {
-                            btn_fin.set_sensitive(true);
-                            match res {
-                                Ok((freed, after)) => {
-                                    sub_fin.set_text(&format_cache_stat(
-                                        after.trash_bytes,
-                                        after.trash_files,
-                                        loc,
-                                    ));
-                                    let freed_str = format_bytes_compact(freed);
-                                    let msg = match loc {
-                                        UiLocale::ZhCn => format!("已释放 {freed_str}"),
-                                        UiLocale::EnUs => format!("Freed {freed_str}"),
-                                    };
-                                    set_badge_state(&badge_fin, BadgeKind::Ok, &msg);
-                                    coord_fin.toast(&msg);
-                                }
-                                Err(err) => {
-                                    let err_disp =
-                                        sanitize_display_text(&err, MAX_ERROR_DISPLAY_CHARS);
-                                    set_badge_state(
-                                        &badge_fin,
-                                        BadgeKind::Err,
-                                        tr(loc, "清空失败", "Failed"),
-                                    );
-                                    badge_fin.set_tooltip_text(Some(&err_disp));
-                                    coord_fin.toast(&match loc {
-                                        UiLocale::ZhCn => format!("清空回收站失败：{err_disp}"),
-                                        UiLocale::EnUs => format!("Failed emptying trash: {err_disp}"),
-                                    });
-                                }
-                            }
-                        },
-                    );
-                },
-            );
-        });
-    }
-
-    clean_card
+    body.append(&grid);
+    card
 }
 
-pub(in crate::domains::storage_services) fn format_cache_stat(
-    bytes: u64,
-    files: usize,
-    locale: UiLocale,
-) -> String {
-    let sz = format_bytes_compact(bytes);
-    match locale {
-        UiLocale::ZhCn => format!("当前占用：{sz}（共 {files} 个文件）"),
-        UiLocale::EnUs => {
-            let noun = if files == 1 { "file" } else { "files" };
-            format!("Size: {sz} ({files} {noun})")
+fn row(rt: &StudioRuntime, coord: &DomainCoordinator, target: Target, loc: UiLocale) -> gtk4::Box {
+    let tile = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    tile.add_css_class("nd-tile");
+    let text = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
+    text.set_hexpand(true);
+    let (name, hint) = match target {
+        Target::Thumbnails => (
+            tr(loc, "缩略图缓存", "Thumbnail cache"),
+            tr(
+                loc,
+                "只检查标准尺寸和失败记录。",
+                "Checks standard sizes and failed previews.",
+            ),
+        ),
+        Target::Trash => (
+            tr(loc, "个人回收站", "Home trash"),
+            tr(
+                loc,
+                "仅处理带有恢复信息的项目。",
+                "Requires a matching restore record.",
+            ),
+        ),
+    };
+    let title = gtk4::Label::new(Some(name));
+    title.add_css_class("nd-row-title");
+    let note = gtk4::Label::new(Some(hint));
+    note.add_css_class("nd-caption");
+    for label in [&title, &note] {
+        label.set_xalign(0.0);
+        label.set_wrap(true);
+        label.set_wrap_mode(pango::WrapMode::WordChar);
+        label.set_max_width_chars(26);
+        text.append(label);
+    }
+    tile.append(&text);
+    let button = gtk4::Button::with_label(tr(loc, "检查", "Review"));
+    button.set_valign(gtk4::Align::Center);
+    button.add_css_class("pill");
+    button.set_tooltip_text(Some(name));
+    set_pointer(&button);
+    tile.append(&button);
+    if rt.read_only_mode {
+        button.set_sensitive(false);
+        note.set_label(tr(loc, "只读预览", "Read-only preview"));
+        return tile;
+    }
+    let page = Rc::new(Cell::new(0u64));
+    let run = Row {
+        button: button.downgrade(),
+        note: note.downgrade(),
+        page: page.clone(),
+        rt: rt.clone(),
+        coord: coord.clone(),
+        generation: coord.generation(),
+        loc,
+        target,
+    };
+    // Switching away invalidates an unanswered review even if the same tab
+    // is remapped before its scan finishes. A confirmed operation may finish.
+    button.connect_unmap(move |_| page.set(page.get().wrapping_add(1)));
+    button.connect_clicked(move |btn| {
+        if !btn.is_sensitive() || !btn.is_mapped() || !run.current() {
+            return;
         }
+        btn.set_sensitive(false);
+        run.message(tr(loc, "正在检查…", "Checking…"));
+        let step = Request {
+            row: run.clone(),
+            page: run.page.get(),
+        };
+        run.coord.spawn_scoped(
+            &run.rt,
+            async move {
+                tokio::task::spawn_blocking(move || target.review())
+                    .await
+                    .unwrap_or(Err(CleanupIssue::Unavailable))
+            },
+            move |result| step.present(result),
+        );
+    });
+    tile
+}
+
+#[derive(Clone)]
+struct Row {
+    button: glib::WeakRef<gtk4::Button>,
+    note: glib::WeakRef<gtk4::Label>,
+    page: Rc<Cell<u64>>,
+    generation: u64,
+    rt: StudioRuntime,
+    coord: DomainCoordinator,
+    loc: UiLocale,
+    target: Target,
+}
+
+impl Row {
+    fn current(&self) -> bool {
+        !self.rt.read_only_mode && self.generation == self.coord.generation()
+    }
+
+    fn message(&self, s: &str) {
+        if self.current()
+            && let Some(note) = self.note.upgrade()
+        {
+            note.set_label(s);
+        }
+    }
+}
+
+struct Request {
+    row: Row,
+    page: u64,
+}
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        if self.row.current()
+            && let Some(button) = self.row.button.upgrade()
+        {
+            button.set_sensitive(true);
+        }
+    }
+}
+
+impl Request {
+    fn anchor(&self) -> Option<gtk4::Button> {
+        self.row.button.upgrade().filter(|button| {
+            self.row.current() && button.is_mapped() && self.row.page.get() == self.page
+        })
+    }
+
+    fn present(self, result: Result<CleanupReview, CleanupIssue>) {
+        let loc = self.row.loc;
+        let Some(button) = self.anchor() else {
+            self.row.message(tr(
+                loc,
+                "检查已失效，请重新检查。",
+                "Review expired. Check again.",
+            ));
+            return;
+        };
+        let review = match result {
+            Ok(review) => review,
+            Err(e) => {
+                self.row.message(issue(loc, e));
+                return;
+            }
+        };
+        let stats = review.summary();
+        let summary = overview(loc, stats);
+        self.row.message(&summary);
+        if stats.items == 0 {
+            return;
+        }
+        dialog::present(self, &button, review, &summary);
+    }
+
+    fn apply(self, review: CleanupReview) {
+        let loc = self.row.loc;
+        if self.anchor().is_none() {
+            self.row.message(tr(
+                loc,
+                "检查已失效，请重新检查。",
+                "Review expired. Check again.",
+            ));
+            return;
+        }
+        self.row
+            .message(tr(loc, "正在复核并清理…", "Verifying and cleaning…"));
+        let coord = self.row.coord.clone();
+        let rt = self.row.rt.clone();
+        let hold = gtk4::gio::Application::default().map(|app| app.hold());
+        coord.spawn_scoped(
+            &rt,
+            async move { tokio::task::spawn_blocking(move || review.apply()).await },
+            move |result| {
+                let _hold = hold;
+                match result {
+                    Ok(Ok(done)) => self.row.message(&feedback(loc, done)),
+                    Ok(Err(e)) => self.row.message(issue(loc, e)),
+                    Err(_) => self.row.message(tr(
+                        loc,
+                        "无法确认清理进度，请重新检查。",
+                        "Progress unknown. Review the folder again.",
+                    )),
+                }
+            },
+        );
     }
 }

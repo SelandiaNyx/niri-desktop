@@ -179,7 +179,7 @@ fn format_cache_stat_handles_rounding_promotions_extremes_and_singular_plural() 
             assert_eq!(validate_single_language_copy(loc, &text), Ok(()));
             match loc {
                 UiLocale::ZhCn => {
-                    assert!(text.starts_with("当前占用："));
+                    assert!(text.starts_with("文件大小 "));
                     assert!(text.contains("个文件"));
                     assert!(contains_cjk(&text));
                 }
@@ -196,7 +196,7 @@ fn format_cache_stat_handles_rounding_promotions_extremes_and_singular_plural() 
     assert_eq!(format_cache_stat(0, 0, UiLocale::EnUs), "Size: 0B (0 files)");
     assert_eq!(format_cache_stat(1, 1, UiLocale::EnUs), "Size: 1B (1 file)");
     assert_eq!(format_cache_stat(1023, 2, UiLocale::EnUs), "Size: 1023B (2 files)");
-    assert_eq!(format_cache_stat(0, 1, UiLocale::ZhCn), "当前占用：0B（共 1 个文件）");
+    assert_eq!(format_cache_stat(0, 1, UiLocale::ZhCn), "文件大小 0B（共 1 个文件）");
 }
 
 #[test]

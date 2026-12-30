@@ -9,6 +9,7 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 - Move overview readings off the GTK thread. Load partition sizes and individual sensors on request. Distinguish unmounting one filesystem from removing a whole drive.
 - Export 28 demo screenshots in two languages with no live hydration. Wait for a fresh frame for each page and reject duplicate frames, stale paths and existing file names.
+- Review thumbnail caches and home trash only on request. Choose individual trash items before permanent deletion. Preserve unrecognized entries, different mounts and files added after review.
 
 ### Container scheduling
 

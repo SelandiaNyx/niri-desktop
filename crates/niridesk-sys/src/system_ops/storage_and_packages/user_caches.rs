@@ -1,174 +1,165 @@
-//! Symlink-safe user cache inspection and cleanup (`~/.cache/thumbnails`, Trash).
-//!
-//! - **What this file owns**: `SafeCacheTarget`, `UserCacheInspection`, `inspect_user_caches`,
-//!   `measure_dir_non_symlink`, `clean_user_cache`, and `clean_specific_cache_dir`.
-//! - **Safety boundaries**: Strictly resolves XDG paths via `fs_safe::resolve_xdg_dir_strict`
-//!   and refuses symlinks when measuring or deleting cache contents.
+//! Review a single XDG home cache on demand, then consume the private review
+//! once. No arbitrary-path deletion API, elevated access or external trash.
+//! Only escaped base names are displayed. Missing roots stay absent.
 
-use std::fs;
+use std::fs::File;
+use std::io;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use crate::fs_safe;
 
-use crate::system_ops::SystemOpsError;
+mod description;
+mod erase;
+mod inventory;
+mod scope;
+mod selection;
+pub use selection::TrashCandidate;
+#[cfg(test)]
+mod tests;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SafeCacheTarget {
     Thumbnails,
     Trash,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UserCacheInspection {
-    pub thumbnails_path: PathBuf,
-    pub thumbnails_bytes: u64,
-    pub thumbnails_files: usize,
-    pub trash_path: PathBuf,
-    pub trash_bytes: u64,
-    pub trash_files: usize,
+/// An item is one thumbnail or one matched trash entry (including descendants).
+/// Logical file lengths are not a measurement of available space on the volume.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CleanupSummary {
+    pub items: usize,
+    pub files: usize,
+    pub bytes: u64,
+    pub skipped: usize,
 }
 
-fn user_thumbnails_dir() -> Result<PathBuf, SystemOpsError> {
-    crate::fs_safe::resolve_xdg_dir_strict("XDG_CACHE_HOME", ".cache")
-        .map(|p| p.join("thumbnails"))
-        .map_err(|e| {
-            SystemOpsError::PermissionDenied(format!(
-                "refusing cache access without trusted HOME/XDG_CACHE_HOME: {e}"
-            ))
-        })
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CleanupResult {
+    pub removed: CleanupSummary,
+    /// A change or I/O error interrupted the operation. A trash directory may
+    /// have been only partly processed. Do not auto-retry with a new review.
+    pub interrupted: bool,
 }
 
-fn user_trash_dir() -> Result<PathBuf, SystemOpsError> {
-    crate::fs_safe::resolve_xdg_dir_strict("XDG_DATA_HOME", ".local/share")
-        .map(|p| p.join("Trash"))
-        .map_err(|e| {
-            SystemOpsError::PermissionDenied(format!(
-                "refusing trash access without trusted HOME/XDG_DATA_HOME: {e}"
-            ))
-        })
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanupIssue {
+    Unavailable,
+    Changed,
+    Busy,
+    Limit,
 }
 
-/// Measure byte size and file count of `~/.cache/thumbnails` and `~/.local/share/Trash` (never following symlinks).
-pub fn inspect_user_caches() -> UserCacheInspection {
-    let thumb_dir = user_thumbnails_dir().unwrap_or_default();
-    let trash_dir = user_trash_dir().unwrap_or_default();
-    let (thumbnails_bytes, thumbnails_files) = if thumb_dir.as_os_str().is_empty() {
-        (0, 0)
-    } else {
-        measure_dir_non_symlink(&thumb_dir)
-    };
-    let (trash_bytes, trash_files) = if trash_dir.as_os_str().is_empty() {
-        (0, 0)
-    } else {
-        measure_dir_non_symlink(&trash_dir)
-    };
-    UserCacheInspection {
-        thumbnails_path: thumb_dir,
-        thumbnails_bytes,
-        thumbnails_files,
-        trash_path: trash_dir,
-        trash_bytes,
-        trash_files,
+impl From<io::Error> for CleanupIssue {
+    fn from(_: io::Error) -> Self {
+        Self::Unavailable
     }
 }
 
-const MAX_CACHE_DEPTH: usize = 32;
-const MAX_CACHE_ENTRIES: usize = 100_000;
-
-pub(super) fn measure_dir_non_symlink(dir: &Path) -> (u64, usize) {
-    let mut visited = 0_usize;
-    measure_dir_non_symlink_inner(dir, 0, &mut visited)
+/// The held directory descriptor prevents root inode reuse while the dialog
+/// is open. This capability cannot be constructed from a path or serialized.
+pub struct CleanupReview {
+    target: SafeCacheTarget,
+    base: PathBuf,
+    held: Option<(File, inventory::Inventory)>,
+    selection: Vec<bool>,
+    selected: usize,
 }
 
-fn measure_dir_non_symlink_inner(dir: &Path, depth: usize, visited: &mut usize) -> (u64, usize) {
-    if depth > MAX_CACHE_DEPTH || *visited >= MAX_CACHE_ENTRIES {
-        return (0, 0);
+impl SafeCacheTarget {
+    pub fn review(self) -> Result<CleanupReview, CleanupIssue> {
+        let uid = fs_safe::effective_uid();
+        if uid == 0 || uid != fs_safe::real_uid() {
+            return Err(CleanupIssue::Unavailable);
+        }
+        let (key, fallback) = match self {
+            Self::Thumbnails => ("XDG_CACHE_HOME", ".cache"),
+            Self::Trash => ("XDG_DATA_HOME", ".local/share"),
+        };
+        // Never silently redirect an explicit malformed base to another cache.
+        if std::env::var_os(key).is_some_and(|v| !v.is_empty() && !Path::new(&v).is_absolute()) {
+            return Err(CleanupIssue::Unavailable);
+        }
+        self.review_in(fs_safe::resolve_xdg_dir_strict(key, fallback)?)
     }
-    let Ok(meta) = fs::symlink_metadata(dir) else {
-        return (0, 0);
-    };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return (0, 0);
-    }
-    let mut bytes = 0_u64;
-    let mut files = 0_usize;
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            if *visited >= MAX_CACHE_ENTRIES {
-                break;
+
+    fn review_in(self, base: PathBuf) -> Result<CleanupReview, CleanupIssue> {
+        let held = match scope::root(&base, self) {
+            Ok(root) => {
+                let inventory = inventory::inspect(&root, self)?;
+                Some((root, inventory))
             }
-            *visited = visited.saturating_add(1);
-            let Ok(ft) = entry.file_type() else {
-                continue;
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        let items = if self == Self::Trash {
+            held.as_ref().map_or(0, |(_, p)| p.summary.items)
+        } else {
+            0
+        };
+        Ok(CleanupReview {
+            selection: vec![false; items],
+            selected: 0,
+            target: self,
+            base,
+            held,
+        })
+    }
+}
+
+impl CleanupReview {
+    pub fn summary(&self) -> CleanupSummary {
+        self.held
+            .as_ref()
+            .map_or_else(CleanupSummary::default, |(_, plan)| plan.summary)
+    }
+
+    /// Must run off the GTK thread. All preflight errors occur before the
+    /// first mutation. Later failures return exact confirmed progress.
+    pub fn apply(self) -> Result<CleanupResult, CleanupIssue> {
+        let summary = self.summary();
+        if self.selected_items() == 0 {
+            return Ok(CleanupResult {
+                removed: CleanupSummary {
+                    skipped: summary.items + summary.skipped,
+                    ..Default::default()
+                },
+                interrupted: false,
+            });
+        }
+        let (root, mut plan) = self.held.ok_or(CleanupIssue::Unavailable)?;
+        // Serialize Studio operations, then re-open the path and review again.
+        // File managers do not take this advisory lock. The erase step also
+        // compares each individual object, including changes after preflight.
+        root.try_lock().map_err(|e| match e {
+            std::fs::TryLockError::WouldBlock => CleanupIssue::Busy,
+            std::fs::TryLockError::Error(_) => CleanupIssue::Unavailable,
+        })?;
+        let verify = || {
+            let fresh = scope::root(&self.base, self.target).map_err(|_| CleanupIssue::Changed)?;
+            if scope::Stamp::read(&fresh)? != plan.root {
+                return Err(CleanupIssue::Changed);
+            }
+            Ok(fresh)
+        };
+        if inventory::inspect(&verify()?, self.target)? != plan {
+            return Err(CleanupIssue::Changed);
+        }
+        let fresh = verify()?;
+        if self.target == SafeCacheTarget::Trash {
+            // Filter only after complete revalidation. A changed sort order
+            // must never redirect a checkbox to a different item.
+            let [group] = plan.groups.as_mut_slice() else {
+                return Err(CleanupIssue::Changed);
             };
-            if ft.is_symlink() {
-                continue;
+            if group.items.len() != self.selection.len() {
+                return Err(CleanupIssue::Changed);
             }
-            if ft.is_file() {
-                if let Ok(m) = entry.metadata() {
-                    bytes = bytes.saturating_add(m.len());
-                    files += 1;
-                }
-            } else if ft.is_dir() {
-                let (b, f) = measure_dir_non_symlink_inner(&entry.path(), depth + 1, visited);
-                bytes = bytes.saturating_add(b);
-                files += f;
+            let mut bits = self.selection.into_iter();
+            group.items.retain(|_| bits.next() == Some(true));
+            if group.items.len() != self.selected {
+                return Err(CleanupIssue::Changed);
             }
         }
+        Ok(erase::apply(&fresh, &plan, || verify().is_ok()))
     }
-    (bytes, files)
-}
-
-/// Safely empty `~/.cache/thumbnails` or `~/.local/share/Trash` (`files` + `info`), strictly refusing symlinks.
-pub fn clean_user_cache(target: SafeCacheTarget) -> Result<u64, SystemOpsError> {
-    let root = match target {
-        SafeCacheTarget::Thumbnails => user_thumbnails_dir()?,
-        SafeCacheTarget::Trash => user_trash_dir()?,
-    };
-    clean_specific_cache_dir(&root)
-}
-
-pub fn clean_specific_cache_dir(root: &Path) -> Result<u64, SystemOpsError> {
-    let Ok(meta) = fs::symlink_metadata(root) else {
-        return Ok(0);
-    };
-    if meta.file_type().is_symlink() {
-        return Err(SystemOpsError::PermissionDenied(format!(
-            "refusing symlinked cache directory: {}",
-            root.display()
-        )));
-    }
-    if !meta.is_dir() {
-        return Err(SystemOpsError::Validation(format!(
-            "cache target is not a directory: {}",
-            root.display()
-        )));
-    }
-    let (freed_bytes, _) = measure_dir_non_symlink(root);
-    clear_children_preserve_root(root, 0)?;
-    Ok(freed_bytes)
-}
-
-fn clear_children_preserve_root(dir: &Path, depth: usize) -> std::io::Result<()> {
-    if depth > MAX_CACHE_DEPTH {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "cache directory nesting exceeded safety limit",
-        ));
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Ok(());
-    };
-    for entry in entries.flatten().take(MAX_CACHE_ENTRIES) {
-        let path = entry.path();
-        let ft = entry.file_type()?;
-        if ft.is_symlink() || ft.is_file() {
-            fs::remove_file(&path)?;
-        } else if ft.is_dir() {
-            clear_children_preserve_root(&path, depth + 1)?;
-            fs::remove_dir(&path)?;
-        }
-    }
-    Ok(())
 }

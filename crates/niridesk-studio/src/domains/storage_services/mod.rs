@@ -179,7 +179,7 @@ pub fn build_storage_services_domain(
     let disk_card = disks_mounts::build_mounts_card(runtime, initial, coord, &hero_badge, loc);
     let smart_fstab_card = disks_mounts::build_smart_fstab_card(runtime, coord, loc);
     let zram_card = zram_maint::build_zram_maint_card(runtime, coord, loc);
-    let clean_card = disks_mounts::build_cleaner_card(runtime, initial, coord, loc);
+    let clean_card = disks_mounts::build_cleaner_card(runtime, coord, loc);
     disks_page.append(&disk_card);
     disks_page.append(&smart_fstab_card);
     disks_page.append(&zram_card);

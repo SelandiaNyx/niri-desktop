@@ -12,7 +12,7 @@ use niridesk_sys::{
     ConfigFilesManager, ContainerVirtReport, CpuTopologyInfo, GamingSchedulerStatus,
     LanguageConfigFile, MangoHudPosition, MangoHudPreset, MangoHudStatus, NiriClient,
     NiriSnapshotManager, RemoteSecurityReport, ScreenRecorderController, StorageOverview,
-    UserCacheInspection, WallpaperBackendController, WallpaperStateFile,
+    WallpaperBackendController, WallpaperStateFile,
     default_mangohud_config_path, load_user_desktop_state, read_system_timezone, state_root_dir,
 };
 
@@ -194,14 +194,6 @@ impl StudioRuntime {
             top_cpu_procs: Vec::new(),
             cpu_topology: CpuTopologyInfo::default(),
             storage_overview: StorageOverview::default(),
-            cache_inspection: UserCacheInspection {
-                thumbnails_path: PathBuf::from("~/.cache/thumbnails"),
-                thumbnails_bytes: 0,
-                thumbnails_files: 0,
-                trash_path: PathBuf::from("~/.local/share/Trash"),
-                trash_bytes: 0,
-                trash_files: 0,
-            },
             arch_packages: ArchPackageReport {
                 installed_count: 0,
                 orphan_packages: Vec::new(),

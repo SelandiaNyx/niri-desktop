@@ -52,9 +52,9 @@ pub(super) const CARDS: &[StaticCardSpec] = &[
         card_id: "storage-cleaner",
         zh: "缩略图缓存与回收站安全清理",
         en: "Thumbnail Cache & Trash Cleaner",
-        sub_zh: "统计并一键清理用户缩略图缓存与回收站占用空间",
-        sub_en: "Inspect and safely clean user thumbnail cache and trash directories",
-        kw: "cache trash thumbnails clean free space 缓存 回收站 缩略图 清理",
+        sub_zh: "检查个人缩略图或回收站，确认后仅删除已核对的项目",
+        sub_en: "Review thumbnails or home trash and confirm the items to delete",
+        kw: "cache trash thumbnails clean review free space 缓存 回收站 缩略图 清理 检查",
     },
     StaticCardSpec {
         tab: StudioTab::StorageServices,

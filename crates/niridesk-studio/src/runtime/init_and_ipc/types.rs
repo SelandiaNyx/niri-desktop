@@ -24,7 +24,7 @@ use niridesk_sys::{
     NetworkStatus, NiriClient, NiriKeybind, NiriOutput, NiriSnapshotManager, NotificationRule,
     PickedColorSwatch, ProcessEntry, ProcessSampler, RemoteSecurityReport,
     ScreenRecorderController, StorageOverview, SystemHealthAuditReport, SystemTelemetrySnapshot,
-    UserCacheInspection, UserDesktopState, WallpaperBackendController, WallpaperLibrarySnapshot,
+    UserDesktopState, WallpaperBackendController, WallpaperLibrarySnapshot,
     WallpaperStateFile, WifiAccessPoint,
 };
 
@@ -59,7 +59,6 @@ pub struct StudioInitialData {
     pub top_cpu_procs: Vec<ProcessEntry>,
     pub cpu_topology: CpuTopologyInfo,
     pub storage_overview: StorageOverview,
-    pub cache_inspection: UserCacheInspection,
     pub arch_packages: ArchPackageReport,
     pub containers_virt: ContainerVirtReport,
     pub notification_rules: Vec<NotificationRule>,
