@@ -5,6 +5,7 @@
 //!   render/refresh/destroy wiring across cohesive leaf modules:
 //!   - `runtime_status`: initial report builders and pure Docker/Podman status & empty-state copy.
 //!   - `container_row`: single container row builder, metadata formatter, action & logs wiring.
+//!   - `scheduling`: explicitly reviewed CPU limits on one running container.
 //!   - `refresh`: weak-ref state/widget bundles, render closure, async probe loop, and hook cleanup.
 //! - **Explicitly does NOT touch**: Daemon Polkit controls (`virt_overview_card.rs`), container
 //!   logs popover internals (`actions_and_logs.rs`), or Waydroid tile rendering (`waydroid_section.rs`).
@@ -12,6 +13,7 @@
 mod container_row;
 mod refresh;
 mod runtime_status;
+mod scheduling;
 #[cfg(test)]
 mod tests;
 

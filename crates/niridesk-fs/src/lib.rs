@@ -11,11 +11,13 @@
 //!   - `io`: Atomic `O_CREAT | O_EXCL | O_NOFOLLOW` + `sync_all` writes and single-open
 //!     `O_NONBLOCK` + `fstat` bounded reads (zero TOCTOU window).
 //!   - `magic`: PNG, JPEG, and WebP leading magic-byte header verification.
+//!   - `cpuset`: read-only populated cgroup2 inheritance checks.
 //! - **Explicitly does NOT touch**: Privilege elevation (`polkit.rs`), Niri IPC, D-Bus, or UI code.
 //! - **Safety & fault-isolation invariants**: Rejects non-regular files and symlinks where
 //!   configured, bounds `getpwuid_r` buffer growth at 1 MiB, and never silently widens file modes.
 
 pub mod cpufreq;
+pub mod cpuset;
 mod identity;
 mod io;
 mod magic;

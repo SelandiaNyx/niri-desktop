@@ -460,5 +460,6 @@ impl Engine for Cli {
     }
 }
 
+mod passive;
 #[cfg(test)]
 mod tests;

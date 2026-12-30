@@ -22,6 +22,8 @@ pub(crate) mod profile;
 mod sync_capture;
 mod trust;
 pub(crate) mod usb;
+// Only the system Docker route has an authenticated helper channel.
+pub(crate) mod container_cpu;
 pub(crate) use config::{
     apply_boot, apply_config, apply_config_checked, apply_live_config, config_helper_available,
     remove_dump, submit_firewall, submit_service,

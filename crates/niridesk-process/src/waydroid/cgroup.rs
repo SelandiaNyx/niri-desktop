@@ -94,6 +94,7 @@ fn scope_from(
     configured: &str,
     effective: &str,
     partition: &str,
+    allows_inheritance: bool,
 ) -> Result<Scope, Error> {
     if partition.trim() != "member" {
         return Err(Error::Controller);
@@ -115,6 +116,7 @@ fn scope_from(
         parent,
         configured,
         effective,
+        allows_inheritance,
     })
 }
 
@@ -180,6 +182,7 @@ impl Group {
             &read(&self.payload, "cpuset.cpus")?,
             &read(&self.payload, "cpuset.cpus.effective")?,
             &read(&self.payload, "cpuset.cpus.partition")?,
+            niridesk_fs::cpuset::allows_populated_reset(&self.payload),
         )
     }
 
@@ -233,8 +236,9 @@ mod tests {
 
     #[test]
     fn missing_controller_partitions_and_clipped_initial_state_are_read_only() {
-        let none = scope_from("0-3\n", "\n", "0-3\n", "member\n").unwrap();
+        let none = scope_from("0-3\n", "\n", "0-3\n", "member\n", false).unwrap();
         assert_eq!(none.configured, None);
+        assert!(!none.allows_inheritance);
         for (parent, current, effective, partition) in [
             ("", "", "", "member"),
             ("0-3", "", "", "member"),
@@ -244,7 +248,7 @@ mod tests {
             ("0-3", "9", "9", "member"),
             ("0-3", "3", "3", ""),
         ] {
-            assert!(scope_from(parent, current, effective, partition).is_err());
+            assert!(scope_from(parent, current, effective, partition, true).is_err());
         }
     }
 }

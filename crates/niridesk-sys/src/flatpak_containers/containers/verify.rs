@@ -34,7 +34,7 @@ pub(super) struct Instance {
     status: String,
     started: Moment,
     finished: Moment,
-    pid: u32,
+    pub(super) pid: u32,
     running: bool,
     paused: bool,
 }

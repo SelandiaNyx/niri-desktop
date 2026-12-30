@@ -306,3 +306,17 @@ fn an_unsupported_record_only_quarantines_its_own_known_id() {
     );
     assert_eq!(verify::inspections(&good, &ids), Err(Issue::Changed));
 }
+
+#[tokio::test]
+async fn scheduling_never_reuses_an_unwitnessed_running_row_or_opens_the_engine() {
+    use super::super::scheduling::{Issue, Review};
+    for runtime in [Runtime::Docker, Runtime::Podman] {
+        let running = selected(runtime, "running").await;
+        assert_eq!(
+            Review::inspect(&running).await.err(),
+            Some(Issue::Unsupported)
+        );
+        let paused = selected(runtime, "paused").await;
+        assert_eq!(Review::inspect(&paused).await.err(), Some(Issue::Denied));
+    }
+}

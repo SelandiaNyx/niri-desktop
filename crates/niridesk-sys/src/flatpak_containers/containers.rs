@@ -1,11 +1,13 @@
 //! Local-only Docker/Podman runtime control. The displayed list is diagnostic.
 //! A separate, opaque selection binds a full ID, verified engine and observed
 //! instance. Every command and log request rechecks that exact selection.
-//! Never launch a service, elevate privileges, or accept CLI arguments from UI.
+//! Only the dedicated run-only CPU panel can request one authenticated
+//! change on a verified system scope. It never reconnects to the engine.
 
 mod lifecycle;
 mod logs;
 mod parse;
+pub mod scheduling;
 mod timestamp;
 mod transport;
 mod verify;
@@ -146,6 +148,7 @@ pub enum LocalRuntime {
 pub struct ContainerTarget {
     source: transport::Source,
     instance: verify::Instance,
+    origin: Option<niridesk_config::container_cpu::Birth>,
 }
 
 impl ContainerTarget {

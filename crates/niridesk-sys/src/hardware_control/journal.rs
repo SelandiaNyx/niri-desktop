@@ -12,6 +12,7 @@ use std::{
 
 #[derive(Clone, Copy)]
 pub(crate) enum Kind {
+    Container,
     Usb,
     Charge,
     Platform,
@@ -50,6 +51,7 @@ impl Session {
         root.child("niridesk".as_ref(), create, true)?
             .child(
                 match self.kind {
+                    Kind::Container => "container-cpu",
                     Kind::Usb => "usb",
                     Kind::Charge => "charge",
                     Kind::Platform => "platform",

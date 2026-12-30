@@ -37,6 +37,8 @@
 
 **受限操作**。同一 Crate 的 `greeter/{mod,pixels,journal}.rs` 与 `admin/greeter.rs` 核对登录背景像素与撤销归属。`firewall/{guard,inventory,request,daemon,runtime,saved,ufw}.rs`、`firewall/saved/xml.rs` 和 `admin/services/firewall.rs` 负责防火墙规则及服务授权前后的核验。`services/container/{inventory,workload}.rs` 及各自子目录判定单元和工作负载，`admin/services/container.rs` 复核。服务共用 `admin/services/{manager,mod}.rs` 的最后检查和单次派发。
 
+`container_cpu/{request,identity,members,group,values,mod,tests}.rs` 负责当前容器身份、进程与线程归属、资源组层级和一个核心或时间限制的读写。`niridesk-fs/src/cpuset.rs` 只读检查在用资源组恢复核心继承的条件。`admin/container_cpu.rs` 只处理系统 Docker 的单次授权。个人容器只可使用原有委托权限。
+
 `boot/{platform,firmware,volume,entries,assets,request,commit}.rs` 交叉核实引导器、分区、启动项和镜像。`admin/boot/command.rs` 仅可通过受信的 `bootctl` 设置已核实的默认项，或在撤销时清除原本不存在的值。`bluez/{document,service,runtime}.rs` 核对蓝牙文件、服务定义及进程身份，与 `niridesk-sys` 的 `system_ops/config_manager/bluez_experimental/{mod,manager}.rs` 协同。
 
 `services/{policy,snapshot,definition,drop_ins,install,request}.rs` 定义服务、软件包和定时任务的检查规则。`admin/services/{mod,manager,process}.rs` 验证 `service-v1` 请求、拒绝近期重复请求，限定查询与操作程序。只执行核实过的系统动作，用户服务不走此入口。
@@ -47,7 +49,7 @@
 
 **`crates/niridesk-process/`** — `src/identity.rs` 验证 procfs 凭据和进程标识并用 pidfd 发送信号，`threads.rs` 检查线程归属、读回掩码与优先级，`priority.rs` 处理有期限的授权请求，`main.rs` 构建 `niridesk-scheduler` 系统助手。该程序无守护进程、无图形依赖，不从用户目录提权。`tests.rs` 只操作临时子进程。
 
-其中 `src/waydroid/` 仅负责当前实例。资源组发现与权限校验见 `cgroup.rs`、`inspect.rs`、`authority.rs`，请求校验与读回见 `wire.rs`、`transaction.rs`。`guest.rs` 与 `guest/{worker,sandbox,channel}.rs` 负责受监督的降权子进程。Studio 的 `domains/app_controls/cpu_editor/waydroid/` 在应用与容器入口共用确认界面。
+其中 `src/waydroid/` 仅负责当前实例。资源组发现与权限校验见 `cgroup.rs`、`inspect.rs`、`authority.rs`。容器能否恢复核心继承由 `niridesk-fs/src/cpuset.rs` 只读判断。`wire.rs` 校验变更与撤销，`transaction.rs` 复核结果。`guest.rs` 与 `guest/{worker,sandbox,channel}.rs` 负责受监督的降权子进程。Studio 的 `domains/app_controls/cpu_editor/waydroid/` 在应用与容器入口共用确认界面。
 
 0. **`crates/niridesk-backdrop/`** — 零 GTK 共享 Cairo / Pango / GdkPixbuf 磨砂背景与排版库（`v0.2.0` 新增）
    - `src/lib.rs`、`src/pango_guard.rs`（可重入、非 LIFO 析构安全 `!Send + !Sync` `PangoCairoGuard` + `ScopedPangoLayout`，根治 `pango 1.59`/Cairo 多线程字体缓存 `SIGSEGV`）、`src/glass.rs`（`draw_contrast_scrim_halo` 等光学几何原语）、`src/wallpaper/{mod,cache,blur_and_convert,tests}.rs`（`BackdropCache`、`BackdropGradientSpec`、`64 MiB`/`64 MP` 解码上限、`Pixbuf::file_info` 预检、非有限缩放夹紧、8-bit 灰度/RGBA 检查转换、3-pass 盒式模糊缓冲守卫、三角 PDF 抖动及无头离屏渲染回归单测）、`src/text_and_badges.rs`（Pango/Cairo `draw_centered_text` 与矢量电池徽章）。
@@ -125,7 +127,7 @@
 | `app_store_and_netsec/` | `catalog_store/` 维护商店，`container_services/{mod,transport,transaction}.rs` 区分系统和个人服务。`firewall_ports/{environment,switch,transaction,ufw}.rs` 负责规则及启停。`polkit/firewall.rs` 只预检两项公开区域查询 | `/proc/net`、系统服务、本地套接字和公开配置 | 不用已安装或开机状态推断实际运行。高风险依赖和无法复核的会话阻止更改 |
 | `app_store_and_netsec/account_greeter/greeter_wallpaper/{source,frame,decoder,review}.rs` | 检查图片、非特权隔离解码、生成预览和确认后提交 | Studio 的 `greeter_decoder.rs` 与 `polkit/greeter.rs`、固定公开背景 | 特权端不接收原图或路径。隔离不可用时不替换文件 |
 | `app_store_and_netsec/repo_upgrade/` | `transaction.rs` 统一探测和错误。`install.rs` 核对仓库、版本、依赖和归档。`removal/` 核对应用归属、替代包和依赖。`cache.rs` 校验缓存目录与候选文件。`upgrade.rs` 和 `upgrade/tests.rs` 复核唯一根卷及快照回执 | `pacman`、`paccache`、`snapper` | 普通安装不触发全系统更新。卸载不用递归参数。所选快照无法验证时停止升级 |
-| `flatpak_containers/` | `flatpak/{transport,parse,keyfile,store,ops}` 管理安装项和用户权限。`containers/{transport,lifecycle}` 连接本机引擎并校验实例。`waydroid/{desktop,session}` 区分已导出的启动器和已运行会话 | Flatpak 安装位置与提交、本地容器引擎、安卓双总线 | 三者独立刷新。执行前核验已审阅的具体实例，查询失败不报告为空 |
+| `flatpak_containers/` | `flatpak/{transport,parse,keyfile,store,ops}` 管理安装项和用户权限。`containers/{transport,lifecycle}` 核对本机引擎。`containers/transport/passive.rs` 与 `containers/scheduling/{mod,apply}.rs` 审阅和撤销本次运行的限制，系统授权经 `polkit/container_cpu.rs`。`waydroid/{desktop,session}` 区分已导出的启动器和已运行会话 | Flatpak 安装位置与提交、本地容器引擎、安卓双总线 | 三者独立刷新。调度时不重新连接引擎 |
 | `device_tree/` (**8 子模块**：`mod.rs`、`pcie.rs`、`usb.rs`、`sanitize_hw.rs`、`redact.rs`、`report.rs`、`launch_profiles.rs`、`tests.rs`) | 零子进程 PCIe/IOMMU 与 USB 硬件设备树拓扑引擎（`/sys/bus/{pci,usb}/devices` + 有界 `/usr/share/hwdata/{pci,usb}.ids` 解析，0 `lspci`/`lsusb`）、零 PII 脱敏 Markdown 系统诊断报告生成器 (`generate_sanitized_diagnostic_report`) 与单应用启动配方类型及兼容接口 (`app_launch_profiles.json`：`gamemode`/`mangohud`/`force_wayland`/`custom_env`) | `/sys/bus/{pci,usb}/devices/*`、`/usr/share/hwdata/{pci,usb}.ids`、`$XDG_STATE_HOME/niridesk/app_launch_profiles.json` | 绝不调用 `lspci`/`lsusb`/`pkexec`；绝不读取硬件序列号或 `machine-id`；严格过滤 `LD_*`/`PATH`/`BASH_ENV` 与换行/NUL。读写委托给 `app_preferences/` |
 | `arch_mirrors_bundle/{mirrorlist,speedtest,user_env_dropin}.rs`、`user_env_dropin/profile.rs` | 核对生效镜像条目，按需测试本页仓库。用户会话变量独立保存和撤销 | `/etc/pacman.d/mirrorlist`、`$XDG_CONFIG_HOME/environment.d/61-niridesk-user-env.conf` | 镜像写回由管理助手核对主文件与列表。用户环境变量不覆盖代理 |
 | `arch_mirrors_bundle/{bundle_export.rs,profile/,bundle_import/,tests/}` | `archive` 和 `tar_guard` 检查包，`profile/{preferences,colors,kdl/}` 提取可迁移字段。`location` 固定来源和目标，`prepare`、`staged_apply`、`transaction` 负责预览、单项提交与撤销 | `niridesk-bundle.json`、`profiles/*.json` | 不把包内路径用作写入目的地。旧版只提取可验证字段，详见[跨机迁移](ARCHITECTURE.md#36-跨机迁移) |
@@ -256,7 +258,7 @@
      - `disks_mounts/smart_fstab_card.rs` 组织只读检查，子目录的 `fstab_view.rs` 解释挂载差异，`drive_view.rs` 确认单盘读取并独立显示结果。
      - `packages_security/` 管理精选软件、仓库、已安装软件、自启、防火墙和容器。`package_actions/` 共用确认、授权与反馈。`catalog_sync.rs` 在变更后刷新各视图，`app_controls/pagination.rs` 控制大列表开销。 `coordinator/hooks_and_toasts.rs` 延迟显示进度，在确认界面打开前撤除。
      - `installed_autostart/` 提供来源核对与自启撤销。`repo_upgrade/` 负责可用更新、升级确认和本地优先搜索。`deprecated_migration/` 先让用户选择可联网检查的外部包，再分开确认安装替代包和移除旧包。`aur_onboarding/` 在安装助手前显示构建文件。
-     - `flatpak_sandbox/` 逐项审阅安装与静态权限。`firewall_ports/changes/` 负责确认、异步执行和撤销。`containers/virt_overview_card/` 审阅系统服务和开机策略，`containers/live_containers_card/` 管理本机引擎，`actions_and_logs/logs.rs` 只读日志，`waydroid_section/{grid,icon,launch}.rs` 与应用面板共享安卓启动核验。`firmware_trust_ui/` 管理固件查询与目录刷新。`passkey_vault/vault_card/inspection.rs` 和 `appearance/users_biometrics_ui/fprintd_section.rs` 共用设备查询，结果只影响各自的摘要。
+     - `flatpak_sandbox/` 逐项审阅安装与静态权限。`firewall_ports/changes/` 负责确认、异步执行和撤销。`containers/virt_overview_card/` 审阅系统服务和开机策略，`containers/live_containers_card/` 管理本机引擎，卡内 `scheduling/{mod,editor,copy,tests}.rs` 审阅本次运行的核心与配额。`actions_and_logs/logs.rs` 只读日志，`waydroid_section/{grid,icon,launch}.rs` 与应用面板共享安卓启动核验。`firmware_trust_ui/` 管理固件查询与目录刷新。`passkey_vault/vault_card/inspection.rs` 和 `appearance/users_biometrics_ui/fprintd_section.rs` 共用设备查询，结果只影响各自的摘要。
      - `domains/pam_evidence.rs` 为账户页与 `security_card/pam_details.rs` 提供统一说明。安全页显示登录密钥环状态，不改变认证链。
      - `app_index/{images,sandboxes,matching,exec_parsing}.rs` 为进程树匹配图标和名称。`window/window_build/help_overlay/` 在受影响的 Wayland 版本内显示本窗提示。
      - `notifications_keybinds/{mod,notif_rules/,keybinds_matrix/,window_rules_ui/}.rs` (**Domain 9，3 分段子标签工作区**)：通知规则与历史 (`notif_rules/{mod,helpers,rules_card,rules_list/{mod,add_form,row_actions,sanitize,session,session/tests,tests},history_card/{mod,history_view,sanitize,test_form,tests},tests}.rs`)、快捷键矩阵与单条审阅 (`keybinds_matrix/{mod,matrix_render,card/{mod,copy,form,review,tests}}.rs`，命令默认隐藏，搜索索引不含参数)，以及 `window_rules_ui/{mod,templates_helpers,composer_ui/{mod,form_rows,sliders_actions,weak_handles,wiring,tests},rules_list/{mod,weak_editor,row_build,actions,tests},save_and_live/{mod,sanitize,save_form,review,save_handler,save_handler/{wiring,tests},live_windows,tests},tests}.rs`（默认展开的可视化构建器 [全 `WeakRuleEditorHandles` 破环、Bidi 显示清洗与非有限比例夹紧] + **4 条一键窗口规则模板** + **运行中 Niri 窗口一键取样器 `niri-live-windows`**）。
@@ -382,6 +384,7 @@
 | `niridesk-rgb` 与可选设备权限 | `crates/niridesk-rgb` 和显示与输入设备页 | 设备或权限缺失时保留预览 | 不影响桌面、显示或登录 | 权限不足时跳过硬件控制，Studio 不安装或重载设备规则 |
 | 服务自启撤销记录 | `systemd_ctrl::journal` | 对应范围的撤销不可用 | **否**，不会执行记录中的任意指令。用户与系统分文件，不保存服务定义或环境内容 | [服务事务](ARCHITECTURE.md#13-服务和定时任务) |
 | 安卓容器和应用核心 | `waydroid_cpu` 与调度助手 | 身份、权限、内核支持或状态不足时保持只读 | **否**，容器操作会影响容器内全部服务和应用，单应用操作限当前已识别的线程 | [运行期限制](ARCHITECTURE.md#12-安卓容器和应用核心) |
+| 本机容器运行期调度 | `container_cpu`、`$XDG_RUNTIME_DIR/niridesk/container-cpu/` 与系统助手的 `/run/niridesk-config/container-cpu/` | 控制器或权限不符则只读。撤销须核对写后状态 | **否**，只改当前容器叶节点的 `cpu.max` 或 `cpuset.cpus`，不改父层、其他容器和引擎设置 | [本机容器范围](ARCHITECTURE.md#14-应用网络和容器的操作范围) |
 | `~/.config/MangoHud/MangoHud.conf` | `system_ops::gaming_and_affinity` | 仅游戏内 MangoHud HUD 样式恢复默认 | **否**（无 `mangohud` 时仅提示未安装，零影响其他性能设置） | Studio Domain 6 一键切换 4 档预设或删改单文件 |
 | 本机快照与显示历史 | `niri::{kdl_snapshot,display}` | 版本或目录不匹配时拒绝相应恢复 | **否**。不把历史内容当作命令或加载路径 | 重新审阅当前文件或重新检测屏幕 |
 | 桌面设置服务 | Studio 的 `desktop_settings` | 缺少会话、字段或持久后端时对应操作不可用 | **否**。本地设置和独立文件仍可操作 | 检查当前会话后重新读取 |

@@ -23,22 +23,22 @@ pub use common::{
     DetachedLaunchSpec, sanitize_terminal_text, validate_android_package_name,
     validate_container_id_or_name, validate_flatpak_app_id,
 };
+pub use containers::scheduling as container_cpu;
 pub use containers::{
     ContainerAction, ContainerInventory, ContainerIssue, ContainerRuntime, ContainerState,
     ContainerTarget, LiveContainerInfo, LiveContainersReport, LocalRuntime, control_container,
-    parse_docker_ps_json_lines, parse_podman_ps_json, probe_container_inventory, probe_live_containers,
-    read_container_logs, sanitize_container_logs,
+    parse_docker_ps_json_lines, parse_podman_ps_json, probe_container_inventory,
+    probe_live_containers, read_container_logs, sanitize_container_logs,
 };
 pub use flatpak::{
     FlatpakAction, FlatpakAppInfo, FlatpakAppsReport, FlatpakError, FlatpakOutcome,
-    FlatpakPermission, FlatpakPermissions, FlatpakReview, FlatpakScope,
-    apply_flatpak_action, build_flatpak_launch_spec, build_flatpak_override_args,
-    parse_flatpak_list_output, parse_flatpak_permissions, probe_flatpak_apps,
-    probe_flatpak_permissions, update_all_flatpaks,
+    FlatpakPermission, FlatpakPermissions, FlatpakReview, FlatpakScope, apply_flatpak_action,
+    build_flatpak_launch_spec, build_flatpak_override_args, parse_flatpak_list_output,
+    parse_flatpak_permissions, probe_flatpak_apps, probe_flatpak_permissions, update_all_flatpaks,
 };
 pub use waydroid::{
     WaydroidAppInfo, WaydroidAppsReport, WaydroidLaunch, WaydroidLaunchError, WaydroidMode,
-    WaydroidSessionStatus, build_waydroid_launch_spec,
-    default_waydroid_icons_dir, launch_waydroid_app, parse_waydroid_app_list_output,
-    parse_waydroid_status_output, probe_waydroid_apps, probe_waydroid_session_status,
+    WaydroidSessionStatus, build_waydroid_launch_spec, default_waydroid_icons_dir,
+    launch_waydroid_app, parse_waydroid_app_list_output, parse_waydroid_status_output,
+    probe_waydroid_apps, probe_waydroid_session_status,
 };

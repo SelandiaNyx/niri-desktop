@@ -10,6 +10,7 @@ pub(super) fn sample(app: bool) -> Snapshot {
         parent: Mask::parse("0-3,8-9").unwrap(),
         configured: None,
         effective: Mask::parse("0-3,8-9").unwrap(),
+        allows_inheritance: true,
     };
     let mut s = Snapshot {
         target: Target::Container,
@@ -84,6 +85,46 @@ fn container_distinguishes_inherit_from_explicit_all_and_can_undo_both() {
     let reset = pin.after().change(None).unwrap();
     assert_eq!(reset.after(), &s);
     assert_eq!(s.undo(&reset.undo_record()).unwrap().after(), pin.after());
+}
+
+#[test]
+fn protected_inheritance_rejects_both_directions_even_for_an_older_client_or_receipt() {
+    let inherited = sample(false);
+    let explicit = inherited.change(Some(inherited.allowed())).unwrap();
+    let reset = explicit.after().change(None).unwrap();
+    for (requested, inverse) in [(&explicit, &reset), (&reset, &explicit)] {
+        let mut now = requested.before().clone();
+        now.scope.allows_inheritance = false;
+        assert!(!now.can_reset());
+        let ids = now.inherited().then_some(now.allowed());
+        assert_eq!(now.change(ids).unwrap_err(), Error::Inheritance);
+        assert_eq!(
+            now.undo(&inverse.undo_record()).unwrap_err(),
+            Error::Inheritance
+        );
+        let mut args = requested.helper_args();
+        args[1] = "10".into();
+        let request = Request::decode(&args, 11).unwrap();
+        assert_eq!(request.plan(&now).unwrap_err(), Error::Inheritance);
+    }
+}
+
+#[test]
+fn explicit_lists_and_app_resets_still_round_trip_when_cgroup_reset_is_unavailable() {
+    let base = sample(false);
+    let mut explicit = base.change(Some(&[0, 1])).unwrap().after;
+    explicit.scope.allows_inheritance = false;
+    let other = explicit.change(Some(&[1])).unwrap();
+    assert_eq!(
+        other.after().undo(&other.undo_record()).unwrap().after(),
+        &explicit
+    );
+    let mut app = sample(true);
+    app.scope.allows_inheritance = false;
+    assert!(app.can_reset());
+    let all = app.change(None).unwrap();
+    assert_eq!(all.after().selected(), app.allowed());
+    assert_eq!(all.after().undo(&all.undo_record()).unwrap().after(), &app);
 }
 
 #[test]
@@ -192,9 +233,9 @@ fn scheduler_error_codes_are_bounded_and_purpose_specific() {
     for code in 0..=255 {
         if let Some(e) = Error::from_code(code) {
             assert_eq!(i32::from(e.code()), code);
-            assert!((20..=32).contains(&code));
+            assert!((20..=33).contains(&code));
         } else {
-            assert!(!(20..=32).contains(&code));
+            assert!(!(20..=33).contains(&code));
         }
     }
 }

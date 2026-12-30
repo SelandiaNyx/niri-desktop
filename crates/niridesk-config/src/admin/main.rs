@@ -18,6 +18,8 @@ mod services;
 #[cfg(test)]
 mod tests;
 mod usb;
+// This handler has no configuration-file target or engine command.
+mod container_cpu;
 
 use std::io;
 use std::process::ExitCode;
@@ -44,6 +46,16 @@ fn run(args: &[String]) -> io::Result<()> {
         .is_some_and(|v| v == niridesk_config::boot::VERSION)
     {
         return boot::apply(args, actor);
+    }
+    if args
+        .first()
+        .is_some_and(|v| v == niridesk_config::container_cpu::VERSION)
+    {
+        let request = niridesk_config::container_cpu::Request::parse(args)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let body =
+            channel::receive_parts(request.operation, niridesk_config::container_cpu::LIMIT)?;
+        return channel::confirm(&container_cpu::execute(&request, actor, body)?);
     }
     if args
         .first()
@@ -143,6 +155,7 @@ fn main() -> ExitCode {
             && niridesk_config::firewall::Request::parse(&[]).is_none()
             && niridesk_config::bluez::inspect("[General]\nExperimental=1").is_err()
             && niridesk_config::boot::Request::parse(&[]).is_none()
+            && niridesk_config::container_cpu::Request::parse(&[]).is_none()
             && caller("0").is_none()
             && niridesk_config::SystemTarget::from_id("etc.zram").is_none()
             && niridesk_config::zram::validate_dropin("set!unsafe = command").is_err()

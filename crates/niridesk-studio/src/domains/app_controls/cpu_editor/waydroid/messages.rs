@@ -165,6 +165,11 @@ pub(super) fn issue(loc: UiLocale, err: Error) -> &'static str {
                 "当前已使用这些设置。",
                 "These settings are already active.",
             ),
+            Reason::Inheritance => tr(
+                loc,
+                "无法确认能恢复上级设置，已保留容器当前的核心范围。单个应用仍可单独设置。",
+                "Restoring inherited settings may fail. The container will keep its current CPUs. You can still adjust individual apps.",
+            ),
         },
     }
 }

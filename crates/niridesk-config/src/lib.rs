@@ -33,4 +33,6 @@ mod target;
 mod unit_paths;
 pub mod usb;
 pub mod zram;
+// Run-only process controls never enter the editable SystemTarget list.
+pub mod container_cpu;
 pub use target::{SYSTEM_TARGETS, SystemTarget};

@@ -5,6 +5,11 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Container scheduling
+
+- Review and reduce a running local container's CPU range or time quota. Undo checks the same instance, its parent limits and the value written.
+- Refuse whole-group CPU changes that could leave a running Android or local container unable to return to its inherited CPU set. Per-app Android scheduling remains independent.
+
 ### Storage inspection
 
 - Check mount sources, subvolumes, selected flags and swap priorities without displaying credentials or opening remote paths. Distinguish an unavailable table from an inactive entry.

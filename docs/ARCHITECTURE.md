@@ -180,6 +180,7 @@ Stage 直接使用协议与文件库。Wayland 的剪贴板和空闲工作线程
 
 - Studio 先以普通用户读取运行态候选。每次应用和撤销均须另行确认并经 Polkit 启动系统安装的调度助手。助手核对调用用户、[Waydroid 根文件系统和会话挂载](https://github.com/waydroid/waydroid/blob/main/tools/helpers/lxc.py)、命名空间及运行实例。应用还要求 Android 主用户的独立应用身份、包登记与进程名一致。线程变化、共享身份、旧内核缺少线程句柄，均拒绝执行。
 - 容器操作仅修改已固定的 [cgroup v2 负载组](https://docs.kernel.org/admin-guide/cgroup-v2.html#cpuset-cpus) 的 `cpuset.cpus`，同时核对实际可用范围。撤销恢复该组原值，无法保证恢复各应用先前的单独选择。无需重启服务，不更改 LXC 文件。
+- 容器与[本机容器](#14-应用网络和容器的操作范围)共用核心继承检查。若无法确认能清空在用组的核心列表，已跟随上级的容器保持只读，已指定核心的容器仍可切换列表并撤销。调度助手也独立检查旧客户端请求和撤销记录。单应用的“全部可用核心”只修改线程范围，不会清空容器的列表。
 - 应用操作仅限已识别线程。助手将后续子进程放入目标 [PID 命名空间](https://man7.org/linux/man-pages/man7/pid_namespaces.7.html)，保留宿主挂载视图。子进程降至应用身份、清空组和能力、禁止获得新权限后执行同一程序。父进程确认 [pidfd](https://man7.org/linux/man-pages/man2/pidfd_open.2.html) 后才交付计划，子进程校验 [套接字对端](https://man7.org/linux/man-pages/man7/unix.7.html) 和期限。无外部命令或来宾程序参与。内核按数字线程号设置掩码，复核与写入之间仍存在短暂竞态。失败时仅尝试恢复身份和状态仍吻合的线程，并报告未能确认的结果。
 - 以目标分开的私有记录只对预期状态仍存在的同一次运行有效。容器重建、线程更替、外部修改或可用核心变化均需重新检查。
 
@@ -198,6 +199,10 @@ Stage 直接使用协议与文件库。Wayland 的剪贴板和空闲工作线程
 - **显示与执行分开核对**。任务树用后台读取的唯一可执行映像、Flatpak 作用域或安卓容器中的原始包名定位图标。参数中的名称不能代替进程身份。显示结果不能授权终止、调度或启动。
 - **应用目录**。安卓卡片从共享目录筛选桌面启动器，保留包名大小写。启动器和 Studio 先核对双总线所有者与当前会话，再显示启动、解冻或已运行的影响。用户确认后，再次核对会话和启动文件，有变化就取消。跳过自定义环境和游戏包装。普通自定义脚本不做内容推断。上游[安卓应用管理器](https://github.com/waydroid/waydroid/blob/main/tools/actions/app_manager.py)列举应用时可能唤醒容器，因此目录刷新不调用它。
 - **本机容器**。普通同步只清除过期控件和刷新安卓的只读视图。用户明确查询才连接本机引擎。Docker 仅接受已核实的本机套接字，Podman 禁止远程模式。控制和日志绑定引擎、完整标识、创建与启动时间。回读失败不自动重发。启动容器引擎可能随[套接字访问](https://github.com/moby/moby/blob/master/contrib/init/systemd/docker.socket)发生。
+- **单个容器的处理器限制**。在运行行点“调度”查看本次运行。只允许缩小有效核心集合或降低普通任务的累计时间配额。直接写入 [cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html) 的单个叶节点，保留原周期。撤销可还原空的继承设置和原来的不限额。检查、验证与撤销均不连接引擎，不修改 [Docker 保存的配置](https://github.com/moby/moby/blob/master/daemon/update.go) 或 [Podman 的更新设置](https://docs.podman.io/en/latest/markdown/podman-update.1.html)。容器管理器可以重设限制，Studio 不在重启和重建时重放。
+- **身份和授权**。清单采集前记录时间界限，逐行绑定完整标识、引擎来源、启动时钟和内核进程标识。系统 Docker 走一次性 Polkit，助手独立验证调用者的本机套接字组权限、监护程序映像、私有进程命名空间和任务归属。个人 Docker、Podman 仅以当前用户操作已委托的标准范围。自定义路径、嵌套组、混住任务、冻结或无法核对的上级限制均保持只读。已有线程单独绑核时保留绑定，配额能独立验证才开放。
+- **运行期撤销**。写前保存原值。提交前和读回时比对完整进程、线程、控制文件、同一启动和逐层限制。旧确认遇到任务变动即过期。重新审阅撤销允许同一容器内的正常任务进出，仍需原启动、原叶节点、未变的上级和对应写后值。每个容器保留上一次记录。内核控制文件没有条件写入接口，最后一次校验与写入之间仍可能发生外部改动。遇到不一致不重试，也不盲目覆盖第三方设置。
+- **继承式核心设置**。上游 [6.18](https://github.com/torvalds/linux/blob/v6.18/kernel/cgroup/cpuset.c#L620-L632) 和 [6.19](https://github.com/torvalds/linux/blob/v6.19/kernel/cgroup/cpuset.c#L641-L652) 拒绝清空有任务的核心列表。[7.0](https://github.com/torvalds/linux/blob/v7.0/kernel/cgroup/cpuset.c#L662-L696) 的第二版控制器取消了这项限制。内核没有公布相应能力位。只读核实实际挂载、普通分区和独占状态后，仍以上游正式版 7.0 为保守下界。定制内核可能回移或撤回改动，必须复核实际写后值。不能确认时保留继承，不试写、不挪动任务。显式列表间调整与时间配额独立判断。
 - **Flatpak**。按安装位置、完整引用和提交核对操作。展示静态权限和个人覆盖。权限编辑只修改选定字段，保留未知字段和[文件系统重置规则](https://github.com/flatpak/flatpak/blob/main/common/flatpak-context.c)。读回不符时仅回退仍与本次写入相符的内容。覆盖按应用标识共享，更新和移除独立确认，移除不请求删除应用数据。
 - **防火墙**。分开管理开机启动、当前保护和端口规则。[firewalld](https://firewalld.org/documentation/man-pages/firewall-cmd.html) 只处理可确认的默认区域。[UFW](https://man.archlinux.org/man/ufw.8.en) 按规则内容删除。授权期间仍存在外部并发窗口，结果未知时先刷新。具体限制见[防火墙与容器服务](#34-防火墙与容器服务)。
 - **会话变量**。代理与用户环境变量各有独立目录身份、文件前后内容和最近一次变更记录。保留注释与非本域变量，拒绝在两份文件之间替换目标。设置由[用户服务管理器](https://www.freedesktop.org/software/systemd/man/latest/environment.d.html)读取，当前运行的应用不随文件即时更新。 代理预览只列出受管键的增、改、删和凭据风险。保留未编辑变量的大小写和原文，避免无意增加 [curl 区分大小写的代理变量](https://everything.curl.dev/usingcurl/proxies/env.html)。

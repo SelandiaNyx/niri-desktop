@@ -56,6 +56,7 @@ async fn candidates(engine: &impl Engine) -> Result<Found, Issue> {
         match inspected.remove(&row.id) {
             Some(Ok(instance)) if instance.matches(row) => found.targets.push(ContainerTarget {
                 source: engine.source().clone(),
+                origin: None,
                 instance,
             }),
             Some(Err(reason)) => found.warning = Some(reason),
@@ -68,7 +69,16 @@ async fn candidates(engine: &impl Engine) -> Result<Found, Issue> {
 async fn inventory(runtime: Runtime) -> Result<Found, Issue> {
     tokio::time::timeout(PROBE_TIMEOUT, async {
         let cli = Cli::open(runtime).await?;
-        candidates(&cli).await
+        let start = niridesk_config::container_cpu::InventoryStart::now();
+        let mut found = candidates(&cli).await?;
+        // A missing kernel witness disables scheduling only. Lifecycle and
+        // logs have their own engine-side verification and stay independent.
+        for target in &mut found.targets {
+            if target.permits(Action::Stop) {
+                target.origin = start.capture(target.instance.pid);
+            }
+        }
+        Ok(found)
     })
     .await
     .map_err(|_| Issue::TimedOut)?

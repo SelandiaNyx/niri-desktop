@@ -77,6 +77,15 @@ fn installed_helper() -> Result<&'static str, Error> {
 /// mask visible and disables changes, while an absent guest needs no UI setup.
 pub fn inspect(target: &Target) -> Result<View, Error> {
     let current = probe(target, command_in_path("waydroid"))?;
+    // Leave the inherited range visible without staging history or offering
+    // a write that this kernel might accept only in the forward direction.
+    if current.inherited() && !current.can_reset() {
+        return Ok(View {
+            current,
+            undo: None,
+            blocked: Some(Error::Control(Reason::Inheritance)),
+        });
+    }
     let info = installed_helper().and_then(|_| history::lookup(&current));
     let (undo, blocked) = match info {
         Ok(undo) => (undo, None),

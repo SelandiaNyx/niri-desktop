@@ -104,6 +104,12 @@ impl Snapshot {
         if *self == next {
             return Err(Error::Unchanged);
         }
+        // Shared by previews, undo records and the helper's own fresh scan.
+        // Some kernels accept empty -> explicit but reject the inverse
+        // while tasks remain. Never start a change we cannot reverse.
+        if !self.can_reset() && (self.inherited() || next.inherited()) {
+            return Err(Error::Inheritance);
+        }
         self.check_size()?;
         next.check_size()?;
         Ok(Change {

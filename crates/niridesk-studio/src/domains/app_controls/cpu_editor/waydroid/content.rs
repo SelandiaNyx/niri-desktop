@@ -121,6 +121,16 @@ impl Sheet {
             },
             false,
         );
+        if !current.can_reset() {
+            // The payload already has an explicit list. Switching to a
+            // different list remains reversible without clearing the mask.
+            reset.set_sensitive(false);
+            body.append(&caption(tr(
+                loc,
+                "当前系统无法确认能恢复上级设置。仍可更改指定的核心并撤销。",
+                "Restoring inherited settings may fail. You can still change the selected CPUs and undo that change.",
+            )));
+        }
         let save = gtk4::Button::with_label(tr(loc, "应用", "Apply"));
         save.add_css_class("nd-action-primary");
         set_pointer(&save);

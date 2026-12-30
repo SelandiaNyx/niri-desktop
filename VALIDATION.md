@@ -74,6 +74,8 @@ Shell 守护进程的独立集成测试用 `gtk4-broadwayd` 建立本地 Unix �
 
 安卓调度的隔离回归可用 `cargo test --offline -p niridesk-process -p niridesk-sys -p niridesk-studio waydroid`。验证同名宿主进程、共享应用身份、成员重用、热插拔、授权过期、计划截断、普通子进程超时回收和部分失败恢复。真实授权验收需在可丢弃的标准 Waydroid 会话分别核对应用线程、容器继承范围、取消、撤销及重启失效。不可把后者计入模拟测试。
 
+在可丢弃来宾中，以独立测试组核对内核能否清空仍有任务的核心列表。无法清空时，旧客户端绕过界面也不得改变容器继承状态。分别核对指定列表之间的切换与撤销、单应用选择全部允许核心及撤销，确认监控组和上级范围未变。合成安卓负载只验证内核和授权路径，需与真实安卓会话分开报告。
+
 ### 单应用控制
 
 - `cargo test -p niridesk-sys --offline --lib -- app_preferences apps_and_store::instances desktop_launch apps_and_store::tests::launch_spec flatpak_containers` 覆盖文件冲突、原始字节保留、假窗口与消息丢失、字面参数、核心裁剪和子进程回收。只对测试启动的进程执行调度操作。
@@ -86,6 +88,8 @@ Shell 守护进程的独立集成测试用 `gtk4-broadwayd` 建立本地 Unix �
 运行 `cargo test --locked --offline -p niridesk-sys -p niridesk-studio --lib -- systemd_ctrl:: hardware_control::maintenance:: zram_maint:: timers_smart::tests::timers:: systemd_journal:: removal::desktop:: systemd_units:: timers_panel:: journal_logs::`。使用模拟管理器和私有目录覆盖范围切换、别名与运行身份变化、补充配置权限、触发目标、自启链接、取消和跨窗口撤销冲突。图形回归还要实际映射服务与日志页面，验证关闭或改筛选后旧结果不会回流。
 - `cargo test --locked --offline -p niridesk-config -- services::` 检查助手请求、单元和链接校验、过期、重复提交和执行后的未知结果。验证跨授权期间的软件包、启动器、服务和定时任务替换，必须拒绝旧确认，不能更改原撤销记录。
 - 隔离虚拟机用独立的系统和用户管理器验证容器服务。已覆盖 Docker、Podman 套接字、Waydroid 和 libvirt 的合成单元、开机设置与恢复、关联套接字阻止停机以及授权期间出现负载。模拟接口不能证明真实容器可用，验收时不要启停宿主的工作负载。
+- 容器调度分别运行 `cargo test --offline --locked -p niridesk-config container_cpu`、`cargo test --offline --locked -p niridesk-sys scheduling` 和独立显示会话下的 `cargo test --offline --locked -p niridesk-studio live_containers_card::scheduling`。隔离来宾用真实 cgroup v2、进程命名空间和 Polkit 配合合成引擎与监护程序，验证单叶写入、继承与周期恢复、授权取消、页面离开、混住、同名跨引擎、错误标识、进程与线程进出、外部变更和重建后的撤销拒绝。检查其他容器、父层和引擎调用次数。真实 Docker、Podman 与交互式授权仍需可丢弃系统单独验收。
+- 用 `cargo test --offline --locked -p niridesk-fs cpuset` 检查继承判定。在可丢弃来宾的专用测试组单独验证内核能否恢复空掩码，并与产品只读判定核对。拒绝清空时原本继承的组须维持继承，另测已配置列表和配额仍能独立调整和撤销。
 
 隔离集成使用无网络、无宿主磁盘映射的临时虚拟机。系统和普通用户各启动独立管理器与总线，使用同名测试服务和定时器。仅授权测试用户和测试动作。验证启停、开机链接与撤销、一次性任务完成后立即回收、条件未满足、恢复运行和在授权窗口更换补充文件。核对两边进程、文件时间和链接，要求旧请求失效且无额外执行。维护测试只用临时软件包数据库和无害服务，不在宿主机触发回收或整理。交互式授权取消及真实发行版的配套单元仍需单独验收。
 

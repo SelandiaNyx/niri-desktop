@@ -132,6 +132,9 @@ pub(super) fn build_container_row(
         wire_container_action_button(&button, cont, target, action, ctx);
         row.append(&button);
     }
+    if target.permits(ContainerAction::Stop) {
+        row.append(&super::scheduling::button(cont, target, ctx));
+    }
     row.append(&build_logs_menu_button(cont, target, ctx));
     row
 }

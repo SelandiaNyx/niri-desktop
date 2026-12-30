@@ -73,6 +73,9 @@ struct Scope {
     parent: Mask,
     configured: Option<Mask>,
     effective: Mask,
+    // Derived from the pinned cgroup independently by Studio and the
+    // scheduler. Never trust a client argument about kernel behavior.
+    allows_inheritance: bool,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -112,6 +115,12 @@ impl Snapshot {
 
     pub fn inherited(&self) -> bool {
         self.tasks.is_empty() && self.scope.configured.is_none()
+    }
+
+    /// An app resets to the current allowed CPUs via sched_setaffinity.
+    /// A whole payload instead needs to clear a populated cpuset.cpus.
+    pub fn can_reset(&self) -> bool {
+        !self.tasks.is_empty() || self.scope.allows_inheritance
     }
 
     pub fn thread_count(&self) -> usize {
@@ -167,6 +176,8 @@ pub enum Error {
     Denied,
     #[error("settings are already in effect")]
     Unchanged,
+    #[error("restoring CPU inheritance on this live payload is not verified")]
+    Inheritance,
 }
 
 impl Error {
@@ -190,6 +201,7 @@ impl Error {
             Incomplete,
             Denied,
             Unchanged,
+            Inheritance,
         ]
         .into_iter()
         .find(|err| i32::from(err.code()) == code)
