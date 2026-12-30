@@ -4,11 +4,10 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::{ffi::OsStr, io, os::fd::AsRawFd, time::Duration};
+use std::{ffi::OsStr, io, time::Duration};
 
 use crate::app_store_and_netsec::validate_arch_package_name;
 use crate::cmd_env::resolve_polkit_target;
-use crate::fs_safe::{effective_uid, transaction::Directory};
 use crate::polkit::{SANITIZED_PKEXEC_PATH, local_group};
 use crate::system_ops::{TempStageDir, create_unique_stage_dir};
 
@@ -63,56 +62,20 @@ fn parse_check(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> Option<Vec<St
     Some(updates)
 }
 
-/// A changed path must not cause cleanup to remove someone else's directory.
-struct Stage {
-    path: TempStageDir,
-    directory: Directory,
-}
-
-impl Stage {
-    fn new() -> io::Result<Self> {
-        let mut path = create_unique_stage_dir("checkupdates")?;
-        let directory = Directory::open(&path.0, effective_uid()).inspect_err(|_| {
-            // No verified object to clean up. An empty path cannot name a file.
-            path.0.clear();
-        })?;
-        Ok(Self { path, directory })
-    }
-}
-
-impl Drop for Stage {
-    fn drop(&mut self) {
-        if self.directory.verify().is_err() {
-            self.path.0.clear();
-        }
-    }
-}
-
-fn prepare(helper: &OsStr, directory: &Directory) -> io::Result<tokio::process::Command> {
-    directory.require_absent(OsStr::new("db"))?;
-    let fd = directory.duplicate_private_for_child()?;
-    // Some versions of checkupdates expand CHECKUPDATES_DB unquoted on exit.
-    // GNU mkdir -p can change its own cwd while traversing /proc/self/cwd.
-    // An inherited descriptor stays fixed through mkdir, fakeroot and pacman,
-    // and never puts XDG whitespace/globs or a reusable parent PID in the path.
-    let root = format!("/proc/self/fd/{}", fd.as_raw_fd());
+fn prepare(helper: &OsStr, stage: &TempStageDir) -> io::Result<tokio::process::Command> {
+    stage.directory().require_absent(OsStr::new("db"))?;
     let mut cmd = tokio::process::Command::new(helper);
+    // Some versions expand CHECKUPDATES_DB unquoted on exit. GNU mkdir -p
+    // can change its cwd. Keep the inherited descriptor stable across mkdir,
+    // fakeroot and pacman instead of putting the XDG path in this variable.
+    let root = stage.bind(cmd.as_std_mut())?;
     cmd.env_clear()
         .env("PATH", SANITIZED_PKEXEC_PATH)
         .env("LC_ALL", "C")
         .env("HOME", &root)
         .env("TMPDIR", &root)
-        .env("CHECKUPDATES_DB", format!("{root}/db"))
-        .current_dir(&root)
+        .env("CHECKUPDATES_DB", root.join("db"))
         .kill_on_drop(true);
-    // SAFETY: The child owns its copy of an already occupied descriptor,
-    // reserved before Rust creates its exec-error pipe. Only async-signal-safe
-    // fcntl runs here, without allocations, locks or parent-side flag changes.
-    unsafe {
-        cmd.pre_exec(move || {
-            rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::empty()).map_err(io::Error::from)
-        });
-    }
     Ok(cmd)
 }
 
@@ -127,15 +90,15 @@ pub(crate) async fn check_updates(requested: bool) -> (RepositoryUpdateStatus, V
     if resolve_polkit_target("fakeroot").is_none() {
         return (Status::FakerootMissing, vec![]);
     }
-    let Ok(stage) = Stage::new() else {
+    let Ok(stage) = create_unique_stage_dir("checkupdates") else {
         return (Status::Failed, vec![]);
     };
-    let Ok(mut cmd) = prepare(helper.as_ref(), &stage.directory) else {
+    let Ok(mut cmd) = prepare(helper.as_ref(), &stage) else {
         return (Status::Failed, vec![]);
     };
     cmd.arg("--nocolor");
     if let Ok(out) = local_group::run(cmd, Duration::from_secs(60), MAX_BYTES).await
-        && stage.directory.verify().is_ok()
+        && stage.verify().is_ok()
         && let Some(rows) = parse_check(out.status.code(), &out.stdout, &out.stderr)
     {
         return (Status::Checked, rows);
@@ -146,19 +109,15 @@ pub(crate) async fn check_updates(requested: bool) -> (RepositoryUpdateStatus, V
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs_safe::{effective_uid, transaction::Directory};
     use std::fs;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 
     fn scratch(label: &str) -> TempStageDir {
-        let path = std::env::temp_dir().join(format!(
-            "nd-updates tests * [x] ' & % $ {}-{label}",
-            std::process::id()
-        ));
-        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
-        TempStageDir(path)
+        create_unique_stage_dir(&format!("nd-updates tests * [x] ' & % $ {label}")).unwrap()
     }
 
-    fn script(dir: &Directory, source: &str) -> tokio::process::Command {
+    fn script(dir: &TempStageDir, source: &str) -> tokio::process::Command {
         let mut cmd = prepare(OsStr::new("/usr/bin/bash"), dir).unwrap();
         cmd.args(["--noprofile", "--norc", "-ec", source]);
         cmd
@@ -167,9 +126,8 @@ mod tests {
     #[tokio::test]
     async fn gnu_mkdir_and_a_nested_shell_keep_the_private_database_pinned() {
         let scratch = scratch("mkdir");
-        let dir = Directory::open(&scratch.0, effective_uid()).unwrap();
         let cmd = script(
-            &dir,
+            &scratch,
             r#"
             [[ "$CHECKUPDATES_DB" =~ ^/proc/self/fd/[0-9]+/db$ ]]
             /usr/bin/mkdir -p "$CHECKUPDATES_DB"
@@ -193,32 +151,27 @@ mod tests {
     #[test]
     fn checks_reject_shared_paths_symlinks_and_preexisting_databases() {
         let base = scratch("refuse");
-        let dir = Directory::open(&base.0, effective_uid()).unwrap();
         let helper = OsStr::new("/usr/bin/bash");
         let link = base.0.join("alias");
         symlink(&base.0, &link).unwrap();
         assert!(Directory::open(&link, effective_uid()).is_err());
         fs::set_permissions(&base.0, fs::Permissions::from_mode(0o750)).unwrap();
-        assert!(prepare(helper, &dir).is_err());
+        assert!(prepare(helper, &base).is_err());
         fs::set_permissions(&base.0, fs::Permissions::from_mode(0o700)).unwrap();
         let db = base.0.join("db");
         symlink("absent", &db).unwrap();
-        assert!(prepare(helper, &dir).is_err());
+        assert!(prepare(helper, &base).is_err());
         fs::remove_file(&db).unwrap();
         fs::create_dir(&db).unwrap();
-        assert!(prepare(helper, &dir).is_err());
+        assert!(prepare(helper, &base).is_err());
     }
 
     #[tokio::test]
     async fn replacing_a_stage_cannot_redirect_the_child_or_erase_its_replacement() {
         let base = scratch("swap");
-        let path = base.0.join("stage");
-        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
-        let stage = Stage {
-            path: TempStageDir(path.clone()),
-            directory: Directory::open(&path, effective_uid()).unwrap(),
-        };
-        let cmd = script(&stage.directory, r#"mkdir -p "$CHECKUPDATES_DB""#);
+        let stage = TempStageDir::create(&base.0, "stage").unwrap();
+        let path = stage.0.clone();
+        let cmd = script(&stage, r#"mkdir -p "$CHECKUPDATES_DB""#);
         fs::rename(&path, base.0.join("old")).unwrap();
         fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
         fs::write(path.join("owner"), "untouched").unwrap();
@@ -226,7 +179,7 @@ mod tests {
             .await
             .unwrap();
         assert!(out.status.success());
-        assert!(stage.directory.verify().is_err());
+        assert!(stage.verify().is_err());
         drop(stage);
         assert!(!path.join("db").exists());
         assert!(base.0.join("old/db").is_dir());
@@ -236,9 +189,8 @@ mod tests {
     #[tokio::test]
     async fn timeout_stops_the_grandchild_even_after_the_script_exits() {
         let base = scratch("timeout");
-        let dir = Directory::open(&base.0, effective_uid()).unwrap();
         let cmd = script(
-            &dir,
+            &base,
             r#"
             (printf pending > started; sleep 1.5; printf late > escaped) &
             exit 0

@@ -4,9 +4,10 @@
 //! Does NOT own daemon state transitions ([`super::state`]) or IPC routing
 //! ([`super::request_handler`]).
 
+use niridesk_fs::sockets::SocketWorkspace;
 use std::collections::HashMap;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::os::fd::AsRawFd;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -233,7 +234,6 @@ fn escape_pango_markup(raw: &str) -> String {
 
 /// Running isolated Mock Shell + Private Session D-Bus fixture.
 pub struct MockShellHarness {
-    pub temp_dir: PathBuf,
     pub socket_path: PathBuf,
     pub dbus_address: Option<String>,
     pub state: Arc<Mutex<MockDaemonState>>,
@@ -242,13 +242,14 @@ pub struct MockShellHarness {
     sni_monitor_task: Option<JoinHandle<()>>,
     pub(crate) dbus_conn: Option<Connection>,
     dbus_child: Option<JoinHandle<()>>,
+    // Drop after the task handles and connection. A retained pathname
+    // cannot identify the original workspace when another owner saves.
+    pub temp_dir: SocketWorkspace,
 }
 
 impl MockShellHarness {
     pub async fn spawn(with_private_dbus: bool, faults: FaultInjection) -> Self {
-        let temp_dir = niridesk_fs::sockets::SocketWorkspace::new()
-            .unwrap()
-            .into_path();
+        let temp_dir = SocketWorkspace::new().expect("private IPC workspace");
         let socket_path = temp_dir.join("niridesk-shell.sock");
         let listener = bind_unix_listener(&socket_path)
             .await
@@ -294,12 +295,11 @@ impl Drop for MockShellHarness {
         if let Some(task) = self.dbus_child.take() {
             task.abort();
         }
-        let _ = fs::remove_dir_all(&self.temp_dir);
     }
 }
 
 async fn spawn_private_dbus_services(
-    temp_dir: &Path,
+    temp_dir: &SocketWorkspace,
     state: Arc<Mutex<MockDaemonState>>,
 ) -> (
     Option<String>,
@@ -307,24 +307,27 @@ async fn spawn_private_dbus_services(
     Option<Connection>,
     Option<JoinHandle<()>>,
 ) {
-    let bus_sock = temp_dir.join("private-dbus.sock");
-    let addr = Unix::new(UnixSocket::File(bus_sock.clone())).to_string();
-    // Use a fresh broker without the session's activation directories or
-    // services. Percent-encode the pathname before embedding it in XML.
-    let cfg = temp_dir.join("bus.conf");
-    fs::write(
-        &cfg,
-        format!(
-            r#"<busconfig><type>session</type>
-        <listen>{addr}</listen><auth>EXTERNAL</auth>
+    // Never embed the runtime path into XML. chdir to a held descriptor
+    // before exec and keep both the input and listener relative, so neither
+    // follows a public replacement. There are no activation directories.
+    let xml = br#"<busconfig><type>session</type>
+        <listen>unix:path=./private-dbus.sock</listen><auth>EXTERNAL</auth>
         <policy context="default"><allow user="*"/><allow own="*"/>
-        <allow send_destination="*"/><allow receive_sender="*"/></policy></busconfig>"#
-        ),
-    )
-    .unwrap();
+        <allow send_destination="*"/><allow receive_sender="*"/></policy></busconfig>"#;
+    let pin = temp_dir
+        .prepare_child(std::ffi::OsStr::new("bus.conf"), xml)
+        .expect("private bus configuration");
+    let cwd = PathBuf::from(format!("/proc/self/fd/{}", pin.as_raw_fd()));
+    let bus_sock = cwd.join("private-dbus.sock");
     let Ok(mut child) = Command::new("dbus-daemon")
-        .args(["--nofork", "--nopidfile", "--nosyslog", "--config-file"])
-        .arg(&cfg)
+        .current_dir(&cwd)
+        .args([
+            "--nofork",
+            "--nopidfile",
+            "--nosyslog",
+            "--config-file",
+            "bus.conf",
+        ])
         .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -344,6 +347,12 @@ async fn spawn_private_dbus_services(
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 
+    // Never claim mock names on a substituted bus. Connect on the pinned
+    // directory and publish the ordinary sibling address after verification.
+    if !bus_sock.exists() || temp_dir.verify().is_err() {
+        return (None, None, None, None);
+    }
+    let pinned = Unix::new(UnixSocket::File(bus_sock)).to_string();
     let notif_iface = MockNotificationsDbus {
         state: Arc::clone(&state),
     };
@@ -351,7 +360,7 @@ async fn spawn_private_dbus_services(
         state: Arc::clone(&state),
     };
 
-    let conn = zbus::connection::Builder::address(addr.as_str())
+    let conn = zbus::connection::Builder::address(pinned.as_str())
         .name("org.freedesktop.Notifications")
         .name("org.kde.StatusNotifierWatcher")
         .name("org.freedesktop.StatusNotifierWatcher")
@@ -361,6 +370,10 @@ async fn spawn_private_dbus_services(
         .await
         .expect("register mock Notifications & StatusNotifierWatcher on private dbus-daemon");
 
+    if temp_dir.verify().is_err() {
+        return (None, None, None, None);
+    }
+    let addr = Unix::new(UnixSocket::File(temp_dir.join("private-dbus.sock"))).to_string();
     let monitor_conn = conn.clone();
     let monitor_state = Arc::clone(&state);
     let monitor_task = tokio::spawn(async move {

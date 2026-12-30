@@ -122,20 +122,20 @@ async fn script(tool: &str, args: &[&str], text: &str) -> Result<(), SystemOpsEr
         .ok_or_else(|| SystemOpsError::Validation("syntax validator unavailable".into()))?;
     // Use a private path for parse-only tools. User text is not a shell
     // command argument. Even history, config and cache files stay private.
-    let scratch = create_unique_stage_dir("niridesk-parse")?;
-    let path = scratch.0.join("source");
-    crate::fs_safe::atomic_write_bytes_strict(&path, text.as_bytes(), 0o600, true)?;
+    let mut scratch = create_unique_stage_dir("niridesk-parse")?;
+    scratch.create_input(std::path::Path::new("source"), text.as_bytes())?;
+    scratch.seal()?;
     let mut cmd = Command::new(program);
+    let root = scratch.bind(cmd.as_std_mut())?;
     cmd.env_clear()
         .env("LC_ALL", "C")
         .env("PATH", "/usr/bin:/bin")
-        .env("HOME", &scratch.0)
-        .env("XDG_CONFIG_HOME", &scratch.0)
-        .env("XDG_DATA_HOME", &scratch.0)
-        .env("XDG_CACHE_HOME", &scratch.0)
-        .current_dir(&scratch.0)
+        .env("HOME", &root)
+        .env("XDG_CONFIG_HOME", &root)
+        .env("XDG_DATA_HOME", &root)
+        .env("XDG_CACHE_HOME", &root)
         .args(args)
-        .arg(&path);
+        .arg(root.join("source"));
     let output = crate::polkit::run_command_output_bounded_async(
         cmd,
         Duration::from_secs(4),
@@ -149,6 +149,7 @@ async fn script(tool: &str, args: &[&str], text: &str) -> Result<(), SystemOpsEr
         }
         _ => SystemOpsError::Validation("syntax validator unavailable".into()),
     })?;
+    scratch.verify()?;
     if !output.status.success() {
         // Some validators quote full lines or secrets. Do not log stderr.
         return Err(SystemOpsError::Validation("invalid script syntax".into()));

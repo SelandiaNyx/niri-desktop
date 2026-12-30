@@ -12,7 +12,7 @@ use crate::fit::{WallpaperFitMode, WallpaperLayer, resolve_effective_fit_mode};
 use crate::image_decode::{MediaKind, classify_media_path};
 use crate::ipc::{
     DaemonStatus, IncomingIpcCommand, IpcError, IpcRequest, IpcResponse, OutputStatus,
-    WallpaperEvent, bind_private_socket, run_ipc_server,
+    WallpaperEvent, bind_new_private_socket, run_ipc_server,
 };
 
 /// Headless in-process IPC daemon harness for testing the full NDJSON protocol,
@@ -38,7 +38,7 @@ impl HeadlessDaemonHarness {
     }
 
     async fn start_with_role(socket_path: PathBuf, managed: bool) -> Result<Self, IpcError> {
-        let listener = bind_private_socket(&socket_path).await?;
+        let listener = bind_new_private_socket(&socket_path).await?;
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<IncomingIpcCommand>(32);
         let (event_tx, _event_rx) = broadcast::channel::<WallpaperEvent>(64);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -204,28 +204,33 @@ impl HeadlessDaemonHarness {
         });
     }
 
-    /// Cleanly stop the headless IPC server and remove its temporary socket file.
+    /// Wait for the server's identity-checked publication cleanup. The
+    /// public path may already hold another file or a new listener.
     pub async fn stop(self) {
         let _ = self.shutdown_tx.send(true);
-        let _ = tokio::time::timeout(Duration::from_secs(2), self.server_task).await;
-        let _ = tokio::time::timeout(Duration::from_secs(2), self.loop_task).await;
-        let _ = std::fs::remove_file(&self.socket_path);
+        for mut task in [self.server_task, self.loop_task] {
+            // Timing out an owned JoinHandle would detach a live peer.
+            if tokio::time::timeout(Duration::from_secs(2), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+                let _ = task.await;
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
     use crate::ipc::{LoadRequest, SetFitModeRequest, WallpaperdClient};
+    use niridesk_fs::sockets::SocketWorkspace;
 
     #[tokio::test]
     async fn headless_ipc_roundtrip_and_video_eof_subscriber_delivery() {
-        let sock = std::env::temp_dir().join(format!(
-            "niridesk-wallpaperd-test-{}-{}.sock",
-            std::process::id(),
-            Instant::now().elapsed().as_nanos()
-        ));
+        let workspace = SocketWorkspace::for_listener().unwrap();
+        let sock = workspace.join("wallpaper-test.sock");
         let harness = HeadlessDaemonHarness::start(sock.clone()).await.unwrap();
         let client = WallpaperdClient::new(&sock);
 

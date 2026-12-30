@@ -3,12 +3,13 @@
 //! The review and the later build use the same bounded in-memory file contents.
 //! No unreviewed .git metadata is copied into the clean build directory.
 
-use std::path::Path;
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::app_store_and_netsec::is_bidi_or_format_char;
 use crate::cmd_env::{SessionEnvScope, sanitized_tokio_command};
-use crate::fs_safe::{atomic_write_bytes_strict, read_string_bounded_strict};
+use crate::fs_safe::read_string_bounded_strict;
 use crate::polkit::run_command_output_bounded_async;
 use crate::system_ops::{SystemOpsError, TempStageDir, create_unique_stage_dir};
 
@@ -93,9 +94,9 @@ impl HelperRecipe {
     }
 
     pub(super) fn stage(self) -> Result<TempStageDir, SystemOpsError> {
-        let work = create_unique_stage_dir("aur-build").map_err(|_| invalid())?;
+        let mut work = create_unique_stage_dir("aur-build").map_err(|_| invalid())?;
         for (name, body) in self.files {
-            atomic_write_bytes_strict(&work.0.join(name), body.as_bytes(), 0o600, true)
+            work.create_input(Path::new(&name), body.as_bytes())
                 .map_err(|_| invalid())?;
         }
         Ok(work)
@@ -126,8 +127,8 @@ pub async fn review_aur_helper(choice: AurHelperChoice) -> Result<HelperRecipe, 
         .map_err(|_| SystemOpsError::CommandFailed("git unavailable".into()))?;
     // A developer's usual Git configuration can run credential helpers, custom
     // checkout filters or rewrite a URL. This public read requires none of them.
-    cmd.current_dir(&temp.0)
-        .env("HOME", &temp.0)
+    let root = temp.bind(cmd.as_std_mut()).map_err(|_| invalid())?;
+    cmd.env("HOME", &root)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -140,9 +141,15 @@ pub async fn review_aur_helper(choice: AurHelperChoice) -> Result<HelperRecipe, 
     if !output.status.success() {
         return Err(SystemOpsError::CommandFailed("AUR download failed".into()));
     }
-    tokio::task::spawn_blocking(move || inspect(&temp.0.join("source"), choice))
-        .await
-        .map_err(|_| invalid())?
+    tokio::task::spawn_blocking(move || {
+        let source = temp.output_directory("source").map_err(|_| invalid())?;
+        let pinned = PathBuf::from(format!("/proc/self/fd/{}", source.as_raw_fd()));
+        let reviewed = inspect(&pinned, choice)?;
+        temp.verify().map_err(|_| invalid())?;
+        Ok(reviewed)
+    })
+    .await
+    .map_err(|_| invalid())?
 }
 
 #[cfg(test)]

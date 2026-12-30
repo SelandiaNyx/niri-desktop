@@ -50,11 +50,20 @@ pub(super) fn bind_with_policy(path: &Path, policy: BindPolicy) -> Result<BoundS
 
 /// Keep blocking directory operations off the Tokio reactor.
 pub async fn bind_private_socket(socket_path: &Path) -> Result<PrivateListener, IpcError> {
+    bind_async(socket_path, BindPolicy::RecoverStale).await
+}
+
+/// Diagnostic peers use freshly allocated names. Even a stale listener
+/// under that name belongs to another owner and must survive this probe.
+pub async fn bind_new_private_socket(socket_path: &Path) -> Result<PrivateListener, IpcError> {
+    bind_async(socket_path, BindPolicy::CreateNew).await
+}
+
+async fn bind_async(socket_path: &Path, policy: BindPolicy) -> Result<PrivateListener, IpcError> {
     let path = socket_path.to_owned();
-    let listener =
-        tokio::task::spawn_blocking(move || bind_with_policy(&path, BindPolicy::RecoverStale))
-            .await
-            .map_err(io::Error::other)??;
+    let listener = tokio::task::spawn_blocking(move || bind_with_policy(&path, policy))
+        .await
+        .map_err(io::Error::other)??;
     Ok(PrivateListener::from_bound(listener)?)
 }
 

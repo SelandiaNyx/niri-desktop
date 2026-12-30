@@ -26,13 +26,14 @@ pub mod kdl_and_prefs;
 pub mod keyring_audit;
 pub mod notification_rules;
 pub(crate) mod pam_audit;
+mod stage;
 pub mod storage_and_packages;
+pub(crate) use stage::{TempStageDir, create_unique_stage_dir};
 
 use std::env;
 use std::fs;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use thiserror::Error;
@@ -91,41 +92,6 @@ pub(crate) fn current_unix_ms() -> u64 {
 
 pub(crate) fn default_true_val() -> bool {
     true
-}
-
-pub(crate) struct TempStageDir(pub(crate) PathBuf);
-
-impl Drop for TempStageDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-pub(crate) fn create_unique_stage_dir(prefix: &str) -> std::io::Result<TempStageDir> {
-    static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
-    if prefix.is_empty() || prefix.contains('/') || prefix.contains("..") || prefix.contains('\0') {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "invalid stage directory prefix",
-        ));
-    }
-    // Stage inside a UID-private `0o700` runtime/temp directory rather than directly under shared `/tmp`.
-    let base = crate::fs_safe::private_runtime_or_temp_dir("stages")?;
-    let pid = std::process::id();
-    let ts_ms = current_unix_ms();
-    for _ in 0..32 {
-        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = base.join(format!("{prefix}-{pid}-{ts_ms}-{seq}"));
-        match fs::DirBuilder::new().mode(0o700).create(&candidate) {
-            Ok(()) => return Ok(TempStageDir(candidate)),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "exhausted unique stage dir attempts",
-    ))
 }
 
 /// Resolve an installed terminal emulator and its canonical exec-wrapper prefix.
@@ -206,8 +172,8 @@ pub use gaming_and_affinity::{
     update_waydroid_lxc_cpuset_text, waydroid_cpu, waydroid_subapp_android_package,
 };
 pub use health_audit::{
-    AuditSeverity, FactoryAction, FactoryIssue, FactoryItem, FactoryReview, FactoryScope, FactoryStatus, HealthAuditItem, SystemHealthAuditReport,
-    run_seven_layer_health_audit,
+    AuditSeverity, FactoryAction, FactoryIssue, FactoryItem, FactoryReview, FactoryScope,
+    FactoryStatus, HealthAuditItem, SystemHealthAuditReport, run_seven_layer_health_audit,
 };
 pub use kdl_and_prefs::{
     AppearanceConfigFile, DefaultAppRole, DesktopSettingsKdl, GesturesSettingsKdl,
@@ -226,11 +192,11 @@ pub use notification_rules::{
 pub use pam_audit::PamRuleState;
 pub(crate) use storage_and_packages::check_updates;
 pub use storage_and_packages::{
-    ArchPackageReport, ContainerVirtReport, InstalledPackageInfo, JournalLogEntry,
-    JournalLogFilter, OptionalToolInfo, RemoteSecurityReport, RemovableDriveInfo,
-    RepositoryUpdateStatus, SafeCacheTarget, StorageOverview, SystemdServiceInfo,
-    SystemdUnitAction, CleanupIssue, CleanupReview, CleanupSummary, CleanupResult, TrashCandidate,
-    control_systemd_user_unit, detect_optional_tools,  list_systemd_services,
+    ArchPackageReport, CleanupIssue, CleanupResult, CleanupReview, CleanupSummary,
+    ContainerVirtReport, InstalledPackageInfo, JournalLogEntry, JournalLogFilter, OptionalToolInfo,
+    RemoteSecurityReport, RemovableDriveInfo, RepositoryUpdateStatus, SafeCacheTarget,
+    StorageOverview, SystemdServiceInfo, SystemdUnitAction, TrashCandidate,
+    control_systemd_user_unit, detect_optional_tools, list_systemd_services,
     parse_journalctl_json_lines, parse_pacman_desc_entry, parse_ufw_conf_enabled,
     probe_arch_packages, probe_containers_and_virt, probe_remote_and_security,
     probe_storage_overview, query_journalctl_logs, sanitize_journal_message, systemctl_is_active,

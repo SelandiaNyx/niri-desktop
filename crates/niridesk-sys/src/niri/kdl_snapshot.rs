@@ -101,6 +101,25 @@ pub async fn validate_niri_config(config_path: impl AsRef<Path>) -> Result<(), N
     let path = config_path.as_ref();
     let mut cmd = sanitized_tokio_command("niri", SessionEnvScope::Minimal)?;
     cmd.arg("validate").arg("-c").arg(path);
+    run_validation(cmd).await
+}
+
+/// Private KDL workspaces inherit one pinned descriptor. A switched-out
+/// source tree or a late change in the validator's own inputs invalidates
+/// its verdict, even when the process reported successful parsing.
+pub(super) async fn validate_staged(
+    stage: &crate::system_ops::TempStageDir,
+    relative: &Path,
+) -> Result<(), NiriError> {
+    let mut cmd = sanitized_tokio_command("niri", SessionEnvScope::Minimal)?;
+    let root = stage.bind(cmd.as_std_mut())?;
+    cmd.args(["validate", "-c"]).arg(root.join(relative));
+    run_validation(cmd).await?;
+    stage.verify()?;
+    Ok(())
+}
+
+async fn run_validation(cmd: tokio::process::Command) -> Result<(), NiriError> {
     let output = crate::polkit::run_command_output_bounded_async(
         cmd,
         std::time::Duration::from_secs(5),

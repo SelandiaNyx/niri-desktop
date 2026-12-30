@@ -17,6 +17,8 @@ use rustix::fs::{
 use rustix::io::Errno;
 
 mod publish;
+mod stage;
+pub use stage::PrivateStage;
 #[cfg(test)]
 mod tests;
 

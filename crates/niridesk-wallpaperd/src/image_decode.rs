@@ -428,15 +428,21 @@ mod tests {
         assert_eq!(classify_media_path(Path::new("bg.webp")), MediaKind::Image);
     }
 
+    fn image_fixture() -> niridesk_fs::transaction::PrivateStage {
+        let root = niridesk_fs::private_runtime_or_temp_dir("").unwrap();
+        niridesk_fs::transaction::Directory::open(&root, niridesk_fs::effective_uid())
+            .unwrap()
+            .private_stage("image-test")
+            .unwrap()
+    }
+
     #[test]
     fn decodes_generated_png_via_gdk_pixbuf_headless() {
-        let tmp = std::env::temp_dir().join(format!(
-            "niridesk-wallpaperd-img-test-{}.png",
-            std::process::id()
-        ));
-        std::fs::write(&tmp, build_test_png_2x2()).unwrap();
-        let decoded = decode_static_image(&tmp).unwrap();
-        let _ = std::fs::remove_file(&tmp);
+        let mut fixture = image_fixture();
+        let name = Path::new("sample.png");
+        fixture.create_input(name, &build_test_png_2x2()).unwrap();
+        fixture.seal().unwrap();
+        let decoded = decode_static_image(&fixture.path().join(name)).unwrap();
 
         assert_eq!(decoded.width, 2);
         assert_eq!(decoded.height, 2);
@@ -447,15 +453,10 @@ mod tests {
 
     #[test]
     fn decode_static_image_rejects_directories_and_png_ihdr_bombs_before_pixbuf() {
-        let dir = std::env::temp_dir().join(format!(
-            "niridesk-wallpaperd-dir-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let mut fixture = image_fixture();
 
         assert!(matches!(
-            decode_static_image(&dir),
+            decode_static_image(fixture.path()),
             Err(ImageDecodeError::DecodeFailed { .. })
         ));
 
@@ -466,8 +467,10 @@ mod tests {
         bomb.extend_from_slice(&16_384_u32.to_be_bytes());
         bomb.extend_from_slice(&16_384_u32.to_be_bytes());
         bomb.extend_from_slice(&[8, 6, 0, 0, 0]);
-        let bomb_path = dir.join("bomb.png");
-        std::fs::write(&bomb_path, &bomb).unwrap();
+        let name = Path::new("bomb.png");
+        fixture.create_input(name, &bomb).unwrap();
+        fixture.seal().unwrap();
+        let bomb_path = fixture.path().join(name);
         assert!(matches!(
             decode_static_image(&bomb_path),
             Err(ImageDecodeError::UnsupportedFormat {
@@ -476,13 +479,11 @@ mod tests {
                 ..
             })
         ));
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn classify_media_path_does_not_block_on_directory() {
-        let dir = std::env::temp_dir();
-        assert_eq!(classify_media_path(&dir), MediaKind::Video);
+        let fixture = image_fixture();
+        assert_eq!(classify_media_path(fixture.path()), MediaKind::Video);
     }
 }

@@ -24,4 +24,4 @@ pub use self::paths_and_types::{
     LoadRequest, OutputStatus, SetFitModeRequest, WallpaperEvent, default_socket_path,
     normalize_output_target, resolve_default_socket_path,
 };
-pub use self::server::{bind_private_socket, run_ipc_server};
+pub use self::server::{bind_new_private_socket, bind_private_socket, run_ipc_server};

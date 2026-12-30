@@ -10,7 +10,7 @@ mod graph;
 #[cfg(test)]
 mod tests;
 
-use super::{NiriClient, includes::CONFIG, managed_leaf::Edit, validate_niri_config};
+use super::{NiriClient, includes::CONFIG, kdl_snapshot::validate_staged, managed_leaf::Edit};
 use crate::system_ops::{ConfigCategory, ConfigDocument, ConfigFilesManager, SystemOpsError};
 pub(crate) use graph::Graph;
 use std::{
@@ -114,11 +114,11 @@ impl Plan {
         // A dormant module has to pass its own parse. Checking only the
         // root would accept arbitrary bytes in a file not currently loaded.
         if !self.after.active && self.proposed.is_some() {
-            validate_niri_config(stage.0.join(self.after.target()))
+            validate_staged(&stage, self.after.target())
                 .await
                 .map_err(|_| failed())?;
         }
-        validate_niri_config(stage.0.join(CONFIG))
+        validate_staged(&stage, Path::new(CONFIG))
             .await
             .map_err(|_| failed())?;
         self.verify().map_err(|_| stale())

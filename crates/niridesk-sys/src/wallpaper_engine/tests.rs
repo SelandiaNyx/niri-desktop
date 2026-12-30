@@ -17,21 +17,15 @@ use super::scanner::{
     AspectCategory, WallpaperItem, WallpaperKind, WallpaperResolution, WallpaperSource,
 };
 
-pub(super) struct TempTestDir(pub(super) PathBuf);
+pub(super) struct TempTestDir(crate::fs_safe::sockets::SocketWorkspace);
 
 impl TempTestDir {
     pub(super) fn new(_prefix: &str) -> Self {
-        Self(crate::fs_safe::sockets::SocketWorkspace::new().unwrap().into_path())
+        Self(crate::fs_safe::sockets::SocketWorkspace::new().unwrap())
     }
 
     pub(super) fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempTestDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        self.0.path()
     }
 }
 

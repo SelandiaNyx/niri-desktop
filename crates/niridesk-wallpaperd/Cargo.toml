@@ -1,3 +1,5 @@
+# Native wallpaper renderer. The filesystem layer owns private headless
+# diagnostics without pulling Studio or its GTK dependencies into the daemon.
 [package]
 name = "niridesk-wallpaperd"
 version.workspace = true
@@ -13,6 +15,7 @@ workspace = true
 [dependencies]
 libc = { workspace = true }
 niridesk-design = { workspace = true }
+niridesk-fs = { workspace = true }
 niridesk-wayland = { workspace = true }
 niridesk-ipc = { workspace = true }
 serde = { workspace = true }

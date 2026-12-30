@@ -45,6 +45,12 @@ pub enum CommunityBuild {
     Helper(super::HelperRecipe),
 }
 
+// A terminal can hand off to an existing GUI process and discard inherited
+// descriptors. Enter the directory first, then check the actual cwd against
+// the still-pinned inode. A reused path must not start another build script.
+const ENTER_REVIEWED: &str =
+    r#"cd -P -- "$1" && [[ $(/usr/bin/stat -c '%d:%i:%u:%a' -- .) == "$2" ]] && exec makepkg -si"#;
+
 impl CommunityBuild {
     /// A community build may need a real TTY for the helper's own review, key import,
     /// dependency resolution and package-manager authentication. Never auto-confirm
@@ -54,7 +60,7 @@ impl CommunityBuild {
         use crate::polkit::run_command_output_bounded_async;
         use std::time::Duration;
 
-        let (argv, work) = match self {
+        let (argv, mut work) = match self {
             Self::Package(name) => (build_aur_package_command(&[&name])?, None),
             Self::Helper(recipe) => {
                 let work = recipe.stage()?;
@@ -62,15 +68,7 @@ impl CommunityBuild {
                 // Pass the path as a positional parameter. Under no circumstances
                 // interpolate XDG paths into shell source or re-fetch the recipe.
                 argv.extend(
-                    [
-                        "bash",
-                        "--noprofile",
-                        "--norc",
-                        "-c",
-                        r#"cd -- "$1" && exec makepkg -si"#,
-                        "_",
-                    ]
-                    .map(str::to_owned),
+                    ["bash", "--noprofile", "--norc", "-c", ENTER_REVIEWED, "_"].map(str::to_owned),
                 );
                 (argv, Some(work))
             }
@@ -81,8 +79,13 @@ impl CommunityBuild {
         let mut command = sanitized_tokio_command(terminal, SessionEnvScope::WaylandSession)
             .map_err(|_| SystemOpsError::CommandFailed("terminal unavailable".into()))?;
         command.args(args.iter());
-        if let Some(stage) = &work {
-            command.arg(&stage.0);
+        if let Some(stage) = &mut work {
+            stage.begin_outputs()?;
+            let (dev, ino) = stage.directory().identity()?;
+            let owner = crate::fs_safe::effective_uid();
+            command
+                .arg(&stage.0)
+                .arg(format!("{dev}:{ino}:{owner}:700"));
         }
         // Retain the private tree until the command finishes. Bound the session
         // even if the terminal never exits. No untracked waiter threads remain.
@@ -93,9 +96,16 @@ impl CommunityBuild {
             "interactive community build",
         )
         .await;
-        drop(work);
+        // A helper build can leave thousands of files. Keep its bounded
+        // cleanup off the asynchronous worker after the terminal exits.
+        if let Some(stage) = work {
+            let _ = tokio::task::spawn_blocking(move || drop(stage)).await;
+        }
         result
             .map(|output| output.status.success())
             .map_err(|_| SystemOpsError::CommandFailed("community build session failed".into()))
     }
 }
+
+#[cfg(test)]
+mod tests;

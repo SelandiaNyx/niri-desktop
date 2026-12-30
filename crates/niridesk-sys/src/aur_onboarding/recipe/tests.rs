@@ -73,3 +73,24 @@ fn git_fetch_is_fixed_and_interactive_install_is_not_part_of_download() {
         );
     }
 }
+
+#[test]
+fn downloaded_checkout_is_inspected_on_a_pinned_output_directory() {
+    let stage = create_unique_stage_dir("review-root").unwrap();
+    let source = stage.0.join("source");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("PKGBUILD"), "pkgname=paru-bin\n").unwrap();
+    std::fs::write(source.join(".SRCINFO"), "pkgname = paru-bin\n").unwrap();
+    let pin = stage.output_directory("source").unwrap();
+    std::fs::rename(&source, stage.0.join("old")).unwrap();
+    std::os::unix::fs::symlink("old", &source).unwrap();
+    assert!(stage.output_directory("source").is_err());
+    let root = PathBuf::from(format!("/proc/self/fd/{}", pin.as_raw_fd()));
+    assert_eq!(
+        inspect(&root, AurHelperChoice::ParuBin)
+            .unwrap()
+            .files()
+            .len(),
+        2
+    );
+}

@@ -81,12 +81,21 @@ Shell 守护进程的独立集成测试用 `gtk4-broadwayd` 建立本地 Unix �
 - 在隔离目录运行 `cargo test -p niridesk-sys --offline --lib -- pac_files pam_audit keyring_audit`，检查受保护路径和被动扫描没有文件内容打开事件。验证文本限制、内联凭据、过期候选、撤销、嵌套认证规则以及登录集合与默认集合不同的情况。
 - 在隔离显示环境中运行 `cargo test -p niridesk-studio --offline --lib pacnew_audit -- --nocapture --test-threads=1`，要求两种语言均输出 `Package review` 实测宽度和 20 行。安装与打包检查还覆盖不碰认证文件、拒绝未知账户与服务、候选模板被调换、屏蔽旧策略和恢复显示管理器别名。
 - 用空白的 HOME、私有 XDG 目录、独立会话总线与嵌套 Niri 运行图形检查。以较长的临时目录和 `umask 077` 再做一次无显示器的工作区测试，覆盖 Unix 地址字节预算、权限保留和无显示器时的降级。
+- 运行 `cargo test --locked --offline -p niridesk-wallpaperd --bin niridesk-wallpaperd -- selftest_workspace::`，再在无桌面的私有环境运行 `niridesk-wallpaperd --self-test`。用 0700 的短运行目录和 67 字节运行目录复验，核对有无后缀的 PNG 解码、占位文件和新监听器保留、正常退出时目录清空。没有安全的运行目录或缓存时应明确失败，不写共享临时区。
+- `cargo test --offline --locked -p niridesk-fs --lib sockets::workspace::` 检查多字节路径、最长可绑定地址、目录换名和替换保护。另在隔离的私有运行目录执行 `cargo test --offline --locked -p niridesk-ctl --lib monkey_and_rpc`，确认测试总线能从固定工作目录加载配置，普通客户端仍按同级地址连接。
 - `cargo test --offline --locked -p niridesk-sys packages_and_virt::updates` 检查特殊路径、目录权限、符号链接、替换冲突、输出完整性与超时进程组回收。在无网、无宿主盘的临时来宾中，使用本地签名仓库和真实 `checkupdates` 验证更新前后的版本与数据库隔离。
 - 本地回环网络足以运行单元测试。社区查询、安装、卸载、清理、升级、快照和鉴权失败分支使用临时目录或模拟输出。正式主机只做只读清单和试算，测试不能替代隔离系统上的真实升级与还原演练。
 - 门禁以当前源码构建出的文件为准。用 `cargo tree` 检查静态 Rust 依赖，用 `readelf` 和 `ldd` 检查直接与间接动态库，用 `nm -D` 检查高版本符号。链接审计与 GTK 单语、尺寸和样式自检互补。
 - 显示预览的单元测试用私有套接字模拟丢回执、热插拔、旧加载事件、失败重载和配置冲突。复验真实行为时，在空白 XDG 配置中复制受版本管理的预览树，将可选的 `conf/display-settings.kdl` 加在预览入口首行，作为嵌套 Niri 的 `config.kdl`。先核对会话总线、合成器套接字、窗口进程与目标目录均属于本次测试，再通过画布变更缩放。验证取消、关闭、暂停主进程至超时、主进程退出和并发手改均未覆盖原文件。最后确认一次保存和一次撤销，并复核文件权限、原始内容或缺失状态、实际缩放及变换。
 
 ---
+
+### 私有工作目录
+
+- `cargo test --offline --locked -p niridesk-fs --lib transaction::stage::` 核对原目录挪走、父目录改成链接、同名同内容替换、输入夹入未知项、清理时新增文件和恢复时原名已被占用。正常结束应清空工作目录。冲突时停止，恢复仅使用无覆盖改名。
+- `cargo test --offline --locked -p niridesk-sys --lib -- system_ops::stage:: aur_onboarding:: packages_and_virt::updates` 使用合成内容和替身命令。直接启动的普通子进程使用专属工作目录描述符。终端可能把命令转交已运行的进程，因此构建前先进入目录，核对实际工作目录的设备号、索引节点、所有者和权限。校验命令另需在返回时复核输入清单。
+- 挂载用例只在隔离进程、网络、挂载与文件的一次性用户命名空间中运行。用空白的私有 `/run/k/stage-mount/{same,other,regular}/stage`，每个目录放合成文件 `owned`。在各自的 `mount` 子项依次绑定同一文件系统的另一目录、挂载独立内存文件系统、绑定另一普通文件。运行 `ND_STAGE_MOUNT_TEST=1 cargo test --offline --locked -p niridesk-fs --lib refuse_child_mounts_including_same_device_bind_mounts -- --ignored --test-threads=1`，确认均拒绝跨挂载且原件仍在。禁止在日常会话中创建这些挂载。
+- 权限边界为当前用户。动态工具生成的内容只能在收尾时列清单，此前同一用户写入的额外文件无法区分来源。内核也没有按文件身份有条件删除的接口。随机私名、原件复核和空目录限制可减少竞争，不能隔离能持续改写该用户目录的进程。
 
 ### 诊断摘要包
 

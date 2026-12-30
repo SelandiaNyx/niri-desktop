@@ -5,10 +5,7 @@
 
 use super::effects::Effects;
 use crate::{
-    fs_safe::{
-        effective_uid,
-        transaction::{Directory, Snapshot},
-    },
+    fs_safe::transaction::Snapshot,
     niri::includes::{self, CONFIG, Installation, MAX_ALL, MAX_DEPTH, MAX_FILES},
     system_ops::{TempStageDir, create_unique_stage_dir},
 };
@@ -115,24 +112,16 @@ impl Graph {
     }
 
     pub(super) fn stage(&self, proposal: Option<&str>) -> io::Result<TempStageDir> {
-        let stage = create_unique_stage_dir("niridesk-editor-kdl")?;
-        let root = Directory::open(&stage.0, effective_uid())?;
-        root.require_private()?;
-        let write = |path: &Path, bytes: &[u8]| -> io::Result<()> {
-            let mut folder = root.reopen()?;
-            for part in path.parent().ok_or_else(invalid)?.iter() {
-                folder = folder.child(part, true, true)?;
-            }
-            folder.create_private(path.file_name().ok_or_else(invalid)?, bytes)
-        };
+        let mut stage = create_unique_stage_dir("niridesk-editor-kdl")?;
         for (path, image) in &self.peers {
             if let Some(image) = image {
-                write(path, &image.data)?;
+                stage.create_input(path, &image.data)?;
             }
         }
         if let Some(text) = proposal {
-            write(&self.target, text.as_bytes())?;
+            stage.create_input(&self.target, text.as_bytes())?;
         }
+        stage.seal()?;
         Ok(stage)
     }
 }

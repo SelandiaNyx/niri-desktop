@@ -13,14 +13,15 @@ use rustix::rand::{GetRandomFlags, getrandom};
 use super::{Directory, Lock, Snapshot, basename, changed, denied};
 
 pub(super) fn scratch_name() -> io::Result<String> {
+    random_name(".niridesk-edit")
+}
+
+pub(super) fn random_name(label: &str) -> io::Result<String> {
     let mut bytes = [0u8; 16];
     if getrandom(&mut bytes[..], GetRandomFlags::empty())? != bytes.len() {
         return Err(io::Error::from(ErrorKind::UnexpectedEof));
     }
-    Ok(format!(
-        ".niridesk-edit-{:032x}",
-        u128::from_le_bytes(bytes)
-    ))
+    Ok(format!("{label}-{:032x}", u128::from_le_bytes(bytes)))
 }
 
 fn unresolved() -> io::Error {
@@ -64,11 +65,17 @@ impl Directory {
     /// Prepare, sync and close the sibling *before* exposing it. A racing
     /// creator wins without being read, truncated or silently replaced.
     pub fn create_private(&self, name: &OsStr, data: &[u8]) -> io::Result<()> {
+        self.create_tracked(name, data).map(|_| ())
+    }
+
+    // The pre-rename identity lets a stage distinguish its own input from
+    // an identical concurrent replacement without reopening the live file.
+    pub(super) fn create_tracked(&self, name: &OsStr, data: &[u8]) -> io::Result<super::Stamp> {
         basename(name)?;
         self.require_private()?;
         let temp = scratch_name()?;
         let scratch = OsStr::new(&temp);
-        self.stage(scratch, data, 0o600)?;
+        let staged = self.stage(scratch, data, 0o600)?;
         let publish = self
             .verify()
             .and_then(|()| self.rename(scratch, name, RenameFlags::NOREPLACE));
@@ -77,7 +84,8 @@ impl Directory {
             return Err(error);
         }
         self.file.sync_all()?;
-        self.verify()
+        self.verify()?;
+        Ok(staged.stamp)
     }
 
     /// Publish a completed private sibling prepared by a streaming writer

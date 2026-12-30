@@ -3,7 +3,7 @@
 //! must be local, owned, ordinary files beneath that pinned root. Never copy a
 //! neighbouring tree, expand a home token, or follow a link in an include.
 
-use super::validate_niri_config;
+use super::kdl_snapshot::validate_staged;
 use crate::{
     fs_safe::{
         effective_uid,
@@ -365,9 +365,7 @@ impl Tree {
         {
             return Err(invalid());
         }
-        let stage = create_unique_stage_dir("niridesk-reviewed-kdl")?;
-        let root = Directory::open(&stage.0, effective_uid())?;
-        root.require_private()?;
+        let mut stage = create_unique_stage_dir("niridesk-reviewed-kdl")?;
         for (path, image) in &self.members {
             let data = if path == target {
                 proposal.map(str::as_bytes)
@@ -377,12 +375,9 @@ impl Tree {
             let Some(bytes) = data else {
                 continue;
             };
-            let mut folder = root.reopen()?;
-            for part in path.parent().ok_or_else(invalid)?.iter() {
-                folder = folder.child(part, true, true)?;
-            }
-            folder.create_private(path.file_name().ok_or_else(invalid)?, bytes)?;
+            stage.create_input(path, bytes)?;
         }
+        stage.seal()?;
         Ok(stage)
     }
 
@@ -399,7 +394,8 @@ impl Tree {
         let stage = self.stage(Path::new(path), proposal)?;
         for relative in proposal.map(|_| path).into_iter().chain([CONFIG]) {
             let mut cmd = sanitized_std_command("niri", SessionEnvScope::Minimal)?;
-            cmd.args(["validate", "-c"]).arg(stage.0.join(relative));
+            let root = stage.bind(&mut cmd)?;
+            cmd.args(["validate", "-c"]).arg(root.join(relative));
             let out = run_command_output_bounded_sync(
                 cmd,
                 std::time::Duration::from_secs(5),
@@ -410,6 +406,7 @@ impl Tree {
             if !out.status.success() {
                 return Err(invalid());
             }
+            stage.verify()?;
         }
         self.verify(None)
     }
@@ -432,11 +429,11 @@ impl Tree {
             .await
             .map_err(|_| invalid())??;
         if check_leaf {
-            validate_niri_config(stage.0.join(target))
+            validate_staged(&stage, target)
                 .await
                 .map_err(|_| invalid())?;
         }
-        validate_niri_config(stage.0.join(CONFIG))
+        validate_staged(&stage, Path::new(CONFIG))
             .await
             .map_err(|_| invalid())?;
         Ok(())
