@@ -5,8 +5,8 @@
 //!   caption label, returning them as [`RailCardWidgets`].
 //! - **Does NOT own**: persistence/IPC handlers (`actions`), capsule validation (`capsule_form`),
 //!   or dynamic list row rendering (`super::super::lists_refresh`).
-//! - **Lifecycle safety**: `kind_seg`'s selection callback captures only `Rc<Cell<CapsuleKindChoice>>`
-//!   (no GTK widget references), preventing reference cycles.
+//! - **Lifecycle safety**: Selection changes update the target and help text
+//!   through weak widget references, so the card can be rebuilt freely.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -123,10 +123,16 @@ pub(super) fn build_rail_card_layout(loc: UiLocale, ro: bool) -> RailCardWidgets
         make_toggle_row(tr(loc, "系统托盘图标", "System Tray Icons"), None, !ro);
     let (batt_row, batt_sw) =
         make_toggle_row(tr(loc, "无线外设电量", "Peripheral Battery"), None, !ro);
-    let (perf_row, perf_sw) =
-        make_toggle_row(tr(loc, "性能档位按钮", "Performance Mode Button"), None, !ro);
-    let (ai_row, ai_sw) =
-        make_toggle_row(tr(loc, "智能助手入口", "Assistant Drawer Button"), None, !ro);
+    let (perf_row, perf_sw) = make_toggle_row(
+        tr(loc, "性能档位按钮", "Performance Mode Button"),
+        None,
+        !ro,
+    );
+    let (ai_row, ai_sw) = make_toggle_row(
+        tr(loc, "智能助手入口", "Assistant Drawer Button"),
+        None,
+        !ro,
+    );
     for r in [
         &ws_row, &apps_row, &media_row, &dots_row, &tray_row, &batt_row, &perf_row, &ai_row,
     ] {
@@ -161,12 +167,6 @@ pub(super) fn build_rail_card_layout(loc: UiLocale, ro: bool) -> RailCardWidgets
         (CapsuleKindChoice::Thermal, tr(loc, "温度", "Temp"), None),
     ];
     let selected_kind = Rc::new(Cell::new(CapsuleKindChoice::LocalPort));
-    let kind_seg = {
-        let k_ref = Rc::clone(&selected_kind);
-        build_segmented(&kind_opts, CapsuleKindChoice::LocalPort, move |k| {
-            k_ref.set(k);
-        })
-    };
     let label_entry = gtk4::Entry::builder()
         .placeholder_text(tr(loc, "短名", "Label"))
         .max_length(8)
@@ -174,11 +174,38 @@ pub(super) fn build_rail_card_layout(loc: UiLocale, ro: bool) -> RailCardWidgets
         .sensitive(!ro)
         .build();
     let target_entry = gtk4::Entry::builder()
-        .placeholder_text(tr(loc, "端口/服务名", "Port / unit"))
+        .placeholder_text(tr(loc, "端口", "Port"))
         .max_length(64)
         .width_chars(12)
         .sensitive(!ro)
         .build();
+    let thermal_hint = gtk4::Label::new(Some(tr(
+        loc,
+        "可输入传感器名称的一部分，留空显示最高温度。只检查已识别的处理器、主板和使用中的显卡，跳过磁盘和其他设备。",
+        "Enter part of a sensor name or leave it blank for the highest reading. Only recognized CPU, motherboard and active graphics sensors are checked. Drives and other devices are skipped.",
+    )));
+    thermal_hint.add_css_class("nd-caption");
+    thermal_hint.set_xalign(0.0);
+    thermal_hint.set_wrap(true);
+    thermal_hint.set_visible(false);
+    let kind_seg = {
+        let k_ref = Rc::clone(&selected_kind);
+        let entry = target_entry.downgrade();
+        let hint = thermal_hint.downgrade();
+        build_segmented(&kind_opts, CapsuleKindChoice::LocalPort, move |k| {
+            k_ref.set(k);
+            if let Some(entry) = entry.upgrade() {
+                entry.set_placeholder_text(Some(match k {
+                    CapsuleKindChoice::LocalPort => tr(loc, "端口", "Port"),
+                    CapsuleKindChoice::SystemdUnit => tr(loc, "服务名", "Unit name"),
+                    CapsuleKindChoice::Thermal => tr(loc, "传感器", "Sensor"),
+                }));
+            }
+            if let Some(hint) = hint.upgrade() {
+                hint.set_visible(k == CapsuleKindChoice::Thermal);
+            }
+        })
+    };
     let add_btn = make_pill_button(tr(loc, "添加", "Add"), true);
     add_btn.set_sensitive(!ro);
     add_bar.append(&kind_seg.container);
@@ -186,6 +213,7 @@ pub(super) fn build_rail_card_layout(loc: UiLocale, ro: bool) -> RailCardWidgets
     add_bar.append(&target_entry);
     add_bar.append(&add_btn);
     cap_box.append(&add_bar);
+    cap_box.append(&thermal_hint);
 
     let cap_hint = gtk4::Label::new(Some(tr(
         loc,
@@ -227,5 +255,71 @@ pub(super) fn build_rail_card_layout(loc: UiLocale, ro: bool) -> RailCardWidgets
         label_entry,
         target_entry,
         add_btn,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn find<T: IsA<gtk4::Widget>>(
+        root: &impl IsA<gtk4::Widget>,
+        matches: &impl Fn(&T) -> bool,
+    ) -> Option<T> {
+        let mut node = root.first_child();
+        while let Some(child) = node {
+            node = child.next_sibling();
+            if let Ok(item) = child.clone().downcast::<T>()
+                && matches(&item)
+            {
+                return Some(item);
+            }
+            if let Some(found) = find(&child, matches) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn thermal_help_follows_the_selector_without_retaining_the_card() {
+        crate::run_on_adw_test_thread(|| {
+            for loc in UiLocale::ALL {
+                let widgets = build_rail_card_layout(loc, false);
+                let card = &widgets.card;
+                let weak = card.downgrade();
+                let hint = find(card, &|label: &gtk4::Label| {
+                    label
+                        .text()
+                        .contains(tr(loc, "最高温度", "highest reading"))
+                })
+                .unwrap();
+                assert!(!hint.property::<bool>("visible"));
+                for (choice, placeholder, visible) in [
+                    (tr(loc, "温度", "Temp"), tr(loc, "传感器", "Sensor"), true),
+                    (
+                        tr(loc, "服务", "Unit"),
+                        tr(loc, "服务名", "Unit name"),
+                        false,
+                    ),
+                    (tr(loc, "端口", "Port"), tr(loc, "端口", "Port"), false),
+                ] {
+                    let button = find(card, &|button: &gtk4::ToggleButton| {
+                        button.label().as_deref() == Some(choice)
+                    })
+                    .unwrap();
+                    button.set_active(true);
+                    assert_eq!(hint.property::<bool>("visible"), visible);
+                    assert_eq!(
+                        widgets.target_entry.placeholder_text().as_deref(),
+                        Some(placeholder)
+                    );
+                    let width = card.measure(gtk4::Orientation::Horizontal, -1).0;
+                    assert!(width <= 728, "{loc:?} {choice} width {width}");
+                }
+                drop(widgets);
+                assert!(weak.upgrade().is_none());
+            }
+        });
     }
 }

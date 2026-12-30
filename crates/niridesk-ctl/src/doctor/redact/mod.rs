@@ -1,4 +1,4 @@
-//! Zero-PII text redaction and fail-closed post-redaction leak auditing for `niridesk-ctl doctor`.
+//! Best-effort redaction for local diagnostics. Support bundles rely on a separate fixed schema.
 //!
 //! - **Submodules**:
 //!   - `mod.rs`: Public facade (`RedactionContext`, `redact_text`, `audit_no_pii_leaks`).
@@ -29,7 +29,7 @@ use self::text_secrets::{
 };
 use self::token_prefixes::{find_leaked_token_prefixes, redact_known_token_prefixes};
 
-/// Apply all zero-PII redaction passes to `raw`, returning `(sanitized_text, redaction_count)`.
+/// Apply the known redaction patterns to `raw`, returning `(sanitized_text, redaction_count)`.
 ///
 /// Preserves PCI BDFs (`0000:03:00.0`), USB VID:PIDs (`1532:00c5`), ISO timestamps (`12:34:56`),
 /// Rust `::` module paths (`dead::beef::cafe`), and 3-part kernel/semver versions (`6.14.2`, `0.2.0`).

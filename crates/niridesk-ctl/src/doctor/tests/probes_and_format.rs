@@ -88,6 +88,7 @@ fn doctor_cli_parsing_and_single_language_output_pass() {
         .command,
         CliCommand::Doctor(DoctorCliArgs {
             bundle_path: Some(PathBuf::from("/tmp/out.tar.gz")),
+            bundle_parent: None,
             include_journal: false,
             journal_lines: 50,
         })

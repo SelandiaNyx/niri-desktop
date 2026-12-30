@@ -41,7 +41,6 @@ pub struct StudioInitialData {
     pub niri_version: Option<String>,
     pub niri_outputs: Vec<NiriOutput>,
     pub primary_output_name: Option<String>,
-    pub hidraw_devices: Option<Vec<niridesk_rgb::HidrawDeviceInfo>>,
     pub(crate) desktop_index: crate::domains::DesktopAppIndex,
     pub desktop_apps: Vec<DesktopAppEntry>,
     pub default_apps: HashMap<DefaultAppRole, Option<String>>,

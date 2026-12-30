@@ -307,7 +307,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "doctor",
-        desc: "Run read-only diagnostics or export zero-PII support bundle",
+        desc: "Run read-only diagnostics or export a support summary",
         args: ArgValues::None,
         flags: DOCTOR_FLAGS,
     },

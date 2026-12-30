@@ -222,7 +222,7 @@ pub(super) fn parse_subcommand(cmd: &str, rest: &[String]) -> Result<CliCommand,
             Ok(CliCommand::Completions(shell))
         }
 
-        // Diagnostics & zero-PII support bundle
+        // Diagnostics & summary-only support bundle
         "doctor" | "diagnose" => parse_doctor_command(cmd, rest),
 
         // Monkey harness & quick probes

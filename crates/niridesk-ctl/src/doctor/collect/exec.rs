@@ -35,6 +35,12 @@ pub(super) enum ProbeEnv {
     /// Only `PATH`, `LC_ALL=C`, and `NO_COLOR=1`.
     #[cfg(test)]
     Minimal,
+    /// Read priorities only. Any extra output makes this probe unavailable.
+    Priorities,
+    /// The status code is enough for a bundle. Drop validation excerpts at source.
+    ConfigStatus,
+    /// Strict unit properties with no stderr coalescing.
+    UnitSummary,
     /// Config validators (`niri validate -c`): adds validated `HOME` and `XDG_CONFIG_HOME`.
     Config,
     /// User-session systemd probes (`systemctl --user`, `journalctl --user`): adds validated
@@ -78,7 +84,8 @@ fn apply_sanitized_env(cmd: &mut Command, profile: ProbeEnv) {
     match profile {
         #[cfg(test)]
         ProbeEnv::Minimal => {}
-        ProbeEnv::Config => {
+        ProbeEnv::Priorities => {}
+        ProbeEnv::Config | ProbeEnv::ConfigStatus => {
             for key in ["HOME", "XDG_CONFIG_HOME"] {
                 if let Some(val) = env::var_os(key)
                     && let Some(clean) = safe_env_path(&val)
@@ -87,7 +94,7 @@ fn apply_sanitized_env(cmd: &mut Command, profile: ProbeEnv) {
                 }
             }
         }
-        ProbeEnv::UserBus => {
+        ProbeEnv::UserBus | ProbeEnv::UnitSummary => {
             if let Some(val) = env::var_os("XDG_RUNTIME_DIR")
                 && let Some(clean) = safe_env_path(&val)
             {
@@ -191,14 +198,30 @@ pub(in crate::doctor) async fn run_bounded_cmd_with_env(
     args: &[&str],
     env_profile: ProbeEnv,
 ) -> Result<(bool, String), String> {
+    if env_profile == ProbeEnv::UnitSummary
+        && env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|value| {
+            !value.as_bytes().starts_with(b"unix:path=/")
+                || value.as_bytes().contains(&b';')
+                || safe_dbus_address(&value).is_none()
+        })
+    {
+        return Err("unsupported session transport".into());
+    }
     let resolved = resolve_executable_in(program, OsStr::new(SANITIZED_PATH))
         .ok_or_else(|| format!("refusing to execute unresolved or invalid program '{program}'"))?;
     let mut cmd = Command::new(&resolved);
     cmd.args(args);
     apply_sanitized_env(&mut cmd, env_profile);
+    let stream = || {
+        if env_profile == ProbeEnv::ConfigStatus {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        }
+    };
     cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(stream())
+        .stderr(stream())
         .kill_on_drop(true);
     let mut child = cmd
         .spawn()
@@ -208,22 +231,18 @@ pub(in crate::doctor) async fn run_bounded_cmd_with_env(
     let waited = tokio::time::timeout(PROBE_TIMEOUT, async {
         let read_out = async {
             match stdout_pipe {
-                Some(pipe) => drain_async_bounded(pipe, MAX_DOCTOR_CMD_STREAM_BYTES)
-                    .await
-                    .unwrap_or_default(),
-                None => Vec::new(),
+                Some(pipe) => drain_async_bounded(pipe, MAX_DOCTOR_CMD_STREAM_BYTES).await,
+                None => Ok(Vec::new()),
             }
         };
         let read_err = async {
             match stderr_pipe {
-                Some(pipe) => drain_async_bounded(pipe, MAX_DOCTOR_CMD_STREAM_BYTES)
-                    .await
-                    .unwrap_or_default(),
-                None => Vec::new(),
+                Some(pipe) => drain_async_bounded(pipe, MAX_DOCTOR_CMD_STREAM_BYTES).await,
+                None => Ok(Vec::new()),
             }
         };
         let (status_res, raw_out, raw_err) = tokio::join!(child.wait(), read_out, read_err);
-        status_res.map(|st| (st, raw_out, raw_err))
+        Ok::<_, std::io::Error>((status_res?, raw_out?, raw_err?))
     })
     .await;
     let (status, raw_out, raw_err) = match waited {
@@ -242,6 +261,18 @@ pub(in crate::doctor) async fn run_bounded_cmd_with_env(
             ));
         }
     };
+    if matches!(env_profile, ProbeEnv::Priorities | ProbeEnv::UnitSummary) {
+        // A missing optional service can fail a systemctl batch. Keep only
+        // complete, known stdout blocks from unaffected units. Journal
+        // counts, on the other hand, need a complete and successful sample.
+        if raw_out.len() >= MAX_DOCTOR_CMD_STREAM_BYTES
+            || (env_profile == ProbeEnv::Priorities && (!status.success() || !raw_err.is_empty()))
+        {
+            return Err("probe was incomplete".into());
+        }
+        let text = String::from_utf8(raw_out).map_err(|_| "invalid probe output")?;
+        return Ok((status.success(), text));
+    }
     let stdout = String::from_utf8_lossy(&raw_out);
     let stderr = String::from_utf8_lossy(&raw_err);
     let combined = match (stdout.trim().is_empty(), stderr.trim().is_empty()) {

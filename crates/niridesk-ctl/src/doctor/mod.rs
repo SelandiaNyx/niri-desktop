@@ -1,4 +1,4 @@
-//! Pure-Rust, zero-PII diagnostic sweep and `.tar.gz` support bundle exporter (`niridesk-ctl doctor`).
+//! Read-only diagnostic sweep and `.tar.gz` support bundle exporter (`niridesk-ctl doctor`).
 //!
 //! - **Owns**: Module facade re-exporting `types`, `topology`, `checks`, `collect`, `redact`,
 //!   `stage_probe`, and `archive` primitives, [`format_doctor_human`] (strict single-language
@@ -6,13 +6,16 @@
 //! - **Does NOT own**: CLI parsing (`crate::cli`), Chaos Monkey stress testing (`crate::monkey`),
 //!   or privileged/mutating OS changes (strictly read-only).
 //! - **Safety boundaries**: Zero `sudo`, zero `niridesk-sys` bloat (keeps CLI lean and zero-GTK),
-//!   D3cold-safe DRM GPU probing, fail-closed PII leak audit, and atomic `0o600` archive writes.
+//!   D3cold-safe GPU probing, separate summary probes and no-replace 0600 archives.
 
 mod archive;
 mod checks;
 mod collect;
+mod destination;
+mod export;
 mod redact;
 mod stage_probe;
+mod summary;
 mod topology;
 mod types;
 
@@ -25,8 +28,8 @@ use std::path::Path;
 use niridesk_design::{tr, tr_str};
 use niridesk_ipc::UiLocale;
 
-use crate::cli::{DoctorCliArgs, OutputFormat};
 use crate::actions::CtlError;
+use crate::cli::{DoctorCliArgs, OutputFormat};
 
 pub use archive::{DoctorBundleOutcome, render_summary_markdown, write_doctor_bundle};
 pub use collect::{
@@ -69,6 +72,14 @@ fn localize_check_detail(id: &str, detail: &str, locale: UiLocale) -> String {
         ("stage-engine", raw) if raw.ends_with("us") => {
             format!("响应延迟 {raw}")
         }
+        ("niri-config", "error") => "校验未完成".into(),
+        (_, "unknown") => "未能确认".into(),
+        (_, "failed") => "运行失败".into(),
+        (_, "activating") => "正在启动".into(),
+        (_, "deactivating") => "正在停止".into(),
+        (_, "reloading") => "正在重新加载".into(),
+        (_, "maintenance") => "正在维护".into(),
+        (_, "refreshing") => "正在刷新".into(),
         (_, "active") => "运行中".into(),
         (_, "inactive") => "未启用".into(),
         (_, "online") => "在线".into(),
@@ -143,25 +154,36 @@ pub fn format_doctor_human(
     out.trim_end().to_string()
 }
 
-/// Execute `niridesk-ctl doctor`, optionally exporting a zero-PII `.tar.gz` archive.
+/// Keep local details out of every export, including the JSON receipt.
 pub async fn execute_doctor(
     socket: &Path,
     args: DoctorCliArgs,
     format: OutputFormat,
     locale: UiLocale,
 ) -> Result<(), CtlError> {
+    if let Some(path) = args.bundle_path.as_deref() {
+        return export::execute(
+            socket,
+            path,
+            args.bundle_parent,
+            args.include_journal.then_some(args.journal_lines),
+            format,
+            locale,
+        )
+        .await;
+    }
     let ctx = RedactionContext::from_host();
     let report = run_doctor(socket, args.include_journal, args.journal_lines, &ctx).await;
-    let bundle = match args.bundle_path.as_deref() {
-        Some(path) => Some(write_doctor_bundle(path, &report, &ctx)?),
-        None => None,
-    };
+    let bundle: Option<DoctorBundleOutcome> = None;
     if format == OutputFormat::Json {
         let payload = serde_json::json!({
             "report": report,
             "bundle": bundle,
         });
-        println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_default()
+        );
     } else {
         println!("{}", format_doctor_human(&report, bundle.as_ref(), locale));
     }

@@ -1,6 +1,5 @@
 //! Card `"system-audit"` — 7-layer read-only system health diagnostic panel for Domain 10 Sub-Tab 3.
 
-use std::cell::Cell;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -10,14 +9,7 @@ use niridesk_ipc::UiLocale;
 use niridesk_sys::{SystemHealthAuditReport, run_seven_layer_health_audit};
 
 use super::super::{ConfigsAuditHooks, format_hero_audit_badge};
-use super::doctor_export::{
-    default_doctor_bundle_path, ensure_tar_gz_extension, export_doctor_bundle_via_ctl,
-    format_doctor_bundle_success,
-};
-use super::helpers::{
-    PAC_ERROR_MAX_CHARS, PAC_PATH_MAX_CHARS, audit_row_jump_target, sanitize_audit_text,
-    sanitize_pacnew_display_text, severity_badge_copy,
-};
+use super::helpers::{audit_row_jump_target, sanitize_audit_text, severity_badge_copy};
 use crate::domains::home_dashboard::deep_link_destination_label;
 use crate::domains::{
     BadgeKind, DomainCoordinator, build_list, build_section_card, clear_box_children,
@@ -47,174 +39,13 @@ pub(in super::super) fn build_health_audit_card(
     audit_summary_badge.add_css_class("nd-tabular");
     audit_hdr.append(&audit_summary_badge);
 
-    let btn_run_audit =
-        make_pill_button(tr(loc, "执行七层系统诊断", "Run 7-Layer Health Audit"), true);
+    let btn_run_audit = make_pill_button(
+        tr(loc, "执行七层系统诊断", "Run 7-Layer Health Audit"),
+        true,
+    );
     audit_hdr.append(&btn_run_audit);
 
-    // Compact zero-PII diagnostic bundle export strip (delegates to `niridesk-ctl doctor --bundle`).
-    let bundle_strip = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    bundle_strip.add_css_class("nd-inset");
-    bundle_strip.set_hexpand(true);
-
-    let bundle_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
-    bundle_row.set_hexpand(true);
-    bundle_row.set_valign(gtk4::Align::Center);
-
-    let bundle_copy = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-    bundle_copy.set_hexpand(true);
-    let bundle_title = gtk4::Label::new(Some(tr(loc, "脱敏排障诊断包", "Zero-PII Support Bundle")));
-    bundle_title.add_css_class("nd-row-title");
-    bundle_title.set_halign(gtk4::Align::Start);
-    let bundle_desc = gtk4::Label::new(Some(tr(
-        loc,
-        "聚合系统拓扑、合成器校验、服务状态与近期警告并剥离隐私信息，一键导出可安全分享的 tar.gz 档案。",
-        "Packages redacted topology, Niri validation, unit status, and recent warnings into a safe .tar.gz archive.",
-    )));
-    bundle_desc.add_css_class("nd-caption");
-    bundle_desc.set_halign(gtk4::Align::Start);
-    bundle_desc.set_wrap(true);
-    bundle_desc.set_xalign(0.0);
-    bundle_copy.append(&bundle_title);
-    bundle_copy.append(&bundle_desc);
-
-    let btn_export_doctor =
-        make_pill_button(tr(loc, "导出脱敏诊断包", "Export Support Bundle"), false);
-    btn_export_doctor.set_valign(gtk4::Align::Center);
-    if runtime.read_only_mode {
-        btn_export_doctor.set_sensitive(false);
-        btn_export_doctor.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
-    }
-
-    bundle_row.append(&bundle_copy);
-    bundle_row.append(&btn_export_doctor);
-    bundle_strip.append(&bundle_row);
-
-    let bundle_status_lbl = gtk4::Label::new(None);
-    bundle_status_lbl.add_css_class("nd-caption");
-    bundle_status_lbl.set_halign(gtk4::Align::Start);
-    bundle_status_lbl.set_wrap(true);
-    bundle_status_lbl.set_xalign(0.0);
-    bundle_status_lbl.set_visible(false);
-    bundle_strip.append(&bundle_status_lbl);
-
-    let bundle_path_lbl = gtk4::Label::new(None);
-    bundle_path_lbl.add_css_class("nd-caption");
-    bundle_path_lbl.add_css_class("nd-user-content");
-    bundle_path_lbl.set_halign(gtk4::Align::Start);
-    bundle_path_lbl.set_visible(false);
-    configure_ellipsize(&bundle_path_lbl, 64);
-    bundle_strip.append(&bundle_path_lbl);
-
-    audit_body.append(&bundle_strip);
-
-    let bundle_busy = Rc::new(Cell::new(false));
-    {
-        let rt = runtime.clone();
-        let coord_b = coord.clone();
-        let busy_r = Rc::clone(&bundle_busy);
-        let st_lbl = bundle_status_lbl;
-        let path_lbl = bundle_path_lbl;
-
-        btn_export_doctor.connect_clicked(move |btn| {
-            if rt.read_only_mode || busy_r.get() {
-                return;
-            }
-            let def_path = default_doctor_bundle_path();
-            let dialog = gtk4::FileDialog::builder()
-                .title(tr(
-                    loc,
-                    "导出脱敏排障诊断包 (tar.gz)",
-                    "Export Zero-PII Support Bundle (.tar.gz)",
-                ))
-                .modal(true)
-                .build();
-            if let Some(parent_dir) = def_path.parent() {
-                dialog.set_initial_folder(Some(&gtk4::gio::File::for_path(parent_dir)));
-            }
-            if let Some(fname) = def_path.file_name().and_then(|s| s.to_str()) {
-                dialog.set_initial_name(Some(fname));
-            }
-            let parent_win = btn.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
-            let rt_c = rt.clone();
-            let coord_c = coord_b.clone();
-            let busy_c = Rc::clone(&busy_r);
-            let btn_w = btn.downgrade();
-            let st_c = st_lbl.clone();
-            let path_c = path_lbl.clone();
-
-            dialog.save(parent_win.as_ref(), gtk4::gio::Cancellable::NONE, move |res| {
-                if busy_c.get() {
-                    return;
-                }
-                let Ok(file) = res else {
-                    return;
-                };
-                let Some(selected_path) = file.path() else {
-                    return;
-                };
-                let dest_path = ensure_tar_gz_extension(selected_path);
-                let sock_path = rt_c.socket_path.clone();
-
-                busy_c.set(true);
-                if let Some(btn_c) = btn_w.upgrade() {
-                    btn_c.set_sensitive(false);
-                    btn_c.set_label(tr(loc, "导出中…", "Exporting…"));
-                }
-                st_c.remove_css_class("error");
-                st_c.set_visible(true);
-                st_c.set_text(tr(
-                    loc,
-                    "正在采集系统健康信息并执行脱敏打包…",
-                    "Collecting diagnostics and writing redacted archive…",
-                ));
-                path_c.set_visible(false);
-
-                let busy_done = Rc::clone(&busy_c);
-                let btn_done = btn_w.clone();
-                let st_done = st_c.clone();
-                let path_done = path_c.clone();
-                let coord_done = coord_c.clone();
-                coord_c.spawn_scoped(
-                    &rt_c,
-                    async move { export_doctor_bundle_via_ctl(dest_path, sock_path).await },
-                    move |exp_res| {
-                        busy_done.set(false);
-                        if let Some(btn_done) = btn_done.upgrade() {
-                            btn_done.set_label(tr(loc, "导出脱敏诊断包", "Export Support Bundle"));
-                            btn_done.set_sensitive(true);
-                        }
-                        match exp_res {
-                            Ok(summary) => {
-                                let msg = format_doctor_bundle_success(&summary, loc);
-                                st_done.remove_css_class("error");
-                                st_done.set_text(&msg);
-                                st_done.set_visible(true);
-                                path_done.set_text(&sanitize_pacnew_display_text(
-                                    &summary.path,
-                                    PAC_PATH_MAX_CHARS,
-                                ));
-                                path_done.set_visible(true);
-                                coord_done.toast(&msg);
-                            }
-                            Err(err) => {
-                                st_done.add_css_class("error");
-                                let prefix = tr(loc, "导出脱敏诊断包失败", "Failed to export support bundle");
-                                let safe = sanitize_pacnew_display_text(&err, PAC_ERROR_MAX_CHARS);
-                                st_done.set_text(&if safe.is_empty() {
-                                    prefix.to_string()
-                                } else {
-                                    format!("{prefix}: {safe}")
-                                });
-                                st_done.set_visible(true);
-                                path_done.set_visible(false);
-                                coord_done.toast(prefix);
-                            }
-                        }
-                    },
-                );
-            });
-        });
-    }
+    audit_body.append(&super::doctor_export::strip(runtime, coord, loc));
 
     let audit_rows_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     audit_rows_box.set_hexpand(true);

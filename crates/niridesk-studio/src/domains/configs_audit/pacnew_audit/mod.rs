@@ -3,12 +3,12 @@
 //!
 //! - **Submodules**:
 //!   - [`helpers`]: Audit row deep-link resolution, severity/status badges, and single-language sanitizer.
-//!   - [`doctor_export`]: Zero-PII diagnostic `.tar.gz` bundle export bridge via `niridesk-ctl`.
+//!   - [`doctor_export`]: Summary-only diagnostic `.tar.gz` bundle export bridge via `niridesk-ctl`.
 //!   - [`health_card`]: Card `"system-audit"` 7-layer read-only diagnostic panel.
 //!   - [`pacnew_card`]: Card `"pacnew-resolver"` `/etc` scanner, collapsible diff inspector, and refresh loop.
 //!   - [`pacnew_rows`]: Per-entry row builder with explicit inspection and authenticated, reversible edits.
 //! - **Safety boundaries**: Never invokes `pkexec` during initial render or `read_only_mode`,
-//!   never overwrites critical authentication files, and never accesses paths outside `/etc`.
+//!   keeps package review separate from explicit, new-file-only diagnostic exports.
 
 mod doctor_export;
 mod health_card;

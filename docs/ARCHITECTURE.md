@@ -267,6 +267,13 @@ Stage 直接使用协议与文件库。Wayland 的剪贴板和空闲工作线程
 - 按 [pacman 的配置文件处理规则](https://archlinux.org/pacman/pacman.8.html) 区分候选与保留的旧版本。`.pacsave` 仅比较。`.pacnew` 只有现行文件存在、属于已审阅范围、完整保留原有每一行及顺序，且双向通过目标策略时才可增补。用户在全文视图确认后，后台重新比对两个文件，不把候选路径交给授权程序。写入内容以审阅版本为准，保留候选。撤销见[配置编辑和撤销](#16-配置编辑和撤销)。
 - [PAM 规则](https://man.archlinux.org/man/pam.d.5.en)可引用其他服务，也可按条件改变执行顺序。界面区分本地明确规则、间接引用、缺失与不可判断。只读检查不解释完整认证链，不修改指纹登录策略，不代表用户登录或解锁。登录器切换限制见[安装说明](INSTALL.md)。
 
+### 诊断摘要包
+
+- `niridesk-ctl doctor --bundle` 和 Studio 的系统健康检查共用 `niridesk.doctor.v2`。归档和本地回执中的报告都由固定字段重新生成。保留内核主次版本、按 GiB 向上取整的内存、显卡和输出数量、合成器校验结果、受管服务状态、会话标记、桌面响应与健康检查。校验器的输出直接丢弃，桌面只取一次响应。归档排除原文、路径、登录名、窗口及软件清单、主题、连接器名称、进程号和硬件标识。系统特征组合仍可能辨认设备。
+- 导出默认跳过日志。勾选统计或显式使用 `--journal-lines` 时，仅统计桌面和合成器用户服务中最近指定数量的警告及更严重事件。按 [journalctl 的字段选择约定](https://www.freedesktop.org/software/systemd/man/251/journalctl.html) 使用 `--output=cat --output-fields=PRIORITY`。只有已识别的 251 或更高版本才尝试。严格接受 0 到 4 之间单个数字加换行，失败时不改用其他输出格式。空结果表示未见可读事件，不能证明系统没有警告。
+- 只在现有、属于本人的目录内创建文件。拒绝符号链接、上级跳转、可由他人写入的目标目录与已占用的名称。固定目录句柄后用同目录临时文件、同步、原子拒绝覆盖和逐字节回读发布。文件和归档内的普通文件均为 `0600`，归档统一去除用户、组名和时间。Studio 通过版本参数绑定选择的父目录，旧控制器会在写入前拒绝。仅本地交接核对路径、大小和已发布文件的身份。超时或核实失败时不自动重试或移除文件。
+- 普通 `doctor` 保留本机诊断行为。独立诊断输出可能包含外部工具详情。导出回执也会显示所选路径。分享前请检查归档内容，文件未经加密。参见[排障与导出](MAINTENANCE.md#诊断摘要包)。
+
 ## 20. 输入法安装与隐私
 
 - 输入法套装共用软件包页的预演、清单和写入锁。安装前后分开核对，不在安装成功后自动保存偏好。缺少云拼音字段时按[上游默认值](https://github.com/fcitx/fcitx5-chinese-addons/blob/master/im/pinyin/pinyin.h#L179)关闭。开启联网或切换服务时先列出接收方，撤销也要复核。
@@ -291,6 +298,8 @@ USB 余量、PulseAudio 缓冲下限与回声消除各自持有版本化文件�
 ## 23. 外设、电池和系统身份
 
 后台显示只使用已经运行的 UPower 与 BlueZ。服务在读取间隙更换所有者时丢弃结果，避免激活休眠服务或混用两次枚举。按地址或稳定系统路径核对同一设备，保留无可靠关联的同名设备。内核中的 [HID 电池查询](https://github.com/torvalds/linux/blob/master/drivers/hid/hid-input.c#L410-L484) 可能在读取时与硬件通信。只有用户选择并确认后才查询该外设。系统电池路径参考 [systemd](https://github.com/systemd/systemd/blob/main/src/shared/battery-util.c#L66-L84) 与 [Waybar](https://github.com/Alexays/Waybar/blob/master/src/modules/battery.cpp#L128-L150) 对设备范围的筛选，固定由系统类链接指向的目录，再按电池类型、设备范围、总线和在位状态过滤。锁屏、登录页共用同一聚合结果。同单位按容量加权，混合单位分别折算后取平均。
+
+Studio 启动、切换设置和自检都不枚举 `hidraw`。选择检查鼠标时才从内核读取报告描述、标识与权限，候选中可能包括键盘。只向卡片返回可关联的鼠标与访问状态。切走页面后丢弃未完成的结果，读取电量和更改设置各需单独确认。
 
 灯光控制器的厂商和产品编号不足以证明协议。[同一编号还用于集线器](https://github.com/CalcProgrammer1/OpenRGB/blob/master/Controllers/LianLiController/LianLiControllerDetect.cpp)，因此 ENE 路径只预览。鼠标控制还要求 USB 接口、HID 应用、报告长度与打开前后的设备身份匹配。Studio 对照[设备协议](https://github.com/openrazer/openrazer/blob/master/driver/razermouse_driver.c)读取设置，再逐项确认实际值。失败时只尝试恢复仍能核实的本次修改。有歧义时要求重新读取。命令行的显式板载档位写入与 Studio 的灵敏度设置分开。
 
@@ -371,6 +380,7 @@ USB 余量、PulseAudio 缓冲下限与回声消除各自持有版本化文件�
 ## 32 处理器与显卡采样
 
 - `/proc/stat` 按逻辑处理器编号匹配前后两帧。新上线、计数回退或上一帧缺失时先建立基线。客机时间已计入用户时间，不能重复相加。
+- 栏上温度项按一轮查询共享传感器样本。先匹配名称，只读取已识别的处理器、主板和允许轮询的显卡。磁盘和未知来源只供手动检查，值缺失时不显示猜测读数。
 - Linux [CPUFreq](https://docs.kernel.org/admin-guide/pm/cpufreq.html) 的一次调频可能覆盖多个逻辑处理器。优先枚举 `policyN`，按实际在线成员数加权频率。没有策略目录时才读取旧式每核路径。汇总读数不能作为写入依据。在线集合变化时重建缓存。
 - **调频与加速**。用户主动检查时，Studio 逐组列出 `affected_cpus` 和含离线成员的 `related_cpus`，与整机在线及在场列表交叉核对。同名驱动可以有多组。每次只审阅、授权一个字段。整机加速单独列出，有分组开关、范围不明或成员离线时禁止整机更改。
 - [Intel](https://docs.kernel.org/admin-guide/pm/intel_pstate.html) 与 [AMD](https://docs.kernel.org/admin-guide/pm/amd-pstate.html) 主动调频可能随调速器切换而重写能效偏好。无法保证恢复时禁止切换。能效仅接受可原样读回的具名选项，禁止代换调速器、猜测锁定读数或覆盖动态管理。`no_turbo` 的开关极性相反，可能改变最低性能限制时也不写入。

@@ -8,9 +8,12 @@
 //!     timeout + kill-on-timeout, and `128 B` stdout cap; when `user_bus` is true, allowlisted
 //!     `XDG_RUNTIME_DIR` (absolute, no control chars) and `DBUS_SESSION_BUS_ADDRESS` (non-blank,
 //!     no control chars) are selectively forwarded after `env_clear()`.
+//!   - `SysfsThermal` shares one query-filtered reading per class entry and polling cycle.
 //!   - `FileText` rejects relative paths, `..`, symlinks (`O_NOFOLLOW`), and paths outside
 //!     allowlisted runtime/state/sysfs directories.
 //!   - `LocalTcpPort` connects strictly to loopback `127.0.0.1` with a `200ms` timeout.
+
+mod thermal;
 
 use std::fs::{self, OpenOptions};
 use std::io::Read;
@@ -25,7 +28,7 @@ use crate::fs_safe;
 
 use super::config::{
     DeclarativeProbeKind, DeclarativeStatusCapsule, MAX_CAPSULE_PROBE_BYTES, RailLayoutConfig,
-    is_valid_systemd_unit, is_valid_thermal_zone_query, sanitize_single_line,
+    is_valid_systemd_unit, sanitize_single_line,
 };
 
 const SYSTEMCTL_TIMEOUT: Duration = Duration::from_millis(1200);
@@ -189,60 +192,22 @@ fn probe_systemd_unit(unit: &str, user_bus: bool) -> (bool, String) {
     (active, detail)
 }
 
-fn probe_sysfs_thermal(sysfs_root: &Path, zone_name: &str) -> Option<(i16, String)> {
-    let query = zone_name.trim().to_ascii_lowercase();
-    if !is_valid_thermal_zone_query(&query) {
-        return None;
-    }
-    let mut best: Option<(i16, String)> = None;
-    let mut scan_pair = |label: String, temp_path: PathBuf| {
-        let raw = fs_safe::read_string_bounded_strict(&temp_path, 4 * 1024, false).ok()?;
-        let milli = raw.trim().parse::<i64>().ok()?;
-        let deg_c = i16::try_from(milli / 1000).ok()?;
-        if !(-20..=140).contains(&deg_c) {
-            return None;
-        }
-        if !query.is_empty() && !label.to_ascii_lowercase().contains(&query) {
-            return None;
-        }
-        if best.as_ref().is_none_or(|(prev, _)| deg_c > *prev) {
-            best = Some((deg_c, label));
-        }
-        Some(())
-    };
-
-    if let Ok(entries) = fs::read_dir(sysfs_root.join("class/thermal")) {
-        for entry in entries.filter_map(Result::ok).take(128) {
-            let p = entry.path();
-            if !entry.file_name().to_string_lossy().starts_with("thermal_zone") {
-                continue;
-            }
-            let name = fs_safe::read_string_bounded_strict(&p.join("type"), 4 * 1024, false)
-                .ok()
-                .map(|s| sanitize_single_line(&s, 48))
-                .unwrap_or_default();
-            let _ = scan_pair(name, p.join("temp"));
-        }
-    }
-    if let Ok(entries) = fs::read_dir(sysfs_root.join("class/hwmon")) {
-        for entry in entries.filter_map(Result::ok).take(128) {
-            let p = entry.path();
-            let name = fs_safe::read_string_bounded_strict(&p.join("name"), 4 * 1024, false)
-                .ok()
-                .map(|s| sanitize_single_line(&s, 48))
-                .unwrap_or_default();
-            let _ = scan_pair(name, p.join("temp1_input"));
-        }
-    }
-    best
-}
-
 /// Evaluate a single declarative status capsule with injectable roots for deterministic testing.
 pub fn evaluate_declarative_capsule_in(
     cap: &DeclarativeStatusCapsule,
     sysfs_root: &Path,
     allowed_file_roots: &[PathBuf],
     allow_systemctl: bool,
+) -> EvaluatedRailCapsule {
+    let readings = thermal::Readings::capture(sysfs_root, [cap]);
+    evaluate(cap, allowed_file_roots, allow_systemctl, &readings)
+}
+
+fn evaluate(
+    cap: &DeclarativeStatusCapsule,
+    allowed_file_roots: &[PathBuf],
+    allow_systemctl: bool,
+    readings: &thermal::Readings,
 ) -> EvaluatedRailCapsule {
     let label = sanitize_single_line(&cap.label, 8);
     match &cap.probe {
@@ -297,7 +262,7 @@ pub fn evaluate_declarative_capsule_in(
             }
         }
         DeclarativeProbeKind::SysfsThermal { zone_name, warn_c } => {
-            if let Some((deg_c, source)) = probe_sysfs_thermal(sysfs_root, zone_name) {
+            if let Some((deg_c, source)) = readings.peak(zone_name) {
                 let warn = deg_c >= *warn_c;
                 let text = format!("{label} {deg_c}°");
                 EvaluatedRailCapsule {
@@ -367,12 +332,12 @@ pub fn evaluate_declarative_capsule(cap: &DeclarativeStatusCapsule) -> Evaluated
 /// Evaluate all enabled capsules in `cfg`, omitting inactive ones when `hide_when_inactive` is set.
 pub fn evaluate_enabled_capsules(cfg: &RailLayoutConfig) -> Vec<EvaluatedRailCapsule> {
     let allowed = default_allowed_file_roots();
-    cfg.sanitized()
-        .capsules
-        .iter()
-        .filter(|cap| cap.enabled)
+    let cfg = cfg.sanitized();
+    let enabled = cfg.capsules.iter().filter(|cap| cap.enabled);
+    let readings = thermal::Readings::capture(Path::new("/sys"), enabled.clone());
+    enabled
         .filter_map(|cap| {
-            let res = evaluate_declarative_capsule_in(cap, Path::new("/sys"), &allowed, true);
+            let res = evaluate(cap, &allowed, true, &readings);
             if cap.hide_when_inactive && !res.active {
                 None
             } else {

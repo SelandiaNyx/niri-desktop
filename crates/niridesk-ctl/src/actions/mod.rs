@@ -72,7 +72,8 @@ pub enum CtlError {
     #[error("monkey suite failed: {0}")]
     Monkey(String),
 
-    #[error("doctor diagnostics failed: {0}")]
+    // Export failures are already localized and must not echo external text.
+    #[error("{0}")]
     Doctor(String),
 }
 

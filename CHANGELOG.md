@@ -5,9 +5,16 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Diagnostic exports
+
+- Studio and `niridesk-ctl doctor --bundle` create a new, unencrypted summary archive. No log messages, configuration excerpts or environment values are included. Recent event counts are optional. Review system details before sharing.
+- Refuse existing files and symlinked directories. Studio checks the saved file and requires a compatible controller before starting an export.
+
 ### Studio startup, storage and gallery exports
 
 - Move overview readings off the GTK thread. Load partition sizes and individual sensors on request. Distinguish unmounting one filesystem from removing a whole drive.
+- Only inspect raw input device descriptors after an explicit mouse check. Ignore pending results after leaving the page.
+- Check temperature source names before reading sensors. Share samples across matching Rail items and skip storage devices, unknown chips and sleeping graphics cards.
 - Export 28 demo screenshots in two languages with no live hydration. Wait for a fresh frame for each page and reject duplicate frames, stale paths and existing file names.
 - Review thumbnail caches and home trash only on request. Choose individual trash items before permanent deletion. Preserve unrecognized entries, different mounts and files added after review.
 

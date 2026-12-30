@@ -162,6 +162,9 @@ fn serialized_nodes_never_authorize_mouse_commands_or_grant_access() {
     }
     assert!(eligible_mice(&devices).is_empty());
     for loc in UiLocale::ALL {
+        let scan = super::rgb_helpers::MouseScan::from_devices(devices.clone(), loc);
+        assert!(scan.detected && scan.mice.is_empty());
+        assert!(!scan.summary.1.contains("hidraw5"));
         let d_loc = to_design_locale(loc);
         for snapshot in [None, Some(&[][..]), Some(devices.as_slice())] {
             let (kind, summary) = format_rgb_summary_badge(snapshot, loc);

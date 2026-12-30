@@ -1,49 +1,69 @@
-//! Zero-PII diagnostic `.tar.gz` bundle export bridge from Studio (`"system-audit"`) to
-//! `niridesk-ctl --json doctor --bundle <path>`.
-//!
-//! - **What this file owns**:
-//!   - Default timestamped destination path (`default_doctor_bundle_path`).
-//!   - Safe `.tar.gz` extension normalizer (`ensure_tar_gz_extension`).
-//!   - Sibling / `PATH` resolver for `niridesk-ctl` (`resolve_niridesk_ctl_binary`).
-//!   - Bounded, timed async runner (`export_doctor_bundle_via_ctl`) delegating to
-//!     `niridesk_sys::polkit::run_command_output_bounded_async` (`kill_on_drop(true)`, bounded reap,
-//!     and concurrent capped stream draining that prevents pipe deadlocks & premature `SIGPIPE`).
-//!   - Strict JSON response parser (`parse_doctor_bundle_json`) and single-language copy helper
-//!     (`format_doctor_bundle_success`).
-//! - **Explicitly does NOT own**: PII redaction rules, DRM/sysfs probing, or `.tar.gz` creation
-//!   (all delegated strictly to `niridesk-ctl doctor` so zero logic is duplicated).
-//! - **Safety boundaries**: Zero shell invocation, zero `sudo`, strict absolute binary resolution
-//!   (rejecting relative/`..`/control-char `PATH` entries), `env_clear()` with minimal validated
-//!   session allowlist (`HOME`, `XDG_CONFIG_HOME`, `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`,
-//!   `WAYLAND_DISPLAY`, `NIRI_SOCKET`), `--opt=<path>` form immune to leading `-`, hard 20s timeout
-//!   with explicit kill and bounded reap, and `512 KiB` stream cap.
+//! Bridge for the system-audit card. All file and subprocess work runs
+//! on the background runtime. Studio pins the selected parent and requires
+//! a v2 controller before the first write. Neither output stream is echoed.
+
+mod receipt;
+#[cfg(test)]
+mod tests;
+mod ui;
 
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::default_bundle_export_path;
+use niridesk_sys::fs_safe::{self, transaction::Directory};
 use niridesk_sys::polkit::{PkexecError, run_command_output_bounded_async};
+use serde::Deserialize;
 use tokio::process::Command;
 
 use crate::domains::sanitize::is_bidi_or_invisible_format;
 use crate::i18n_helpers::format_bytes_compact;
 
-const CTL_BUNDLE_TIMEOUT: Duration = Duration::from_secs(20);
-const MAX_CTL_STREAM_BYTES: usize = 512 * 1024;
-const SANITIZED_CTL_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+pub(super) use ui::strip;
 
-/// Summary returned by `niridesk-ctl --json doctor --bundle <path>`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+const CTL_BUNDLE_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_CTL_STREAM_BYTES: usize = 64 * 1024;
+const SANITIZED_CTL_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+const JOURNAL_LIMIT: u16 = 120;
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(in crate::domains::configs_audit) struct DoctorBundleSummary {
     pub path: String,
     pub bytes: u64,
     pub entries: usize,
     pub redactions_applied: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Issue {
+    Chooser,
+    Name,
+    Folder,
+    Occupied,
+    Changed,
+    Missing,
+    Incompatible,
+    Timeout,
+    Unverified,
+    Prepare,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Journal {
+    Skipped,
+    Unavailable,
+    NoVisibleEntries,
+    Counted(u16),
+}
+
+struct Saved {
+    summary: DoctorBundleSummary,
+    journal: Journal,
 }
 
 /// Convert Unix epoch seconds into UTC `YYYYMMDD-HHMMSS` using Howard Hinnant's civil-date formula.
@@ -67,16 +87,12 @@ fn format_utc_stamp(epoch_secs: u64) -> String {
     format!("{year:04}{m:02}{d:02}-{hour:02}{minute:02}{second:02}")
 }
 
-/// Default save path for a zero-PII diagnostic archive under the user's Documents directory.
+/// Supply a name only. The native chooser manages the initial directory.
 pub(super) fn default_doctor_bundle_path() -> PathBuf {
-    let base_dir = default_bundle_export_path()
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    base_dir.join(format!("niridesk-doctor-{}.tar.gz", format_utc_stamp(secs)))
+    PathBuf::from(format!("niridesk-doctor-{}.tar.gz", format_utc_stamp(secs)))
 }
 
 /// Ensure user-selected archive path ends with `.tar.gz` or `.tgz`.
@@ -113,169 +129,175 @@ fn is_safe_wayland_display(val: &OsStr) -> bool {
         }
 }
 
-fn is_executable_file(path: &Path) -> bool {
-    std::fs::metadata(path)
-        .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+fn safe_text(raw: &str) -> bool {
+    !raw.is_empty()
+        && !raw.chars().any(|ch| {
+            ch.is_control()
+                || is_bidi_or_invisible_format(ch)
+                || matches!(ch, '\u{2028}' | '\u{2029}')
+        })
 }
 
-/// Locate sibling `niridesk-ctl` next to `niridesk-studio`, falling back to strict absolute `PATH`.
-pub(super) fn resolve_niridesk_ctl_binary() -> Option<PathBuf> {
-    if let Ok(exe) = env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let sibling = dir.join("niridesk-ctl");
-        if is_safe_abs_path(sibling.as_os_str()) && is_executable_file(&sibling) {
-            return Some(sibling);
-        }
-    }
-    let path_var = env::var_os("PATH")?;
-    for dir in env::split_paths(&path_var) {
-        if !is_safe_abs_path(dir.as_os_str()) {
-            continue;
-        }
-        let candidate = dir.join("niridesk-ctl");
-        if is_executable_file(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
-/// Parse the `bundle` object from `niridesk-ctl --json doctor --bundle <path>`.
-pub(in crate::domains::configs_audit) fn parse_doctor_bundle_json(
-    raw: &str,
-) -> Result<DoctorBundleSummary, String> {
-    let val: serde_json::Value =
-        serde_json::from_str(raw).map_err(|e| format!("invalid doctor JSON output: {e}"))?;
-    let Some(bundle) = val.get("bundle").and_then(serde_json::Value::as_object) else {
-        return Err("doctor response did not include a bundle summary".to_string());
+fn trusted_controller(path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
     };
-    let raw_path = bundle
-        .get("path")
-        .and_then(serde_json::Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "bundle summary missing path".to_string())?;
-    // Fail closed: never return or echo hostile paths carrying controls or Bidi/format chars.
-    if raw_path
-        .chars()
-        .any(|c| c.is_control() || is_bidi_or_invisible_format(c))
-    {
-        return Err("bundle summary path contains invalid control or format characters".to_string());
-    }
-    let path = raw_path.to_string();
-    let bytes = bundle
-        .get("bytes")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| "bundle summary missing bytes".to_string())?;
-    let entries_u64 = bundle
-        .get("entries")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| "bundle summary missing entries".to_string())?;
-    let redactions_u64 = bundle
-        .get("redactions_applied")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| "bundle summary missing redactions_applied".to_string())?;
-    Ok(DoctorBundleSummary {
-        path,
-        bytes,
-        entries: usize::try_from(entries_u64).unwrap_or(usize::MAX),
-        redactions_applied: usize::try_from(redactions_u64).unwrap_or(usize::MAX),
-    })
+    let Some((file, dir)) = std::fs::symlink_metadata(path)
+        .ok()
+        .zip(std::fs::symlink_metadata(parent).ok())
+    else {
+        return false;
+    };
+    let uid = fs_safe::effective_uid();
+    is_safe_abs_path(path.as_os_str())
+        && file.is_file()
+        && dir.is_dir()
+        && (file.uid() == uid || file.uid() == 0)
+        && (dir.uid() == uid || dir.uid() == 0)
+        && file.mode() & 0o6022 == 0
+        && file.mode() & 0o111 != 0
+        && dir.mode() & 0o022 == 0
 }
 
-/// Invoke `niridesk-ctl --json doctor --bundle <dest>` asynchronously with bounded timeout/output.
-pub(super) async fn export_doctor_bundle_via_ctl(
-    dest_path: PathBuf,
-    socket_path: PathBuf,
-) -> Result<DoctorBundleSummary, String> {
-    let bin = resolve_niridesk_ctl_binary()
-        .ok_or_else(|| "niridesk-ctl executable not found next to Studio or in PATH".to_string())?;
+fn resolve_niridesk_ctl_binary() -> Option<PathBuf> {
+    // A graphical login PATH may contain application-controlled directories.
+    // Prefer our own installation and then the usual system installations.
+    let sibling = env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("niridesk-ctl")));
+    sibling
+        .into_iter()
+        .chain([
+            PathBuf::from("/usr/bin/niridesk-ctl"),
+            PathBuf::from("/usr/local/bin/niridesk-ctl"),
+        ])
+        .find(|file| trusted_controller(file))
+}
 
-    if dest_path.as_os_str().is_empty()
-        || dest_path
-            .as_os_str()
-            .as_bytes()
-            .iter()
-            .any(u8::is_ascii_control)
-    {
-        return Err("invalid diagnostic bundle destination path".to_string());
-    }
-    if !socket_path.as_os_str().is_empty()
-        && socket_path
-            .as_os_str()
-            .as_bytes()
-            .iter()
-            .any(u8::is_ascii_control)
-    {
-        return Err("invalid IPC socket path".to_string());
-    }
-
-    let mut cmd = Command::new(&bin);
+fn controller_command(
+    bin: &Path,
+    path: &Path,
+    socket: &Path,
+    parent: (u64, u64),
+    counts: bool,
+) -> Result<Command, Issue> {
+    let mut cmd = Command::new(bin);
     cmd.env_clear()
         .env("PATH", SANITIZED_CTL_PATH)
         .env("LC_ALL", "C")
         .env("NO_COLOR", "1");
-    for key in ["HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "NIRI_SOCKET"] {
+    if let Ok(home) = fs_safe::resolve_home_dir_trusted() {
+        cmd.env("HOME", home);
+    }
+    for key in ["XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "NIRI_SOCKET"] {
         if let Some(val) = env::var_os(key).filter(|v| is_safe_abs_path(v)) {
             cmd.env(key, val);
         }
     }
-    if let Some(val) = env::var_os("DBUS_SESSION_BUS_ADDRESS").filter(|v| is_safe_env_value(v)) {
-        cmd.env("DBUS_SESSION_BUS_ADDRESS", val);
+    if let Some(val) = env::var_os("DBUS_SESSION_BUS_ADDRESS") {
+        let bus = val
+            .to_str()
+            .filter(|text| {
+                text.starts_with("unix:path=/") && !text.contains(';') && safe_text(text)
+            })
+            .unwrap_or("unix:path=/dev/null");
+        cmd.env("DBUS_SESSION_BUS_ADDRESS", bus);
     }
     if let Some(val) = env::var_os("WAYLAND_DISPLAY").filter(|v| is_safe_wayland_display(v)) {
         cmd.env("WAYLAND_DISPLAY", val);
     }
-    if !socket_path.as_os_str().is_empty() {
+    if !socket.as_os_str().is_empty() {
+        if !socket.to_str().is_some_and(safe_text) {
+            return Err(Issue::Prepare);
+        }
         let mut sock_arg = OsString::from("--socket=");
-        sock_arg.push(&socket_path);
+        sock_arg.push(socket);
         cmd.arg(sock_arg);
     }
-    let mut bundle_arg = OsString::from("--bundle=");
-    bundle_arg.push(&dest_path);
-    cmd.args(["--json", "doctor"]).arg(bundle_arg);
+    // Never retry without this guard. A legacy controller could otherwise
+    // overwrite an existing name before the JSON version can be checked.
+    cmd.args(["--json", "doctor"])
+        .arg(format!("--bundle-parent-v2={},{}", parent.0, parent.1));
+    if counts {
+        cmd.arg(format!("--journal-lines={JOURNAL_LIMIT}"));
+    } else {
+        cmd.arg("--no-journal");
+    }
+    let mut bundle = OsString::from("--bundle=");
+    bundle.push(path);
+    cmd.arg(bundle);
+    Ok(cmd)
+}
 
-    let out = match run_command_output_bounded_async(
+async fn export_doctor_bundle_via_ctl(
+    path: PathBuf,
+    socket: PathBuf,
+    counts: bool,
+) -> Result<Saved, Issue> {
+    let bin = resolve_niridesk_ctl_binary().ok_or(Issue::Missing)?;
+    run_controller(&bin, &path, &socket, counts).await
+}
+
+async fn run_controller(
+    bin: &Path,
+    path: &Path,
+    socket: &Path,
+    counts: bool,
+) -> Result<Saved, Issue> {
+    if !path.is_absolute() || !path.to_str().is_some_and(safe_text) {
+        return Err(Issue::Name);
+    }
+    let name = path.file_name().ok_or(Issue::Name)?;
+    let parent = path.parent().ok_or(Issue::Folder)?;
+    let dir = Directory::open(parent, fs_safe::effective_uid()).map_err(|_| Issue::Folder)?;
+    dir.require_absent(name).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::AlreadyExists {
+            Issue::Occupied
+        } else {
+            Issue::Folder
+        }
+    })?;
+    let identity = dir.identity().map_err(|_| Issue::Folder)?;
+    let cmd = controller_command(bin, path, socket, identity, counts)?;
+    let out = run_command_output_bounded_async(
         cmd,
         CTL_BUNDLE_TIMEOUT,
         MAX_CTL_STREAM_BYTES,
         "niridesk-ctl doctor --bundle",
     )
     .await
-    {
-        Ok(out) => out,
-        Err(PkexecError::TimedOut { .. }) => {
-            return Err("diagnostic bundle export timed out after 20s".to_string());
-        }
-        Err(err) => return Err(format!("failed to run niridesk-ctl: {err}")),
-    };
-    if !out.status.success() {
-        let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if detail.is_empty() {
-            format!("niridesk-ctl exited with status {}", out.status)
-        } else {
-            detail
-        });
+    .map_err(|err| match err {
+        PkexecError::TimedOut { .. } => Issue::Timeout,
+        _ => Issue::Unverified,
+    })?;
+    if out.status.code() == Some(2) {
+        return Err(Issue::Incompatible);
     }
-    let out_str = String::from_utf8_lossy(&out.stdout);
-    parse_doctor_bundle_json(&out_str)
+    if out.stdout.len() >= MAX_CTL_STREAM_BYTES {
+        return Err(Issue::Unverified);
+    }
+    if !out.status.success() {
+        return Err(receipt::failure(&out.stdout));
+    }
+    receipt::verified(&out.stdout, &dir, path, counts)
 }
 
-/// Format a pure single-language success summary (path is displayed in a separate
-/// `.nd-user-content` label so `zh_CN` / `en_US` static copy audits stay 100% pure).
+#[cfg(test)]
+pub(in crate::domains::configs_audit) fn parse_doctor_bundle_json(
+    raw: &str,
+) -> Result<DoctorBundleSummary, String> {
+    receipt::read_summary(raw.as_bytes()).map_err(|_| "invalid diagnostic receipt".to_owned())
+}
+
 pub(in crate::domains::configs_audit) fn format_doctor_bundle_success(
     summary: &DoctorBundleSummary,
     loc: UiLocale,
 ) -> String {
     let size = format_bytes_compact(summary.bytes);
-    match loc {
-        UiLocale::ZhCn => format!(
-            "已导出脱敏诊断包：{} 份文件（{size}），共剥离 {} 处隐私信息",
-            summary.entries, summary.redactions_applied
-        ),
-        UiLocale::EnUs => format!(
-            "Exported redacted support bundle: {} files ({size}), {} PII redactions applied",
-            summary.entries, summary.redactions_applied
-        ),
-    }
+    format!(
+        "{} · {} {} · {size}",
+        tr(loc, "诊断包已保存", "Support bundle saved"),
+        summary.entries,
+        tr(loc, "份文件", "files")
+    )
 }

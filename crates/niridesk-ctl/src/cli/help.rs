@@ -67,8 +67,9 @@ SESSION, APPS & INTROSPECTION:
   launch <terminal|files|browser|editor|input|audio|network|bluetooth>
                                         Direct execvp of preferred installed application or Studio tab
   status | ping | events [--count <n>]  Inspect daemon health or watch live IPC events
-  doctor [--bundle <path.tar.gz>] [--no-journal]
-                                        Run read-only diagnostics or export zero-PII support bundle
+  doctor [--bundle <path.tar.gz>] [--no-journal] [--journal-lines <1..500>]
+                                        Export a new summary file. Review before sharing.
+                                        For bundles, --journal-lines enables counts only.
   monkey [--seed <u64>] [--rounds <u32>] [--wayland-input] [--report <path.json>]
                                         Run all five stages in an isolated test session
   completions <bash|fish|zsh>           Generate native shell completion script
@@ -129,7 +130,8 @@ NiriDesk 原生桌面命令行控制器
   launch          启动首选终端、文件管理器、浏览器、编辑器或 Fcitx5 配置
   status | ping   查询守护进程实时状态快照与通信延迟
   events          订阅实时 IPC 事件流
-  doctor          执行只读系统健康诊断或导出零隐私脱敏排障诊断包 (.tar.gz)
+  doctor          只读诊断。用 --bundle 新建诊断摘要包，分享前请先检查。
+                  导出时仅指定 --journal-lines 才统计警告数量，不含日志正文。
   monkey          在隔离会话中运行五阶段桌面压力测试
   completions     生成指定终端环境的自动补全脚本（bash / fish / zsh）
 ";

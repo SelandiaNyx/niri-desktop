@@ -1,4 +1,4 @@
-//! Read-only, zero-PII live probe for `niridesk-stage`'s NDJSON Unix-domain IPC socket.
+//! Read-only, limited live probe for `niridesk-stage`'s NDJSON Unix-domain IPC socket.
 //!
 //! - **Owns**: [`DoctorStageProbe`], [`probe_stage_ipc`], [`probe_default_stage_socket`], and
 //!   [`synthesize_stage_check`].
@@ -25,7 +25,7 @@ use super::collect::{CheckSeverity, DoctorCheck};
 
 const STAGE_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Strictly non-PII subset of `niridesk-stage`'s live `Pong` telemetry.
+/// Selected subset of `niridesk-stage`'s live `Pong` telemetry.
 ///
 /// Deliberately omits `active_wallpaper` and `pid`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

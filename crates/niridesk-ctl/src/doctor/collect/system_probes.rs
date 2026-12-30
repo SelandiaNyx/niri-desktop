@@ -21,7 +21,7 @@ use crate::doctor::types::{DoctorEnvAudit, DoctorUnitStatus, NiriValidateResult}
 
 const MAX_JOURNAL_BYTES: usize = 64 * 1024;
 
-const TRACKED_USER_UNITS: &[&str] = &[
+pub(in crate::doctor) const TRACKED_USER_UNITS: &[&str] = &[
     "niridesk-shell.service",
     "niridesk-niri.target",
     "niri.service",
@@ -62,7 +62,7 @@ const KEY_BINARIES: &[&str] = &[
     "fcitx5",
 ];
 
-fn resolve_niri_config_path() -> Option<PathBuf> {
+pub(super) fn resolve_niri_config_path() -> Option<PathBuf> {
     // Per XDG Base Directory Spec, relative paths must be ignored rather than passed to tools.
     env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
@@ -140,18 +140,18 @@ pub(super) async fn probe_niri_validate(ctx: &RedactionContext) -> (NiriValidate
     (result, redactions)
 }
 
-pub(super) async fn probe_user_units() -> Vec<DoctorUnitStatus> {
+pub(super) async fn probe_user_units(mode: ProbeEnv) -> Vec<DoctorUnitStatus> {
     if !has_sanitized_bin("systemctl") {
         return Vec::new();
     }
-    let mut args = vec![
-        "--user",
-        "show",
-        "--property=Id,LoadState,ActiveState,SubState,Result,NRestarts,MemoryCurrent",
-        "--",
-    ];
+    let properties = if mode == ProbeEnv::UnitSummary {
+        "--property=Id,LoadState,ActiveState,NRestarts"
+    } else {
+        "--property=Id,LoadState,ActiveState,SubState,Result,NRestarts,MemoryCurrent"
+    };
+    let mut args = vec!["--user", "show", properties, "--"];
     args.extend_from_slice(TRACKED_USER_UNITS);
-    let Ok((_ok, raw)) = run_bounded_cmd_with_env("systemctl", &args, ProbeEnv::UserBus).await else {
+    let Ok((_ok, raw)) = run_bounded_cmd_with_env("systemctl", &args, mode).await else {
         return Vec::new();
     };
     let mut units = Vec::new();
@@ -179,6 +179,13 @@ pub(super) async fn probe_user_units() -> Vec<DoctorUnitStatus> {
                 }
                 _ => {}
             }
+        }
+        if mode == ProbeEnv::UnitSummary
+            && (!TRACKED_USER_UNITS.contains(&id.as_str())
+                || load_state != "loaded"
+                || active_state.is_empty())
+        {
+            continue;
         }
         if !id.is_empty() {
             units.push(DoctorUnitStatus {

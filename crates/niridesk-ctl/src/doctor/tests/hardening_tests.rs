@@ -29,7 +29,7 @@ fn write_doctor_bundle_rejects_invalid_and_non_regular_destinations() {
         };
         let msg = err.to_string();
         assert!(
-            msg.contains("trailing slash") || msg.contains("valid file name"),
+            msg.contains("valid new file name"),
             "unexpected error for {label}: {msg}"
         );
     }
@@ -41,7 +41,7 @@ fn write_doctor_bundle_rejects_invalid_and_non_regular_destinations() {
     let dir_err = write_doctor_bundle(&existing_dir, &report, &ctx)
         .expect_err("directory destination must be refused");
     assert!(
-        dir_err.to_string().contains("existing directory"),
+        dir_err.to_string().contains("already taken"),
         "unexpected directory error: {dir_err}"
     );
 
@@ -53,7 +53,7 @@ fn write_doctor_bundle_rejects_invalid_and_non_regular_destinations() {
     let link_err = write_doctor_bundle(&link_path, &report, &ctx)
         .expect_err("symlink destination must be refused");
     assert!(
-        link_err.to_string().contains("symlink"),
+        link_err.to_string().contains("already taken"),
         "unexpected symlink error: {link_err}"
     );
 
@@ -66,7 +66,7 @@ fn write_doctor_bundle_rejects_invalid_and_non_regular_destinations() {
     let fifo_err = write_doctor_bundle(&fifo_path, &report, &ctx)
         .expect_err("FIFO destination must be refused");
     assert!(
-        fifo_err.to_string().contains("not a regular file"),
+        fifo_err.to_string().contains("already taken"),
         "unexpected FIFO error: {fifo_err}"
     );
 

@@ -25,8 +25,8 @@
 //!   5. Sub-tab `"apps-rgb"` (`默认应用与灯效` / `Defaults & Lighting`):
 //!      - `"default-apps"` (`apps_peripherals`): 4 core XDG default applications (`xdg-mime`).
 //!      - `"default-apps-media"` (`apps_peripherals`): 5 extended media, PDF & archive MIME roles.
-//!      - `"hardware-rgb-peripherals"` (`apps_peripherals`): Motherboard ENE MS-ARGB & Razer
-//!        wireless mouse controls (gracefully hiding absent hardware).
+//!      - `"hardware-rgb-peripherals"` (`apps_peripherals`): offline lighting preview and
+//!        mouse controls discovered only after an explicit check.
 //! - **Explicitly does NOT touch**: Never edits `domains/mod.rs`, `window.rs`, or other domains,
 //!   and never performs blocking subprocess or hardware writes during UI construction.
 //! - **Fault-isolation & safety boundaries**: Every sub-tab owns an independent vertical
@@ -261,7 +261,7 @@ pub fn build_display_input_domain(
     );
     apps_rgb_page.append(&media_apps_card);
 
-    let hw_rgb_card = build_hardware_rgb_card(runtime, initial, coord, loc);
+    let hw_rgb_card = build_hardware_rgb_card(runtime, coord, loc);
     coord.register_card_in_subtab(
         "hardware-rgb-peripherals",
         &pane.switch_to,

@@ -165,7 +165,6 @@ impl StudioRuntime {
             niri_version: None,
             niri_outputs: Vec::new(),
             primary_output_name: None,
-            hidraw_devices: None,
             desktop_apps: Vec::new(),
             desktop_index: Default::default(),
             default_apps: HashMap::new(),

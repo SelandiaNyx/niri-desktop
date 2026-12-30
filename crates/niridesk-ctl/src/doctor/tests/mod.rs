@@ -16,4 +16,5 @@ use bundle_and_archive::{sample_ctx, sample_report, temp_dir};
 
 mod bundle_and_archive;
 mod hardening_tests;
+mod support;
 mod probes_and_format;

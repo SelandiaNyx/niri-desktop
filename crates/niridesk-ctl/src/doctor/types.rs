@@ -83,7 +83,7 @@ pub struct DoctorUnitStatus {
 }
 
 /// Strictly non-PII subset of `niridesk-shell` live state snapshot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DoctorShellProbe {
     pub reachable: bool,
     pub error: Option<String>,

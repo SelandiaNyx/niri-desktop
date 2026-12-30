@@ -16,6 +16,7 @@ Shell 守护进程的独立集成测试用 `gtk4-broadwayd` 建立本地 Unix �
 
 - 存储检查用 `cargo test --offline --locked -p niridesk-sys -p niridesk-studio --lib -- timers_smart:: disks_mounts::`。合成挂载表覆盖叠加挂载、子卷、交换优先级、凭据隐藏和不可读文件。隔离的设备树用文件打开事件核对刷新清单不读取序列号、温度和固件。确认框默认取消。没有用真实磁盘验证唤醒行为。
 - 分区容量与移动介质运行 `cargo test --offline --locked -p niridesk-sys -p niridesk-studio --lib -- storage_drives:: disks_mounts:: hwmon_usb_power::`。私有总线另查单个卷的请求和拒绝条件。模拟传感器树核对启动、切页和自检时没有读取磁盘、未知芯片或休眠显卡动态数据。在一次性虚拟机中以普通用户通过真实 UDisks2 挂载虚拟 USB 卷，对照内核挂载标识、容量、读写模式和 `nosuid,nodev,noexec`。先卸载再用相同卷标与 UUID 重插，旧请求必须失效。Arch 默认内核、Zen 和长期支持内核分别覆盖整盘或分区，默认内核另测策略拒绝和 `fstab` 已接管的卷。
+- 栏上温度使用 `cargo test --offline --locked -p niridesk-sys -p niridesk-studio --lib -- rail_layout:: rail_modules_ui::`。在无宿主磁盘的虚拟机中同时加载模拟主板温度和空白 NVMe 控制器。用 inotify 核对三个重叠查询只读取一次主板传感器且不访问磁盘温度，再主动读取一次磁盘温度证明监听有效。
 - 在构建发行版后运行 `./tools/check-studio-gallery.sh`。需要普通用户、可用的用户命名空间、`bubblewrap`、`dbus-run-session`、`gtk4-broadwayd` 和 `pngfix`。虚拟显示刻意不接入浏览器，验证慢绘制下 28 张不同的中英文页面、解码、权限、特殊路径、同名冲突和父目录软链接。可选的 `inotifywait` 监听 11 个模拟输入，缺少时只核对写前写后的内容。另在私有 Wayland 会话复验。该测试只检查指定样例，无法保证任意桌面环境都没有额外标识。
 - 缓存检查运行 `cargo test --offline --locked -p niridesk-sys -p niridesk-studio --lib -- user_caches:: cleaner_card::`。用 `./tools/check-studio-cleanup.sh` 在独立主目录和两层用户命名空间中启动真实界面。与截图检查共用图形环境，自动构建时还需要 `jq`。中英文分别核对空选择、跨页勾选、取消、文件增补、切页失效和删除结果。绑定挂载与父目录设备号相同，哨兵文件及其恢复记录须保留。仅在这些一次性目录中验证删除。
 - 打印测试用 `cargo test --offline --locked -p niridesk-config -p niridesk-sys -p niridesk-studio --lib -- cups:: cups_printers:: cups_printers_ui:: cups_administration_`。界面测试需隔离图形服务。合成套接字覆盖错误身份、重定向、截断、重复目标、权限拒绝、取消后消失和撤销失效。真实调度器另在无网卡、无磁盘、无共享目录的内存来宾复验。仅使用两个指向 `/dev/null` 的虚拟队列和两个临时普通账户，通过 `Create-Job` 创建挂起空记录，不发送文档。核对默认切换、暂停恢复、授权等待中新增作业、本人取消与他人作业保留。来宾由管理员模拟授权后的助手调用，未覆盖真实授权弹窗。
@@ -53,7 +54,7 @@ Shell 守护进程的独立集成测试用 `gtk4-broadwayd` 建立本地 Unix �
 - 亮度回归运行 `cargo test --offline --locked -p niridesk-sys -p niridesk-ipc -p niridesk-ctl -p niridesk-shell -p niridesk-studio -- brightness lighting_color:: protocol_one_legacy`。单测使用合成背光目录、显示器标识与总线，禁止访问宿主设备。下方非 Wayland 会话也应覆盖 `deck_reads_only` 和 `rail_micro_status_pills`。
 - 额外在断网 QEMU 中用 Arch 与 Zen 7.3.11 的虚拟背光、模拟 I²C 适配器和实际 `ddcutil 3.0.2` 验证。普通用户恢复到 307/997 和 103/239，外部改值后拒绝旧请求，快捷键只操作指定屏幕。把目标放到第二条总线后，第一条可访问总线的传输数仍为零。未验证实体显示器、扩展坞或休眠唤醒。
 - 非 Wayland 回归可在隔离的 GTK Broadway 会话中设置 `G_DEBUG=fatal-warnings` 并运行 `cargo test --offline --locked -p niridesk-shell --lib -- quick_deck::tests::media_mixer --test-threads=1`。先确认显示可用，防止无显示时跳过控件测试。实际图层生命周期仍在嵌套 Niri 中验证。
-- 外设和身份检查使用 `cargo test --offline --locked -p niridesk-sys -p niridesk-rgb -p niridesk-studio -p niridesk-lock -p niridesk-greeter -- supply:: wireless_battery peripheral rgb razer power_badge media_status system_identity:: timezone_card`。合成硬件覆盖报告身份、拔插、错包、回读失败、部分撤销和混合单位。用 inotify 监视排除设备的读事件。在不连接宿主的私有会话总线上另跑 `private_peripheral_owner_is_pinned_across_replacement`，显式设置 `NIRIDESK_PRIVATE_PERIPHERAL_TEST=1` 并使用 `--ignored`。主机名与校时测试替换授权、服务及文件读数。
+- 外设和身份检查使用 `cargo test --offline --locked -p niridesk-sys -p niridesk-rgb -p niridesk-studio -p niridesk-lock -p niridesk-greeter -- supply:: wireless_battery peripheral rgb razer power_badge media_status system_identity:: timezone_card`。合成硬件覆盖报告身份、拔插、错包、回读失败、部分撤销和混合单位。在隔离桌面用 inotify 监听模拟输入设备。首页、深跳、灯效预览和自检均不得打开报告描述符，点击检查鼠标时才读取。另测重复点击和检查中离开页面。在不连接宿主的私有会话总线上另跑 `private_peripheral_owner_is_pinned_across_replacement`，显式设置 `NIRIDESK_PRIVATE_PERIPHERAL_TEST=1` 并使用 `--ignored`。主机名与校时测试替换授权、服务及文件读数。
 - 内核参数的逐项回读、条件补偿和撤销使用替身测试。隔离的 GTK 测试核对虚拟内存、透明大页、软件包与镜像控件的双语宽度、取消和销毁路径。镜像测试使用合成列表与网络结果，避免联系真实仓库。
 - 相同隔离条件下运行 `cargo test --offline --locked -p niridesk-config --test accounts_namespace -- --ignored --nocapture`。此项还需要 Rust 编译器，用来在测试目录内生成受限模拟程序。单独核实 `2 passed`，覆盖越权、过期请求、重复操作、管理员保护、锁冲突、部分写入和正反向变更、仅本人可改登录 Shell 和可执行文件变化。不复制宿主账户文件，也不调用真实账户管理命令。
 - 输入法测试使用合成的进程、配置和服务。重点覆盖部分安装、变更后重新计算、未同意的联网候选、进程冒充、配置换主、中断恢复和并发编辑。语言与时间测试区分栏上时钟、系统时区和网络时间服务，并验证新增请求保持现有 Bincode 编号。
@@ -68,6 +69,12 @@ Shell 守护进程的独立集成测试用 `gtk4-broadwayd` 建立本地 Unix �
 - 显示预览的单元测试用私有套接字模拟丢回执、热插拔、旧加载事件、失败重载和配置冲突。复验真实行为时，在空白 XDG 配置中复制受版本管理的预览树，将可选的 `conf/display-settings.kdl` 加在预览入口首行，作为嵌套 Niri 的 `config.kdl`。先核对会话总线、合成器套接字、窗口进程与目标目录均属于本次测试，再通过画布变更缩放。验证取消、关闭、暂停主进程至超时、主进程退出和并发手改均未覆盖原文件。最后确认一次保存和一次撤销，并复核文件权限、原始内容或缺失状态、实际缩放及变换。
 
 ---
+
+### 诊断摘要包
+
+- `cargo test --offline --locked -p niridesk-ctl --lib -- doctor::` 用虚构报告和临时目录核验字段白名单、无原文、目录被替换、重名、并发创建、权限、条目清单与非标准日志输出。
+- `cargo test --offline --locked -p niridesk-studio --lib -- pacnew_audit::doctor_export:: doctor_bundle` 检查回执与目标不符、旧选择失效和双语提示。图形项需要隔离显示。实跑时加 `--nocapture`，确认两种语言均输出 `SUPPORT_GTK_COMPLETED`。
+- 新旧版本交叉复验使用独立目录和无网命名空间，隔离进程、设备、总线、用户文件及日志。用合成单元和虚构校验器输出，导入 6 条虚构日志，其中 4 条命中筛选。已核实 systemd 263 仅输出 4 个优先级。检查缺省跳过、缩短样本、旧控制器拒绝新版选项、旧版解析器接受新版回执及已存在文件内容保持不变。不要用日常会话或真实日志执行交叉复验。
 
 ### 进程身份与调度
 

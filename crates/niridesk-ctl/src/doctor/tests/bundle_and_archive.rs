@@ -279,7 +279,7 @@ fn write_doctor_bundle_creates_normalized_0600_tar_gz_and_rejects_symlinks() {
     assert!(names.contains("niridesk-doctor/manifest.json"));
     assert!(names.contains("niridesk-doctor/summary.md"));
     assert!(names.contains("niridesk-doctor/stage-snapshot.json"));
-    assert!(names.contains("niridesk-doctor/journal-errors.txt"));
+    assert!(names.contains("niridesk-doctor/journal-counts.json"));
 
     // Symlink target must be rejected cleanly.
     let link_path = dir.join("link.tar.gz");
@@ -375,7 +375,7 @@ fn write_doctor_bundle_tar_headers_strip_host_metadata_and_match_manifest() {
         assert_eq!(hdr.uid().unwrap(), 0);
         assert_eq!(hdr.gid().unwrap(), 0);
         assert_eq!(hdr.mtime().unwrap(), 0);
-        assert_eq!(hdr.mode().unwrap() & 0o777, 0o644);
+        assert_eq!(hdr.mode().unwrap() & 0o777, 0o600);
         assert_eq!(hdr.username().unwrap().unwrap_or(""), "");
         assert_eq!(hdr.groupname().unwrap().unwrap_or(""), "");
         let name = entry.path().unwrap().to_string_lossy().into_owned();
@@ -384,7 +384,7 @@ fn write_doctor_bundle_tar_headers_strip_host_metadata_and_match_manifest() {
         assert!(audit_no_pii_leaks(&body, &ctx).is_ok(), "PII leaked in {name}");
         if name == "niridesk-doctor/manifest.json" {
             let val: serde_json::Value = serde_json::from_str(&body).unwrap();
-            assert_eq!(val["schema"], "niridesk.doctor.v1");
+            assert_eq!(val["schema"], "niridesk.doctor.v2");
             for item in val["files"].as_array().unwrap() {
                 manifest_files.insert(item.as_str().unwrap().to_string());
             }

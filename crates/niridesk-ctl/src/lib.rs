@@ -1,4 +1,4 @@
-//! Fast sub-millisecond Unix socket CLI controller (`niridesk-ctl`), zero-PII diagnostic
+//! Fast sub-millisecond Unix socket CLI controller (`niridesk-ctl`), summary-only diagnostic
 //! bundle exporter (`doctor`), and deterministic 5-Stage Chaos Monkey Test Harness for NiriDesk.
 //!
 //! - **Owns**: Thin library facade exposing `actions`, `cli`, `completions`, `doctor`, `monkey`,

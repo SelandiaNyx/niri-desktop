@@ -1,8 +1,9 @@
-//! Selection and rescans. A fresh scan destroys the previous controls and
-//! undo snapshot. No old callback may bind a path to a new physical device.
+//! Click-only selection and rescans. A fresh scan destroys the previous
+//! controls and undo snapshot. A hidden or rebuilt card drops stale results.
+//! No old callback may bind a path to a new physical device.
 
 use super::super::{
-    rgb_helpers::{eligible_mice, format_rgb_summary_badge},
+    rgb_helpers::{MouseScan, format_rgb_summary_badge},
     rgb_razer_section::build_razer_subsection,
 };
 use crate::domains::{BadgeKind, DomainCoordinator, clear_box_children, set_badge_state};
@@ -10,7 +11,7 @@ use crate::runtime::StudioRuntime;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_rgb::{HidrawDeviceInfo, KnownDriver};
+use niridesk_rgb::{HidrawDeviceInfo, RgbError};
 use std::{cell::Cell, rc::Rc};
 
 pub(super) fn bind(
@@ -19,19 +20,34 @@ pub(super) fn bind(
     panel: &gtk4::Box,
     badge: &gtk4::Label,
     button: &gtk4::Button,
-    initial: Option<&[HidrawDeviceInfo]>,
+    probe: fn() -> Result<Vec<HidrawDeviceInfo>, RgbError>,
     loc: UiLocale,
 ) {
-    if let Some(devices) = initial {
-        render(runtime, coord, panel, badge, devices, loc);
+    set_badge_state(badge, BadgeKind::Neutral, tr(loc, "未检查", "Not checked"));
+    if runtime.read_only_mode || runtime.gallery {
+        button.set_sensitive(false);
+        return;
     }
     let controller = coord.clone();
     let rt = runtime.clone();
     let panel = panel.downgrade();
     let badge = badge.downgrade();
-    let seq = Rc::new(Cell::new(0_u64));
-    let refresh = move |btn: &gtk4::Button| {
-        if !btn.is_sensitive() {
+    let seq = Cell::new(0_u64);
+    let pending = Rc::new(Cell::new(None::<u64>));
+    {
+        let pending = pending.clone();
+        let badge = badge.clone();
+        button.connect_unmap(move |btn| {
+            if pending.take().is_some() {
+                btn.set_sensitive(true);
+                if let Some(badge) = badge.upgrade() {
+                    set_badge_state(&badge, BadgeKind::Neutral, tr(loc, "未检查", "Not checked"));
+                }
+            }
+        });
+    }
+    button.connect_clicked(move |btn| {
+        if !btn.is_mapped() || !btn.is_sensitive() || pending.get().is_some() {
             return;
         }
         let (Some(panel), Some(badge)) = (panel.upgrade(), badge.upgrade()) else {
@@ -43,7 +59,8 @@ pub(super) fn bind(
         set_badge_state(&badge, kind, &text);
         let id = seq.get().wrapping_add(1);
         seq.set(id);
-        let latest = seq.clone();
+        pending.set(Some(id));
+        let latest = pending.clone();
         let btn = btn.downgrade();
         let panel = panel.downgrade();
         let badge = badge.downgrade();
@@ -51,11 +68,15 @@ pub(super) fn bind(
         let rt_done = rt.clone();
         controller.spawn_scoped(
             &rt,
-            async {
-                tokio::task::spawn_blocking(niridesk_rgb::probe_hidraw_devices)
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    probe()
+                        .ok()
+                        .map(|devices| MouseScan::from_devices(devices, loc))
+                })
+                .await
+                .ok()
+                .flatten()
             },
             move |result| {
                 let (Some(button), Some(panel), Some(badge)) =
@@ -63,12 +84,14 @@ pub(super) fn bind(
                 else {
                     return;
                 };
-                if latest.get() != id {
+                if latest.get() != Some(id) || !button.is_mapped() {
                     return;
                 }
+                latest.set(None);
                 button.set_sensitive(true);
-                if let Some(devices) = result {
-                    render(&rt_done, &coord, &panel, &badge, &devices, loc);
+                button.set_label(tr(loc, "重新扫描", "Rescan"));
+                if let Some(scan) = result {
+                    render(&rt_done, &coord, &panel, &badge, scan, loc);
                 } else {
                     set_badge_state(
                         &badge,
@@ -86,11 +109,7 @@ pub(super) fn bind(
                 }
             },
         );
-    };
-    if initial.is_none() {
-        refresh(button);
-    }
-    button.connect_clicked(refresh);
+    });
 }
 
 fn hint(panel: &gtk4::Box, text: &str) {
@@ -106,20 +125,17 @@ fn render(
     coord: &DomainCoordinator,
     panel: &gtk4::Box,
     badge: &gtk4::Label,
-    devices: &[HidrawDeviceInfo],
+    scan: MouseScan,
     loc: UiLocale,
 ) {
     clear_box_children(panel);
-    let (kind, text) = format_rgb_summary_badge(Some(devices), loc);
+    let (kind, text) = scan.summary;
     set_badge_state(badge, kind, &text);
-    let mice = eligible_mice(devices);
+    let mice = scan.mice;
     if mice.is_empty() {
         hint(
             panel,
-            if devices
-                .iter()
-                .any(|d| d.driver == KnownDriver::RazerDeathAdderV3HyperSpeed)
-            {
+            if scan.detected {
                 tr(
                     loc,
                     "检测到鼠标，但无法确认控制接口或设备节点。不会向它发送命令，请在连接稳定后重新扫描。",
@@ -142,10 +158,7 @@ fn render(
 
     // Do not choose the first matching mouse on a multi-device host.
     let mut labels = vec![tr(loc, "选择鼠标…", "Choose a mouse…").to_string()];
-    labels.extend(
-        mice.iter()
-            .filter_map(|device| device.control.as_ref().map(|target| target.label())),
-    );
+    labels.extend(mice.iter().map(|mouse| mouse.target.label()));
     let options: Vec<_> = labels.iter().map(String::as_str).collect();
     let picker = gtk4::DropDown::from_strings(&options);
     picker.add_css_class("nd-user-content");
@@ -158,7 +171,6 @@ fn render(
     let group = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     panel.append(&group);
     let group = group.downgrade();
-    let mice: Vec<_> = mice.into_iter().cloned().collect();
     let runtime = runtime.clone();
     let coord = coord.clone();
     picker.connect_selected_notify(move |dd| {

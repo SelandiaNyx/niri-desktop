@@ -98,6 +98,7 @@ pub(in super::super) fn format_pac_kind_badge(kind: PacFileKind) -> &'static str
     kind.suffix()
 }
 
+#[cfg(test)]
 pub(in super::super) const PAC_ERROR_MAX_CHARS: usize = 240;
 pub(in super::super) const PAC_PATH_MAX_CHARS: usize = 256;
 

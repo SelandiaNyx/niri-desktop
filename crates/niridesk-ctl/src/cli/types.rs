@@ -173,6 +173,8 @@ impl Default for MonkeyCliArgs {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DoctorCliArgs {
     pub bundle_path: Option<PathBuf>,
+    /// Studio pins the chosen parent before asking a v2 controller to export.
+    pub bundle_parent: Option<(u64, u64)>,
     pub include_journal: bool,
     pub journal_lines: usize,
 }
@@ -181,6 +183,7 @@ impl Default for DoctorCliArgs {
     fn default() -> Self {
         Self {
             bundle_path: None,
+            bundle_parent: None,
             include_journal: true,
             journal_lines: 120,
         }
@@ -219,7 +222,7 @@ pub enum CliCommand {
     Events { limit: Option<usize> },
     /// Generate native shell completion script for `bash`, `fish`, or `zsh`.
     Completions(CompletionShell),
-    /// Read-only diagnostics and optional zero-PII `.tar.gz` support bundle export.
+    /// Read-only diagnostics and optional summary-only `.tar.gz` support bundle export.
     Doctor(DoctorCliArgs),
     /// 5-stage deterministic Chaos Monkey stress & leak verification suite.
     Monkey(MonkeyCliArgs),

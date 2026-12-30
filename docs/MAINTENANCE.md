@@ -80,7 +80,8 @@
   niridesk-ctl status
   niridesk-ctl ping
   niridesk-ctl doctor                                  # 只读健康诊断（零 sudo、不唤醒 D3cold 副卡）
-  niridesk-ctl doctor --bundle ./niridesk-doctor.tar.gz # 导出零隐私脱敏 .tar.gz 排障诊断包（0600、tar 头 uid/gid=0）
+  niridesk-ctl doctor --bundle ./niridesk-doctor.tar.gz # 新建诊断摘要包，默认跳过日志
+  niridesk-ctl doctor --bundle ./warnings.tar.gz --journal-lines 120  # 另存并统计警告数量
   systemctl --user status niridesk-shell.service
   journalctl --user -u niridesk-shell.service -f
   ```
@@ -89,6 +90,14 @@
   niridesk-ctl events --count 20
   systemctl --user restart niridesk-shell.service       # 绝不中断 Niri 会话或 app.slice 用户应用
   ```
+
+### 诊断摘要包
+
+在 Studio 搜索“诊断包”，进入系统健康检查。默认只保存系统和服务摘要。需要判断近期问题频率时，可勾选统计最近 120 条警告及更严重事件。日志正文和配置原文均不进入诊断包。
+
+选择自己拥有且禁止他人写入的本地文件夹，使用新文件名。同名文件、符号链接或目录已变化时，先重新选择。保存超时或结果未确认时，先检查该位置是否已有文件。工具不兼容时应一起更新 Studio 与控制器。
+
+这是未加密的本地文件。先查看包内的 `summary.md` 和各项数据，再决定是否分享。只分享愿意披露的内容，系统特征仍可能辨认设备。不要转发显示所选路径的控制器回执或普通诊断的完整输出。旧包可能带有原始日志、配置片段或私人路径。
 
 ---
 

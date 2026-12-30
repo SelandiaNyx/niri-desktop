@@ -28,10 +28,12 @@ fn validate_bundle_path(cmd: &str, val: &str) -> Result<PathBuf, CliParseError> 
 }
 
 fn parse_journal_lines_value(cmd: &str, val: &str) -> Result<usize, CliParseError> {
-    let n = val.parse::<usize>().map_err(|_| CliParseError::InvalidArgument {
-        command: cmd.to_string(),
-        reason: format!("invalid --journal-lines '{val}'"),
-    })?;
+    let n = val
+        .parse::<usize>()
+        .map_err(|_| CliParseError::InvalidArgument {
+            command: cmd.to_string(),
+            reason: format!("invalid --journal-lines '{val}'"),
+        })?;
     if !(1..=500).contains(&n) {
         return Err(CliParseError::InvalidArgument {
             command: cmd.to_string(),
@@ -56,10 +58,12 @@ pub(super) fn parse_events_command(
                         reason: "missing event count after --count".to_string(),
                     });
                 };
-                let n = val.parse::<usize>().map_err(|_| CliParseError::InvalidArgument {
-                    command: cmd.to_string(),
-                    reason: format!("invalid count '{val}'"),
-                })?;
+                let n = val
+                    .parse::<usize>()
+                    .map_err(|_| CliParseError::InvalidArgument {
+                        command: cmd.to_string(),
+                        reason: format!("invalid count '{val}'"),
+                    })?;
                 limit = Some(n);
                 i += 2;
             }
@@ -109,14 +113,11 @@ pub(super) fn parse_rail_style_command(
             reason: "missing rail style (expected floating_islands|unified_spine)".to_string(),
         });
     };
-    let style = niridesk_ipc::RailStyle::from_slug(raw).ok_or_else(|| {
-        CliParseError::InvalidArgument {
+    let style =
+        niridesk_ipc::RailStyle::from_slug(raw).ok_or_else(|| CliParseError::InvalidArgument {
             command: cmd.to_string(),
-            reason: format!(
-                "unknown rail style '{raw}' (expected floating_islands|unified_spine)"
-            ),
-        }
-    })?;
+            reason: format!("unknown rail style '{raw}' (expected floating_islands|unified_spine)"),
+        })?;
     let mut show_telemetry = None;
     for arg in rest.iter().skip(1) {
         match arg.as_str() {
@@ -178,10 +179,33 @@ pub(super) fn parse_doctor_command(
     rest: &[String],
 ) -> Result<CliCommand, CliParseError> {
     let mut args = DoctorCliArgs::default();
+    let mut count_requested = false;
+    let invalid = |message: &str| CliParseError::InvalidArgument {
+        command: cmd.to_string(),
+        reason: message.to_string(),
+    };
     let mut i = 0usize;
     while i < rest.len() {
         let tok = rest[i].as_str();
         match tok {
+            // This is also the pre-write compatibility check. Older versions
+            // reject this option before probing or opening any destination.
+            _ if tok.starts_with("--bundle-parent-v2=") => {
+                let value = &tok["--bundle-parent-v2=".len()..];
+                let identity = value.split_once(',').and_then(|(dev, ino)| {
+                    Some((dev.parse::<u64>().ok()?, ino.parse::<u64>().ok()?))
+                });
+                if args.bundle_parent.is_some() || identity.is_none() {
+                    return Err(invalid("invalid or duplicate export directory identity"));
+                }
+                args.bundle_parent = identity;
+                i += 1;
+            }
+            _ if args.bundle_path.is_some()
+                && (matches!(tok, "--bundle" | "-b") || tok.starts_with("--bundle=")) =>
+            {
+                return Err(invalid("only one bundle destination is allowed"));
+            }
             "--bundle" | "-b" => {
                 let Some(val) = rest.get(i + 1) else {
                     return Err(CliParseError::InvalidArgument {
@@ -189,6 +213,9 @@ pub(super) fn parse_doctor_command(
                         reason: "missing <path.tar.gz> after --bundle".to_string(),
                     });
                 };
+                if val.starts_with('-') {
+                    return Err(invalid("use --bundle=<path> for a name starting with '-'"));
+                }
                 args.bundle_path = Some(validate_bundle_path(cmd, val)?);
                 i += 2;
             }
@@ -207,10 +234,12 @@ pub(super) fn parse_doctor_command(
                         reason: "missing <1..=500> after --journal-lines".to_string(),
                     });
                 };
+                count_requested = true;
                 args.journal_lines = parse_journal_lines_value(cmd, val)?;
                 i += 2;
             }
             _ if tok.starts_with("--journal-lines=") => {
+                count_requested = true;
                 args.journal_lines =
                     parse_journal_lines_value(cmd, &tok["--journal-lines=".len()..])?;
                 i += 1;
@@ -222,6 +251,13 @@ pub(super) fn parse_doctor_command(
                 });
             }
         }
+    }
+    if args.bundle_path.is_some() {
+        // The ordinary local doctor retains its existing behavior. A saved
+        // report reads only priorities and only on explicit request.
+        args.include_journal &= count_requested;
+    } else if args.bundle_parent.is_some() {
+        return Err(invalid("an export directory identity requires --bundle"));
     }
     Ok(CliCommand::Doctor(args))
 }

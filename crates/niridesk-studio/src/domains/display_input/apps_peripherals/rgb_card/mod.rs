@@ -1,6 +1,6 @@
 //! Hardware Lighting & Peripherals ("hardware-rgb-peripherals").
-//! Discovery is passive. The separate lighting preview never transmits;
-//! confirmed mouse operations require a fresh per-interface capability.
+//! Only the explicit mouse check can start HID discovery. The lighting
+//! preview is independent. No global snapshot holds device identities.
 
 mod devices;
 mod ene_section;
@@ -8,14 +8,13 @@ mod ene_section;
 mod tests;
 
 use crate::domains::{DomainCoordinator, build_section_card, make_pill_button};
-use crate::runtime::{StudioInitialData, StudioRuntime};
+use crate::runtime::StudioRuntime;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 
 pub(in crate::domains::display_input) fn build_hardware_rgb_card(
     runtime: &StudioRuntime,
-    initial: &StudioInitialData,
     coord: &DomainCoordinator,
     loc: UiLocale,
 ) -> gtk4::Box {
@@ -23,14 +22,14 @@ pub(in crate::domains::display_input) fn build_hardware_rgb_card(
         tr(loc, "硬件灯效与外设", "Hardware Lighting & Peripherals"),
         Some(tr(
             loc,
-            "预览灯效，查看鼠标权限并按需读取电量。重新扫描不会打开设备或更改权限。",
-            "Preview lighting, check mouse access and request battery readings. Rescanning does not open devices or change permissions.",
+            "灯效预览无需扫描。检查鼠标会读取键盘、鼠标等外设的识别信息和权限，读取电量需另行确认。",
+            "Preview lighting without scanning. Checking the mouse reads details and permissions for connected devices, including keyboards. Battery readings require separate confirmation.",
         )),
     );
 
     let badge = gtk4::Label::new(None);
     actions.append(&badge);
-    let rescan = make_pill_button(tr(loc, "重新扫描", "Rescan"), false);
+    let rescan = make_pill_button(tr(loc, "检查鼠标", "Check mouse"), false);
     actions.append(&rescan);
     let mice = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     body.append(&mice);
@@ -40,7 +39,7 @@ pub(in crate::domains::display_input) fn build_hardware_rgb_card(
         &mice,
         &badge,
         &rescan,
-        initial.hidraw_devices.as_deref(),
+        niridesk_rgb::probe_hidraw_devices,
         loc,
     );
 

@@ -16,7 +16,10 @@
 
 mod exec;
 mod ipc_probe;
+mod support;
 mod system_probes;
+pub(super) use support::bundle_report;
+pub(super) use system_probes::TRACKED_USER_UNITS;
 
 use std::path::Path;
 
@@ -36,6 +39,31 @@ pub use super::types::{
     DoctorTopology, DoctorUnitStatus, NiriValidateResult,
 };
 
+async fn topology() -> DoctorTopology {
+    tokio::task::spawn_blocking(|| {
+        probe_topology_in(
+            Path::new("/sys"),
+            Path::new("/proc"),
+            Path::new("/etc/os-release"),
+        )
+    })
+    .await
+    .unwrap_or_else(|_| {
+        probe_topology_in(
+            Path::new("/sys"),
+            Path::new("/proc"),
+            Path::new("/etc/os-release"),
+        )
+    })
+}
+
+async fn stage_status() -> DoctorStageProbe {
+    match probe_default_stage_socket() {
+        Some(sock) => probe_stage_ipc(&sock).await,
+        None => DoctorStageProbe::default(),
+    }
+}
+
 /// Run the full read-only diagnostic sweep concurrently and return a redacted [`DoctorReport`].
 pub async fn run_doctor(
     socket: &Path,
@@ -43,29 +71,6 @@ pub async fn run_doctor(
     journal_lines: usize,
     ctx: &RedactionContext,
 ) -> DoctorReport {
-    let topology_fut = async {
-        tokio::task::spawn_blocking(|| {
-            probe_topology_in(
-                Path::new("/sys"),
-                Path::new("/proc"),
-                Path::new("/etc/os-release"),
-            )
-        })
-        .await
-        .unwrap_or_else(|_| {
-            probe_topology_in(
-                Path::new("/sys"),
-                Path::new("/proc"),
-                Path::new("/etc/os-release"),
-            )
-        })
-    };
-    let stage_fut = async {
-        match probe_default_stage_socket() {
-            Some(sock) => probe_stage_ipc(&sock).await,
-            None => DoctorStageProbe::default(),
-        }
-    };
     let journal_fut = async {
         if include_journal {
             probe_journal_warnings(journal_lines, ctx).await
@@ -82,11 +87,11 @@ pub async fn run_doctor(
         mut stage,
         (journal_warning_lines, journal_digest, journal_redactions),
     ) = tokio::join!(
-        topology_fut,
+        topology(),
         probe_niri_validate(ctx),
-        probe_user_units(),
+        probe_user_units(exec::ProbeEnv::UserBus),
         probe_shell_ipc(socket),
-        stage_fut,
+        stage_status(),
         journal_fut,
     );
 

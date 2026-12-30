@@ -291,7 +291,6 @@ pub(super) async fn hydrate_all_domains_async(
         // on demand. Never seed it from a potentially stale legacy JSON file.
         let opt_tools = detect_optional_tools();
         let avail_tz = list_available_timezones();
-        let hidraw_devs = niridesk_rgb::probe_hidraw_devices().ok();
         let mangohud = probe_mangohud_status();
         let cpu_topology = detect_cpu_topology();
         (
@@ -300,7 +299,6 @@ pub(super) async fn hydrate_all_domains_async(
             swatches,
             opt_tools,
             avail_tz,
-            hidraw_devs,
             mangohud,
             cpu_topology,
         )
@@ -375,7 +373,6 @@ pub(super) async fn hydrate_all_domains_async(
         swatches,
         opt_tools,
         avail_tz,
-        hidraw_devs,
         mangohud,
         cpu_topology,
     )) = fs_res
@@ -384,7 +381,6 @@ pub(super) async fn hydrate_all_domains_async(
         data.desktop_apps = apps;
         data.desktop_index = index;
         data.color_swatches = swatches;
-        data.hidraw_devices = hidraw_devs;
         data.mangohud = mangohud;
         data.cpu_topology = cpu_topology;
         if pkgs_failed || data.arch_packages.optional_tools.is_empty() {

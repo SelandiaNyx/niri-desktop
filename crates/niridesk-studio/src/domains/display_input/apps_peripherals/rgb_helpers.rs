@@ -5,7 +5,7 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_rgb::{
     AccessStatus, BatteryStatus, HidrawDeviceInfo, KnownDriver, RAZER_MAX_IDLE_SECS,
-    RAZER_MIN_IDLE_SECS, RgbError, RgbMode,
+    RAZER_MIN_IDLE_SECS, RgbError, RgbMode, probe::ControlTarget,
 };
 
 use crate::domains::BadgeKind;
@@ -20,6 +20,45 @@ pub(super) enum ArgbColorSource {
     ThemeAccent,
     ThemeSecondary,
     WarmWhite,
+}
+
+/// Only the already verified target, access status and short display copy
+/// cross the worker boundary. A HID event may include the serial number
+/// or physical address of an entirely unrelated keyboard or security key.
+pub(super) struct Mouse {
+    pub target: ControlTarget,
+    pub access: AccessStatus,
+    pub badge: (BadgeKind, String, String),
+}
+
+pub(super) struct MouseScan {
+    pub detected: bool,
+    pub summary: (BadgeKind, String),
+    pub mice: Vec<Mouse>,
+}
+
+impl MouseScan {
+    pub fn from_devices(devices: Vec<HidrawDeviceInfo>, loc: UiLocale) -> Self {
+        let detected = devices
+            .iter()
+            .any(|d| d.driver == KnownDriver::RazerDeathAdderV3HyperSpeed);
+        let summary = format_rgb_summary_badge(Some(&devices), loc);
+        let mice = eligible_mice(&devices)
+            .into_iter()
+            .filter_map(|device| {
+                Some(Mouse {
+                    target: device.control.clone()?,
+                    access: device.permissions.status,
+                    badge: format_razer_status_badge(Some(device), loc),
+                })
+            })
+            .collect();
+        Self {
+            detected,
+            summary,
+            mice,
+        }
+    }
 }
 
 /// A cached or deserialized status has no live capability. Do not display a

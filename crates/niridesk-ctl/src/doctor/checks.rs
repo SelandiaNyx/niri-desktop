@@ -11,7 +11,7 @@ use super::types::{
     NiriValidateResult,
 };
 
-fn normalize_niri_status(raw: &str) -> &'static str {
+pub(super) fn normalize_niri_status(raw: &str) -> &'static str {
     match raw {
         "ok" => "ok",
         "invalid" => "invalid",
@@ -22,7 +22,7 @@ fn normalize_niri_status(raw: &str) -> &'static str {
     }
 }
 
-fn normalize_active_state(raw: &str) -> &'static str {
+pub(super) fn normalize_active_state(raw: &str) -> &'static str {
     match raw {
         "active" => "active",
         "reloading" => "reloading",

@@ -15,10 +15,10 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_rgb::{HidrawDeviceInfo, PollingRate};
+use niridesk_rgb::PollingRate;
 
 use crate::domains::display_input::apps_peripherals::rgb_helpers::{
-    format_razer_battery_badge, format_razer_status_badge, razer_udev_permission_hint,
+    Mouse, format_razer_battery_badge, razer_udev_permission_hint,
 };
 use crate::domains::{DomainCoordinator, build_group_label, build_list, set_badge_state};
 use crate::runtime::StudioRuntime;
@@ -54,13 +54,11 @@ pub(super) fn build_razer_subsection(
     runtime: &StudioRuntime,
     coord: &DomainCoordinator,
     rgb_body: &gtk4::Box,
-    device: &HidrawDeviceInfo,
+    device: &Mouse,
     loc: UiLocale,
 ) {
-    let Some(target) = device.control.as_ref() else {
-        return;
-    };
-    let access = Some(device.permissions.status);
+    let target = &device.target;
+    let access = Some(device.access);
     let razer_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     let razer_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let razer_title = build_group_label(tr(
@@ -75,10 +73,10 @@ pub(super) fn build_razer_subsection(
     set_badge_state(&razer_batt_badge, batt_kind, &batt_txt);
     razer_batt_badge.add_css_class("nd-tabular");
 
-    let (rz_kind, rz_txt, rz_tip) = format_razer_status_badge(Some(device), loc);
+    let (rz_kind, rz_txt, rz_tip) = &device.badge;
     let razer_status_badge = gtk4::Label::new(None);
-    set_badge_state(&razer_status_badge, rz_kind, &rz_txt);
-    razer_status_badge.set_tooltip_text(Some(&rz_tip));
+    set_badge_state(&razer_status_badge, *rz_kind, rz_txt);
+    razer_status_badge.set_tooltip_text(Some(rz_tip));
 
     razer_hdr.append(&razer_title);
     razer_hdr.append(&razer_batt_badge);

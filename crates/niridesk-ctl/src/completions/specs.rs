@@ -278,7 +278,7 @@ pub(super) const DOCTOR_FLAGS: &[FlagSpec] = &[
         short: Some("-b"),
         takes_value: true,
         values: &[],
-        desc: "Export zero-PII diagnostic archive (.tar.gz)",
+        desc: "Export a new diagnostic summary (.tar.gz)",
     },
     FlagSpec {
         long: "--no-journal",
@@ -292,7 +292,7 @@ pub(super) const DOCTOR_FLAGS: &[FlagSpec] = &[
         short: None,
         takes_value: true,
         values: &[],
-        desc: "Number of journal warning lines to capture (1..=500)",
+        desc: "Journal event limit (1..=500). Enables counts only for bundles",
     },
 ];
 
