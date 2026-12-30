@@ -10,6 +10,7 @@ mod create;
 mod managed;
 mod probe;
 mod restore;
+pub mod snapper_policy;
 #[cfg(test)]
 mod tests;
 

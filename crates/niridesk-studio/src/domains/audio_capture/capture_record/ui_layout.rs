@@ -22,7 +22,9 @@ pub(super) struct CaptureRecordWidgets {
     pub card: gtk4::Box,
     pub cap_engine_badge: gtk4::Label,
     pub rec_badge: gtk4::Label,
+    pub shot_list: gtk4::Box,
     pub btn_shot_region: gtk4::Button,
+    pub btn_pick_window: gtk4::Button,
     pub btn_shot_win: gtk4::Button,
     pub btn_shot_screen: gtk4::Button,
     pub annotate_switch: gtk4::Switch,
@@ -53,8 +55,8 @@ pub(super) fn build_capture_record_widgets(
     let cap_subtitle = if native_capture_available {
         tr(
             loc,
-            "使用原生 niridesk-capture 进行区域截图与即时标注，并支持硬件加速 MP4 录屏。",
-            "Native niridesk-capture region screenshots, inline annotation, and hardware-accelerated MP4 recording.",
+            "截取区域、窗口或整个屏幕，支持区域标注和硬件加速录屏。",
+            "Capture a region, window or screen. Annotate a selection or record with hardware acceleration.",
         )
     } else {
         tr(
@@ -88,8 +90,9 @@ pub(super) fn build_capture_record_widgets(
     );
     cap_actions.append(&rec_badge);
 
-    // Subsection A: Screenshot + Native Annotation (two calm list rows, no nested subcard)
+    // Subsection A: Screenshot + Native Annotation
     let shot_list = build_list();
+    shot_list.set_sensitive(!runtime.read_only_mode && !runtime.gallery);
     let shot_row = build_list_row(
         Some("camera-photo-symbolic"),
         tr(loc, "快速截图", "Screenshots"),
@@ -103,12 +106,12 @@ pub(super) fn build_capture_record_widgets(
     btn_shot_region.set_tooltip_text(Some(tr(loc, "框选区域截图", "Region Screenshot")));
     set_pointer(&btn_shot_region);
 
-    let btn_shot_win = make_pill_button(tr(loc, "窗口", "Window"), false);
+    let btn_shot_win = make_pill_button(tr(loc, "当前窗口", "Active window"), false);
     btn_shot_win.set_valign(gtk4::Align::Center);
     btn_shot_win.set_tooltip_text(Some(tr(
         loc,
-        "截取当前聚焦窗口",
-        "Capture the focused window",
+        "直接截取当前窗口，可能是本设置窗口。",
+        "Capture the focused window, which may be this settings window.",
     )));
 
     let btn_shot_screen = make_pill_button(tr(loc, "全屏", "Screen"), false);
@@ -120,9 +123,31 @@ pub(super) fn build_capture_record_widgets(
     )));
 
     shot_row.trailing.append(&btn_shot_region);
-    shot_row.trailing.append(&btn_shot_win);
     shot_row.trailing.append(&btn_shot_screen);
     shot_list.append(&shot_row.root);
+
+    // Preserve the immediate Niri action. The picker owns a separate
+    // button so no click on an unsupported helper can capture Studio.
+    let window_row = build_list_row(
+        Some("focus-windows-symbolic"),
+        tr(loc, "窗口截图", "Window screenshot"),
+        Some(tr(
+            loc,
+            "点选窗口后复制并保存，按退出键取消。",
+            "Pick to copy and save. Press Escape to cancel.",
+        )),
+        false,
+    );
+    let btn_pick_window = make_pill_button(tr(loc, "选择窗口", "Choose window"), false);
+    btn_pick_window.set_valign(gtk4::Align::Center);
+    btn_pick_window.set_tooltip_text(Some(tr(
+        loc,
+        "单击其他窗口，复制并保存该窗口的截图。按退出键取消。",
+        "Click another window to copy and save its image. Press Escape to cancel.",
+    )));
+    window_row.trailing.append(&btn_pick_window);
+    window_row.trailing.append(&btn_shot_win);
+    shot_list.append(&window_row.root);
 
     let annotate_tip = if native_capture_available {
         tr(
@@ -139,7 +164,7 @@ pub(super) fn build_capture_record_widgets(
     };
     let annotate_row = build_list_row(
         Some("document-edit-symbolic"),
-        tr(loc, "截图后打开标注编辑器", "Open Annotation Editor"),
+        tr(loc, "框选后打开标注编辑器", "Edit after region capture"),
         Some(annotate_tip),
         false,
     );
@@ -384,7 +409,9 @@ pub(super) fn build_capture_record_widgets(
         card,
         cap_engine_badge,
         rec_badge,
+        shot_list,
         btn_shot_region,
+        btn_pick_window,
         btn_shot_win,
         btn_shot_screen,
         annotate_switch,

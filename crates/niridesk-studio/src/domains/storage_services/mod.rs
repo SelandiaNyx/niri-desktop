@@ -8,6 +8,7 @@
 //!   - `"storage-mounts"`: Passive inventory, explicit usage checks and reviewed removable media actions.
 //!   - `"storage-smart-fstab"`: Physical block device SMART / NVMe health & read-only `/etc/fstab` inspector.
 //!   - `"storage-zram-maint"`: Visual ZRAM compression & `systemd-oomd`/`fstrim.timer` maintenance guards.
+//!   - `"storage-system-cleaner"`: Reviewed package caches and archived journals on the system volume.
 //!   - `"storage-cleaner"`: Symlink-safe `~/.cache/thumbnails` & `~/.local/share/Trash` cleaner.
 //! - `"boot-snap"` (`内核引导与快照` / `Boot & Snapshots`, `boot_kernels/`):
 //!   - `"boot-kernels"`: Read-only GRUB menus and verified systemd-boot defaults.
@@ -179,8 +180,10 @@ pub fn build_storage_services_domain(
     let disk_card = disks_mounts::build_mounts_card(runtime, initial, coord, &hero_badge, loc);
     let smart_fstab_card = disks_mounts::build_smart_fstab_card(runtime, coord, loc);
     let zram_card = zram_maint::build_zram_maint_card(runtime, coord, loc);
+    let system_clean_card = disks_mounts::build_system_cleaner_card(runtime, coord, loc);
     let clean_card = disks_mounts::build_cleaner_card(runtime, coord, loc);
     disks_page.append(&disk_card);
+    disks_page.append(&system_clean_card);
     disks_page.append(&smart_fstab_card);
     disks_page.append(&zram_card);
     disks_page.append(&clean_card);
@@ -228,6 +231,13 @@ pub fn build_storage_services_domain(
         "disks-zram",
         &disks_scroller,
         &zram_card,
+    );
+    coord.register_card_in_subtab(
+        "storage-system-cleaner",
+        &pane.switch_to,
+        "disks-zram",
+        &disks_scroller,
+        &system_clean_card,
     );
     coord.register_card_in_subtab(
         "storage-cleaner",

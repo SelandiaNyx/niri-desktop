@@ -69,19 +69,20 @@ fn assert_entries_identical((lhs, rhs): EntryAssertPair) {
 
 #[test]
 fn studio_system_concat_preserves_counts_order_and_safe_fields() {
-    assert_eq!(ENTRIES_PERF_AND_STORAGE.len(), 23);
+    assert_eq!(ENTRIES_PERF_AND_STORAGE.len(), 24);
     assert_eq!(ENTRIES_PACKAGES_NOTIF_CONFIGS.len(), 28);
     assert_eq!(ENTRIES_WAVE_EXTENSIONS.len(), 13);
-    assert_eq!(STUDIO_SETTINGS_SYSTEM.len(), 64);
+    assert_eq!(STUDIO_SETTINGS_SYSTEM.len(), 65);
 
     // Ordering invariants across submodule boundaries.
     assert_eq!(STUDIO_SETTINGS_SYSTEM[0].card_id, "perf-modes");
-    assert_eq!(STUDIO_SETTINGS_SYSTEM[22].card_id, "services-journal");
-    assert_eq!(STUDIO_SETTINGS_SYSTEM[23].card_id, "pkg-app-store");
-    assert_eq!(STUDIO_SETTINGS_SYSTEM[50].card_id, "configs-portable-bundle");
-    assert_eq!(STUDIO_SETTINGS_SYSTEM[51].card_id, "display-overview-gestures");
-    assert_eq!(STUDIO_SETTINGS_SYSTEM[60].card_id, "appearance-rail-placement");
-    assert_eq!(STUDIO_SETTINGS_SYSTEM[63].card_id, "perf-power-endurance");
+    assert_eq!(STUDIO_SETTINGS_SYSTEM[17].card_id, "storage-system-cleaner");
+    assert_eq!(STUDIO_SETTINGS_SYSTEM[23].card_id, "services-journal");
+    assert_eq!(STUDIO_SETTINGS_SYSTEM[24].card_id, "pkg-app-store");
+    assert_eq!(STUDIO_SETTINGS_SYSTEM[51].card_id, "configs-portable-bundle");
+    assert_eq!(STUDIO_SETTINGS_SYSTEM[52].card_id, "display-overview-gestures");
+    assert_eq!(STUDIO_SETTINGS_SYSTEM[61].card_id, "appearance-rail-placement");
+    assert_eq!(STUDIO_SETTINGS_SYSTEM[64].card_id, "perf-power-endurance");
 
     let mut seen = HashSet::with_capacity(STUDIO_SETTINGS_SYSTEM.len());
     for entry in STUDIO_SETTINGS_SYSTEM {

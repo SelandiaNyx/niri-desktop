@@ -92,11 +92,13 @@ pub(in crate::domains::configs_audit) fn build_snapshots_and_factory_card(
         "打开此页时读取本地快照。",
         "Local snapshots load when you open this page.",
     ));
+    let schedule = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
     let list = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     let factory = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     for widget in [
         toolbar.upcast_ref::<gtk4::Widget>(),
         status.upcast_ref(),
+        schedule.upcast_ref(),
         list.upcast_ref(),
         factory.upcast_ref(),
     ] {
@@ -115,6 +117,7 @@ pub(in crate::domains::configs_audit) fn build_snapshots_and_factory_card(
         status: status.downgrade(),
         count: count.downgrade(),
         list: list.downgrade(),
+        schedule: schedule.downgrade(),
         factory: factory.downgrade(),
     });
     let sync: Rc<dyn Fn()> = {

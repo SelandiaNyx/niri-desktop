@@ -22,6 +22,7 @@ pub enum SystemTarget {
     CameraBlock,
     Locale,
     Console,
+    SnapperTimeline,
 }
 
 use SystemTarget::*;
@@ -43,6 +44,7 @@ pub const SYSTEM_TARGETS: &[SystemTarget] = &[
     CameraBlock,
     Locale,
     Console,
+    SnapperTimeline,
 ];
 
 impl SystemTarget {
@@ -70,6 +72,7 @@ impl SystemTarget {
             CameraBlock => "etc.camera_uvc_block",
             Locale => "etc.locale_conf",
             Console => "etc.vconsole",
+            SnapperTimeline => "etc.snapper_timeline",
         }
     }
 
@@ -91,6 +94,7 @@ impl SystemTarget {
             CameraBlock => crate::camera::PATH,
             Locale => "/etc/locale.conf",
             Console => "/etc/vconsole.conf",
+            SnapperTimeline => crate::snapper_time::PATH,
         }
     }
 
@@ -112,6 +116,7 @@ impl SystemTarget {
             VirtualMemory | HugePages => 64 * 1024,
             CameraBlock => crate::camera::MAX_BYTES,
             Locale | Console => crate::regional::LIMIT,
+            SnapperTimeline => crate::snapper_time::LIMIT,
         }
     }
 
@@ -145,6 +150,7 @@ impl SystemTarget {
             Blacklist => kernel_modules::validate_blacklist(before, after),
             CameraBlock => crate::camera::validate(before, after),
             Locale | Console => crate::regional::validate_change(self, before, after),
+            SnapperTimeline => crate::snapper_time::validate(before, after),
             ZramDropin | VirtualMemory | HugePages => {
                 for text in [before, after].into_iter().flatten() {
                     match self {

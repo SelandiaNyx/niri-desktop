@@ -44,6 +44,15 @@ pub enum CaptureError {
     #[error("no focused window available for window capture")]
     NoFocusedWindow,
 
+    #[error("window selection timed out")]
+    WindowPickTimeout,
+
+    #[error("selected window is unavailable or protected")]
+    WindowUnavailable,
+
+    #[error("the compositor does not offer isolated window capture without a clipboard copy")]
+    WindowCopyRequired,
+
     #[error("GTK display unavailable (cannot launch interactive overlay in headless session)")]
     NoDisplay,
 

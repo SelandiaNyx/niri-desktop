@@ -5,12 +5,14 @@
 //! supporting `XRGB8888`, `ARGB8888`, `XBGR8888`, and `ABGR8888` pixel formats, `y_invert`
 //! vertical flip, output transforms, and exact fractional DPI crop math (e.g., 4K `3840×2160` @ `1.25×`).
 //!
-//! - **Owns**: Thin module facade exporting `screencopy/{types,pixel_ops,shm_and_dispatch,client}`.
+//! - `window` uses ext-image-copy-capture with an exact, separately authenticated
+//!   foreign-toplevel ID. A window request never falls back to an output.
 
 mod client;
 mod pixel_ops;
 mod shm_and_dispatch;
 mod types;
+mod window;
 
 #[cfg(test)]
 mod tests;
@@ -24,3 +26,4 @@ pub use types::{
     CaptureRegion, CapturedFrame, MAX_SCREENCOPY_BYTES, OutputInfo, OutputTransform,
     ScreencopyError, ShmPixelFormat,
 };
+pub use window::capture_toplevel;

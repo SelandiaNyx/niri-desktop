@@ -16,7 +16,7 @@ niridesk-config = { workspace = true }
 niridesk-fs = { workspace = true }
 niridesk-process = { workspace = true }
 libc = { workspace = true }
-rustix = { workspace = true, features = ["event", "process", "thread"] }
+rustix = { workspace = true, features = ["event", "process", "thread", "time"] }
 rusqlite = { workspace = true, features = ["backup"] }
 niridesk-ipc = { workspace = true }
 serde = { workspace = true }

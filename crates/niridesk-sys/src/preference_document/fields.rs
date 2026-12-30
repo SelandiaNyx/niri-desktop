@@ -20,6 +20,9 @@ const MAX_EDITS: usize = 32;
 
 impl File {
     pub(super) fn permits(self, key: &str) -> bool {
+        if self == Self::Snapshots {
+            return super::snapshots::FIELDS.contains(&key);
+        }
         if self == Self::Recording {
             return super::recording::FIELDS.contains(&key);
         }
@@ -145,6 +148,8 @@ pub(crate) fn validate(file: File, text: &str) -> io::Result<()> {
         super::layout::decode(text).is_ok()
     } else if file == File::RailPlacement {
         super::rail::decode(&known).is_ok()
+    } else if file == File::Snapshots {
+        super::snapshots::decode(&known).is_ok()
     } else if file == File::Power {
         super::power::decode(&known).is_ok()
     } else if file == File::Appearance {

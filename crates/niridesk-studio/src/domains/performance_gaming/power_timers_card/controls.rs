@@ -2,7 +2,7 @@
 //! preset matches. Keep an undo's effect visible before the user selects it.
 //! All widget handles retained by callbacks are weak.
 
-use super::{Action, Status, format_power_timer_err};
+use super::{Action, Status, custom::Editor, format_power_timer_err};
 use crate::domains::{build_section_card, make_pill_button, set_pill_active};
 use gtk4::prelude::*;
 use niridesk_design::tr;
@@ -15,22 +15,48 @@ type Actions = Vec<(gtk4::Button, Action)>;
 
 pub(super) struct Widgets {
     status: glib::WeakRef<gtk4::Label>,
-    fields: Vec<(PowerTimer, glib::WeakRef<gtk4::Label>)>,
+    fields: Vec<Field>,
     controls: Vec<(Action, glib::WeakRef<gtk4::Button>)>,
     previous: glib::WeakRef<gtk4::Label>,
 }
 
+struct Field {
+    timer: PowerTimer,
+    value: glib::WeakRef<gtk4::Label>,
+    editor: Editor,
+}
+
 fn name(timer: PowerTimer, l: UiLocale) -> &'static str {
     match timer {
-        PowerTimer::Lock => tr(l, "锁屏", "Lock"),
-        PowerTimer::Screen => tr(l, "息屏", "Screen off"),
-        PowerTimer::Suspend => tr(l, "待机", "Suspend"),
+        PowerTimer::Lock => tr(l, "自动锁定屏幕", "Auto screen lock"),
+        PowerTimer::Screen => tr(l, "自动关闭显示器", "Turn off display"),
+        PowerTimer::Suspend => tr(l, "自动休眠待机", "Auto suspend"),
+    }
+}
+
+fn never_hint(timer: PowerTimer, l: UiLocale) -> &'static str {
+    match timer {
+        PowerTimer::Lock => tr(
+            l,
+            "仅停用空闲时自动锁屏。",
+            "Disable only automatic screen locking.",
+        ),
+        PowerTimer::Screen => tr(
+            l,
+            "仅停用空闲时自动关闭显示器。",
+            "Disable only automatic display power-off.",
+        ),
+        PowerTimer::Suspend => tr(
+            l,
+            "仅停用空闲时自动待机。",
+            "Disable only automatic suspend.",
+        ),
     }
 }
 
 fn duration(minutes: u32, l: UiLocale) -> String {
     if minutes == 0 {
-        return tr(l, "关闭", "Off").into();
+        return tr(l, "已停用", "Disabled").into();
     }
     let unit = tr(l, "分钟", "min");
     format!("{minutes} {unit}")
@@ -107,6 +133,18 @@ pub(super) fn copy(status: Status, l: UiLocale) -> String {
 }
 
 impl Widgets {
+    pub fn connect_custom(&self, save: impl Fn(PowerTimer, u32) + Clone + 'static) {
+        for field in &self.fields {
+            field.editor.connect_save(save.clone());
+        }
+    }
+
+    pub fn dismiss_drafts(&self) {
+        for field in &self.fields {
+            field.editor.dismiss();
+        }
+    }
+
     pub fn visible(&self) -> bool {
         self.status.upgrade().is_some_and(|label| label.is_mapped())
     }
@@ -129,11 +167,13 @@ impl Widgets {
                 label.remove_css_class("error");
             }
         }
-        for (timer, weak) in &self.fields {
-            if let Some(label) = weak.upgrade() {
-                let value = current.map(|values| duration(timer.minutes(values), l));
+        for field in &self.fields {
+            let minutes = current.map(|values| field.timer.minutes(values));
+            if let Some(label) = field.value.upgrade() {
+                let value = minutes.map(|m| duration(m, l));
                 label.set_text(value.as_deref().unwrap_or(tr(l, "未知", "Unknown")));
             }
+            field.editor.update(minutes, status, read_only);
         }
         for (action, weak) in &self.controls {
             let Some(button) = weak.upgrade() else {
@@ -183,8 +223,8 @@ pub(super) fn build(l: UiLocale) -> (gtk4::Box, Widgets, Actions) {
         ),
         Some(tr(
             l,
-            "选择时间即保存并请求重载。各项独立计时，锁屏晚于待机时，系统可能在锁屏前进入待机。",
-            "Choose a time to save and request a reload. Timers run independently. If lock comes later, the system may suspend before locking.",
+            "预设立即保存，自定义时间需点保存。每次保存都会请求重载。“永不休眠”只停用本行。如需先锁屏，请将锁屏时间设得比待机短。",
+            "Presets save immediately. Select Save for custom times. Each save requests a reload. Choosing Never turns off only that timer. To lock before suspend, choose a shorter lock delay.",
         )),
     );
     let mut actions = Vec::new();
@@ -194,16 +234,25 @@ pub(super) fn build(l: UiLocale) -> (gtk4::Box, Widgets, Actions) {
         let description = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
         let heading = gtk4::Label::new(Some(name(timer, l)));
         heading.set_xalign(0.0);
-        heading.set_width_chars(12);
+        heading.set_width_chars(16);
         description.append(&heading);
         let value = caption();
         description.append(&value);
-        fields.push((timer, value.downgrade()));
         row.append(&description);
-        let options = flow(4);
+        let choices = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        choices.set_hexpand(true);
+        let options = flow(5);
+        choices.append(&options);
         for &minutes in timer.presets() {
-            let text = duration(minutes, l);
+            let text = if minutes == 0 {
+                tr(l, "永不休眠", "Never").to_owned()
+            } else {
+                duration(minutes, l)
+            };
             let button = make_pill_button(&text, false);
+            if minutes == 0 {
+                button.set_tooltip_text(Some(never_hint(timer, l)));
+            }
             button.update_property(&[gtk4::accessible::Property::Label(&format!(
                 "{} {text}",
                 name(timer, l)
@@ -211,7 +260,12 @@ pub(super) fn build(l: UiLocale) -> (gtk4::Box, Widgets, Actions) {
             options.insert(&button, -1);
             actions.push((button, Action::Set(timer, minutes)));
         }
-        row.append(&options);
+        fields.push(Field {
+            timer,
+            value: value.downgrade(),
+            editor: Editor::append(timer, name(timer, l), l, &options, &choices),
+        });
+        row.append(&choices);
         body.append(&row);
     }
     let status = caption();

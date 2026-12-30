@@ -73,7 +73,7 @@
    - `niridesk-greeter`（原生 Wayland `greetd` 登录界面）
    - `niridesk-capture`（纯 Rust `zwlr_screencopy_manager_v1` 截图、磁吸选区、矢量标注、隐私脱敏与离线 OCR 套件）
    - `niridesk-rgb`（按需预览灯效，使用现有权限控制受支持的 Razer 鼠标）
-4. **备份和部署**。`install`、`repair` 和 `update` 还会在私有目录生成并校验渲染守护配置，然后一并处理下表中的 6 处用户配置。首次接管的原件存入 `${XDG_STATE_HOME:-~/.local/state}/niridesk/backups/<UTC时间戳>.<随机后缀>/`。`deployment-originals.tsv` 记录原件位置、上次部署的摘要和目标路径。更新时保留首份备份与后续手动改动。
+4. **备份和部署**。`install`、`repair` 和 `update` 还会在私有目录生成并校验渲染守护配置，然后一并处理下表中的 6 处用户配置。首次接管的原件存入 `${XDG_STATE_HOME:-~/.local/state}/niridesk/backups/<UTC时间戳>.<随机后缀>/`。`deployment-originals.tsv` 记录原件位置、上次部署的摘要和目标路径。更新时保留首份备份与后续手动改动。 转换旧版两列清单后，再次安装或修复也会保留从未登记过的自定义文件。仅执行过 `build` 的记录不代表已经部署桌面。
 5. **校验和重载**。脚本在各目标的同一文件系统中暂存，已有文件通过 GNU `mv --exchange` 交换。交换失败或最终 Niri 校验不通过会逆序回退本次用户文件变更。成功后才重载用户态 systemd。此回退范围不含 Cargo 输出、系统包升级或其他系统配置。
 
 渲染守护属于机器本地配置。安装前会一起核对 `render-guard.kdl`、`local.kdl` 和 `xe-vrr-matches.conf`。发现旧块时，安装程序保留现状，交给[会话启动前的守护脚本](GPU_MONITORING.md)迁移。预览后发生手改会跳过这项更新。若替换时出现冲突，部署会停止并尝试回退，保留用户的新版本。已有渲染文件的备份和摘要位于本次快照目录中的 `@guard` 和 `@guard.sha256`。卸载时不会将它们写回机器本地配置。

@@ -28,6 +28,7 @@ fn fixture() -> String {
 
 fn preview(text: &str) -> Result<CacheCleanupPlan, PackageError> {
     parse(
+        CacheCleanupPlan::KEEP,
         "/usr/bin/paccache".into(),
         vec![ROOT.into()],
         text,
@@ -55,7 +56,7 @@ fn cache_review_counts_signatures_and_keeps_literal_directory_arguments() {
             "reader-git"
         ]
     );
-    let dry = options(&p.roots, true).unwrap();
+    let dry = options(&p.roots, p.keep(), true).unwrap();
     assert_eq!(
         dry,
         [

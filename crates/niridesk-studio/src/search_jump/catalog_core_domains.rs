@@ -387,11 +387,11 @@ pub(super) const CORE_DOMAIN_CARDS: &[StaticCardSpec] = &[
     StaticCardSpec {
         tab: StudioTab::AudioCapture,
         card_id: "capture-center",
-        zh: "区域截图、注解编辑与 VA-API 硬件录屏",
-        en: "Screenshots, Annotation & VA-API Hardware Recorder",
-        sub_zh: "niridesk-capture 原生区域截图、标注与硬件加速 MP4 录屏",
-        sub_en: "Native niridesk-capture screenshots, annotation & hardware-accelerated MP4 recording",
-        kw: "screenshot niridesk-capture annotate record ffmpeg vaapi nvenc av1 hevc h264 截图 标注 录屏",
+        zh: "窗口截图、区域标注与录屏",
+        en: "Window Screenshots, Annotation & Recording",
+        sub_zh: "点选窗口或截取当前窗口，框选区域并标注，设置硬件加速录屏",
+        sub_en: "Choose a window or capture the active one, annotate a region and set up hardware recording",
+        kw: "screenshot capture window pick choose active niridesk-capture annotate record ffmpeg vaapi nvenc av1 hevc h264 mp4 截图 选择窗口 选择窗口截图 点选窗口 当前窗口 窗口截图 区域截图 标注 录屏",
     },
     StaticCardSpec {
         tab: StudioTab::AudioCapture,

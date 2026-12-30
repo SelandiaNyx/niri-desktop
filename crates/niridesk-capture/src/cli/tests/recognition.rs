@@ -92,6 +92,8 @@ fn parses_all_subcommands_and_optional_save_paths() {
     assert_eq!(
         cmd,
         CliCommand::Window(WindowArgs {
+            pick: false,
+            exclude_pid: None,
             copy_text: true,
             qr: true,
             pin: false,
@@ -106,6 +108,8 @@ fn parses_all_subcommands_and_optional_save_paths() {
     assert_eq!(
         cmd,
         CliCommand::Window(WindowArgs {
+            pick: false,
+            exclude_pid: None,
             copy_text: true,
             qr: false,
             pin: false,
@@ -194,4 +198,45 @@ fn opting_out_of_text_does_not_cancel_image_json_annotation_or_pin() {
         assert!(!copy_text);
     }
     assert!(CLI_HELP_TEXT.contains("--no-copy-text"));
+}
+
+#[test]
+fn window_selection_is_explicit_and_cannot_widen_or_force_copy() {
+    let CliCommand::Window(picked) = parse(&["window", "--pick"]).unwrap() else {
+        panic!()
+    };
+    assert!(picked.pick && picked.copy && picked.save.is_enabled());
+    let CliCommand::Window(saved) = parse(&[
+        "window",
+        "--save",
+        "shot.png",
+        "--pick",
+        "--exclude-pid",
+        "42",
+        "--json",
+    ])
+    .unwrap() else {
+        panic!()
+    };
+    assert!(saved.pick && !saved.copy && saved.json);
+    assert_eq!(saved.exclude_pid, Some(42));
+    assert_eq!(saved.save, SaveTarget::Path("shot.png".into()));
+    for args in [
+        &["screen", "--pick"][..],
+        &["region", "--pick"],
+        &["window", "--exclude-pid", "4"],
+        &["window", "--pick", "--exclude-pid", "0"],
+        &["window", "--pick", "--exclude-pid", "4294967295"],
+        &[
+            "window",
+            "--pick",
+            "--exclude-pid",
+            "3",
+            "--exclude-pid",
+            "4",
+        ],
+        &["window", "--pick=all"],
+    ] {
+        assert!(parse(args).is_err());
+    }
 }

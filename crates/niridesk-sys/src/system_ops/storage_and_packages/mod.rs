@@ -1,7 +1,7 @@
 //! Systemd unit/journald queries, passive mount metadata, reviewed media actions, symlink-safe user
 //! caches, read-only Arch Linux `pacman` inventory, and container/security probes facade.
 //!
-//! Decomposed into five cohesive leaf modules:
+//! System cleanup is scoped to the root filesystem, independently of personal data.
 //! - `systemd_journal`: `SystemdUnitAction`, `SystemdServiceInfo`, user-unit control,
 //!   ANSI-sanitizing `journalctl -o json` parser and query helper.
 //! - `storage_drives`: passive mountinfo and sysfs inventory. Capacity and
@@ -14,6 +14,7 @@
 
 mod packages_and_virt;
 mod storage_drives;
+pub mod system_cleanup;
 mod systemd_journal;
 mod user_caches;
 #[cfg(test)]

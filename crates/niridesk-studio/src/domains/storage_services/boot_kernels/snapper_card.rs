@@ -1,7 +1,14 @@
 //! Existing storage-snapper card. A local boot probe can explain a missing
 //! tool; only the user's load action asks snapperd for configuration details.
+//! Policy editing stays available independently of snapshot-list access.
 //! Creation requires a selected, readable volume and confirmed description.
 //! A missing or mismatched readback disarms creation until a fresh load.
+
+mod layout;
+mod policy;
+mod schedule;
+
+use layout::layout;
 
 use std::{
     cell::{Cell, RefCell},
@@ -28,93 +35,12 @@ use crate::domains::{
 };
 use crate::runtime::StudioRuntime;
 
-struct Layout {
-    card: gtk4::Box,
-    badge: gtk4::Label,
-    refresh: gtk4::Button,
-    dropdown: gtk4::DropDown,
-    scope: gtk4::Label,
-    entry: gtk4::Entry,
-    create: gtk4::Button,
-    message: gtk4::Label,
-    list: gtk4::Box,
-}
-
-fn layout(loc: UiLocale) -> Layout {
-    let (card, actions, body) = build_section_card(
-        tr(loc, "系统快照", "System snapshots"),
-        Some(tr(
-            loc,
-            "读取快照后，选择配置并为对应的子卷创建恢复点。",
-            "Load snapshots, then select a configuration to create a restore point for its subvolume.",
-        )),
-    );
-    let badge = gtk4::Label::new(Some(tr(loc, "未读取", "Not loaded")));
-    badge.set_css_classes(&["nd-badge", "nd-tabular"]);
-    let refresh = make_pill_button(tr(loc, "读取快照", "Load snapshots"), false);
-    actions.append(&badge);
-    actions.append(&refresh);
-    let panel = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    panel.add_css_class("nd-inset");
-    let dropdown = gtk4::DropDown::from_strings(&[]);
-    dropdown.add_css_class("nd-user-content");
-    dropdown.set_visible(false);
-    dropdown.set_halign(gtk4::Align::Start);
-    dropdown.update_property(&[gtk4::accessible::Property::Label(tr(
-        loc,
-        "快照配置",
-        "Snapshot configuration",
-    ))]);
-    set_pointer(&dropdown);
-    let scope = caption("");
-    scope.set_css_classes(&["nd-caption", "nd-user-content"]);
-    scope.set_selectable(true);
-    scope.set_visible(false);
-    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let description = tr(loc, "快照说明（可选）", "Description (optional)");
-    let entry = gtk4::Entry::builder()
-        .placeholder_text(description)
-        .max_length(MAX_SNAPSHOT_DESC_CHARS as i32)
-        .hexpand(true)
-        .sensitive(false)
-        .build();
-    entry.update_property(&[gtk4::accessible::Property::Label(description)]);
-    entry.add_css_class("nd-user-content");
-    let create = make_pill_button(tr(loc, "创建快照", "Create snapshot"), true);
-    create.set_sensitive(false);
-    let message = caption(tr(
-        loc,
-        "读取时可能启动快照服务。",
-        "Loading may start the snapshot service.",
-    ));
-    row.append(&entry);
-    row.append(&create);
-    panel.append(&dropdown);
-    panel.append(&scope);
-    panel.append(&row);
-    panel.append(&message);
-    body.append(&panel);
-    let list = build_list();
-    list.set_visible(false);
-    body.append(&list);
-    Layout {
-        card,
-        badge,
-        refresh,
-        dropdown,
-        scope,
-        entry,
-        create,
-        message,
-        list,
-    }
-}
-
 struct View {
     loc: UiLocale,
     runtime: StudioRuntime,
     coord: DomainCoordinator,
     gate: Gate,
+    clock: schedule::Panel,
     selecting: Cell<bool>,
     requested: Cell<bool>,
     configs: RefCell<Vec<SnapperConfig>>,
@@ -126,6 +52,8 @@ struct View {
     entry: WeakRef<gtk4::Entry>,
     create: WeakRef<gtk4::Button>,
     message: WeakRef<gtk4::Label>,
+    policy_slot: WeakRef<gtk4::Box>,
+    policy_epoch: Cell<u64>,
     list: WeakRef<gtk4::Box>,
 }
 
@@ -140,6 +68,7 @@ pub(in super::super) fn build_snapper_card(
         runtime: runtime.clone(),
         coord: coord.clone(),
         gate: Gate::default(),
+        clock: schedule::Panel::new(&ui.schedule),
         selecting: Cell::new(false),
         requested: Cell::new(false),
         configs: RefCell::new(Vec::new()),
@@ -151,6 +80,8 @@ pub(in super::super) fn build_snapper_card(
         entry: ui.entry.downgrade(),
         create: ui.create.downgrade(),
         message: ui.message.downgrade(),
+        policy_slot: ui.policy.downgrade(),
+        policy_epoch: Cell::new(0),
         list: ui.list.downgrade(),
     });
     let weak = Rc::downgrade(&view);
@@ -183,6 +114,12 @@ pub(in super::super) fn build_snapper_card(
             view.confirm(button);
         }
     });
+    let weak = Rc::downgrade(&view);
+    ui.schedule.read.connect_clicked(move |button| {
+        if let Some(view) = weak.upgrade() {
+            view.load_clock(button);
+        }
+    });
     ui.refresh
         .connect_clicked(move |_| view.load(view.choice()));
     (ui.card, on_boot)
@@ -204,6 +141,7 @@ impl View {
         }
     }
     fn busy(&self, busy: bool) {
+        self.clock.busy(busy);
         let can_create = !busy
             && !self.runtime.read_only_mode
             && self
@@ -217,6 +155,9 @@ impl View {
         if let Some(load) = self.refresh.upgrade() {
             load.set_sensitive(!busy);
         }
+        if let Some(policy) = self.policy_slot.upgrade() {
+            policy.set_sensitive(!busy);
+        }
         if let Some(entry) = self.entry.upgrade() {
             entry.set_sensitive(can_create);
         }
@@ -225,6 +166,7 @@ impl View {
         }
     }
     fn clear(&self) {
+        self.clear_policy();
         self.selected.borrow_mut().take();
         if let Some(scope) = self.scope.upgrade() {
             scope.set_visible(false);
@@ -281,7 +223,7 @@ impl View {
         );
     }
 
-    fn render(&self, report: SnapperInventory) {
+    fn render(self: &Rc<Self>, report: SnapperInventory) {
         let loc = self.loc;
         let (Some(dd), Some(scope), Some(badge), Some(list)) = (
             self.dropdown.upgrade(),
@@ -323,6 +265,7 @@ impl View {
         self.selecting.set(false);
         scope.set_text(&format!("{} · {}", cfg.name(), cfg.subvolume()));
         scope.set_visible(true);
+        self.load_policy(cfg.clone());
         if let Some(error) = report.issue {
             self.message(snapshot_error(loc, &error), true);
             return;
@@ -330,8 +273,8 @@ impl View {
         let text = if self.runtime.read_only_mode || !cfg.can_create() {
             tr(
                 loc,
-                "当前配置只能查看。",
-                "This configuration is view-only.",
+                "此处只能浏览已有快照。",
+                "Existing snapshots can only be viewed here.",
             )
         } else if report.snapshots.is_empty() {
             tr(

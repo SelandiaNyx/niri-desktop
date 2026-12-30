@@ -38,6 +38,7 @@ const EXPECTED_ORDER: &[(&str, &str)] = &[
     ("storage-services", "storage-smart-fstab"),
     ("storage-services", "storage-zram-maint"),
     ("storage-services", "boot-kernels"),
+    ("storage-services", "storage-system-cleaner"),
     ("storage-services", "storage-cleaner"),
     ("storage-services", "services-systemd"),
     ("storage-services", "services-timers"),
@@ -157,7 +158,7 @@ fn per_submodule_card_counts_and_tab_ownership_match_layout() {
             .all(|s| s.tab == StudioTab::PerformanceGaming)
     );
 
-    assert_eq!(storage_services::CARDS.len(), 10);
+    assert_eq!(storage_services::CARDS.len(), 11);
     assert!(
         storage_services::CARDS
             .iter()

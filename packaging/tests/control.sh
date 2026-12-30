@@ -358,6 +358,12 @@ printf 'niri\t%s\n' "${legacy}" > "${manifest}"
 simulate_control update
 [[ "$(<"${unit}")" == 'edited unit' && "$(<"${comp}")" == 'edited completion' ]]
 grep -Fq -- "${legacy}" "${manifest}"
+# Conversion to four columns must not grant ownership of unrelated files
+# on the next install/repair, even when they still differ from our template.
+migrated_state="$(sha256sum < "${manifest}")"
+simulate_control install
+[[ "$(<"${unit}")" == 'edited unit' && "$(<"${comp}")" == 'edited completion' ]]
+[[ "$(sha256sum < "${manifest}")" == "${migrated_state}" ]]
 simulate_control uninstall
 [[ ! -L "${cfg}/niri" && "$(<"${cfg}/niri/config.kdl")" == 'my desktop' ]]
 [[ "$(<"${unit}")" == 'edited unit' && "$(<"${comp}")" == 'edited completion' ]]

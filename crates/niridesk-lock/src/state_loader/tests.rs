@@ -461,6 +461,18 @@ fn state_loader_handles_malformed_json_and_unicode_control_characters() {
 }
 
 #[test]
+fn explicit_state_directory_does_not_inherit_personal_lock_images() {
+    let tmp = PrivateStage::in_runtime("wp-independent").unwrap();
+    for mode in [ColorMode::Light, ColorMode::Dark] {
+        let config = load_visual_config_from_dir(tmp.path(), None, Some(mode), None, None);
+        assert_eq!(config.wallpaper_path, None);
+    }
+    fs::write(tmp.path().join("wallpaper.json"), b"invalid").unwrap();
+    let config = load_visual_config_from_dir(tmp.path(), None, None, None, None);
+    assert_eq!(config.wallpaper_path, None);
+}
+
+#[test]
 fn wallpaper_json_fallback_precedence_extensions_and_workshop_preview() {
     let tmp = PrivateStage::in_runtime("wp-preview").unwrap();
     let primary_png = tmp.path().join("primary.PNG");

@@ -9,6 +9,8 @@ use niridesk_sys::{PowerTimer, fs_safe::sockets::SocketWorkspace};
 use std::{fs, io::ErrorKind, path::Path};
 use tokio::net::UnixListener;
 
+mod mapped;
+
 async fn serve(listener: UnixListener, version: u8, ack: Option<&str>, changed: Option<&Path>) {
     let (mut peer, _) = listener.accept().await.unwrap();
     let (hello, codec): (RpcRequestEnvelope, _) = read_frame(&mut peer).await.unwrap().unwrap();
@@ -115,6 +117,76 @@ async fn idle_policy_request_never_trusts_unknown_old_ephemeral_or_replaced_stat
         }
         assert!(fs::read_to_string(path).unwrap().contains("\"manual\":7"));
     }
+}
+
+#[tokio::test]
+async fn idle_policy_custom_and_never_only_request_a_timer_reload_after_saving() {
+    use tokio::time::{Duration, timeout};
+    let fixture = SocketWorkspace::new().unwrap();
+    let path = fixture.join("power.json");
+    let original = r#"{"lock_minutes":8,"screen_minutes":16,"suspend_minutes":33,"extra":1.200}"#;
+    fs::write(&path, original).unwrap();
+    let mut doc = PowerTimersDocument::open_in(&fixture).unwrap();
+    for (i, timer) in PowerTimer::ALL.into_iter().enumerate() {
+        for (n, minutes) in [0, 47].into_iter().enumerate() {
+            let old = doc.values();
+            for (step, action) in [Action::Set(timer, minutes), Action::Undo]
+                .into_iter()
+                .enumerate()
+            {
+                let root = fixture.path().to_owned();
+                let socket = root.join(format!("timer-{i}-{n}-{step}"));
+                let listener = UnixListener::bind(&socket).unwrap();
+                let (report, ()) = timeout(Duration::from_secs(4), async {
+                    tokio::join!(
+                        worker::perform(move || root, socket, Some(doc), action),
+                        serve(
+                            listener,
+                            PROTOCOL_VERSION,
+                            Some("power_timers_queued"),
+                            None
+                        ),
+                    )
+                })
+                .await
+                .unwrap();
+                assert_eq!(
+                    report.status,
+                    Status::Reload {
+                        saved: true,
+                        queued: true
+                    }
+                );
+                doc = report.current.unwrap();
+                for key in PowerTimer::ALL {
+                    let expected = if key == timer && step == 0 {
+                        minutes
+                    } else {
+                        key.minutes(old)
+                    };
+                    assert_eq!(key.minutes(doc.values()), expected);
+                }
+            }
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        }
+    }
+    let root = fixture.path().to_owned();
+    let socket = root.join("invalid");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let report = worker::perform(
+        move || root,
+        socket,
+        Some(doc),
+        Action::Set(PowerTimer::Lock, PowerTimer::MAX_MINUTES + 1),
+    )
+    .await;
+    assert_eq!(report.status, Status::Failed(ErrorKind::InvalidInput));
+    assert!(
+        timeout(Duration::from_millis(20), listener.accept())
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
 }
 
 #[tokio::test]

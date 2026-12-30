@@ -2,7 +2,7 @@
 //! the page invalidates pending confirmations. An already confirmed writer
 //! finishes its receipt off-thread; a remapped page always reads a new index.
 
-use super::{View, copy, dialog};
+use super::{View, copy, dialog, schedule};
 use crate::domains::clear_box_children;
 use gtk4::prelude::*;
 use libadwaita::prelude::*;
@@ -17,7 +17,7 @@ type Notice = (&'static str, bool);
 
 impl View {
     pub(super) fn sync(&self) {
-        for weak in [&self.toolbar, &self.list, &self.factory] {
+        for weak in [&self.toolbar, &self.list, &self.factory, &self.schedule] {
             if let Some(widget) = weak.upgrade() {
                 widget.set_sensitive(!self.busy.get());
             }
@@ -127,9 +127,19 @@ impl View {
         self.worker(
             ticket,
             false,
-            move || manager.backups(),
-            move |view, index| {
+            // Keep policy and inventory independent: a damaged archive
+            // must not prevent turning off the schedule, or vice versa.
+            move || Ok((manager.backups(), schedule::read(&manager))),
+            move |view, (index, plan)| {
                 view.finish();
+                view.render_schedule(plan);
+                let index = match index {
+                    Ok(index) => index,
+                    Err(error) => {
+                        view.message(copy::error(view.loc, error.kind()), true);
+                        return;
+                    }
+                };
                 view.render(Rc::new(index), false, 0);
                 let hint = tr(
                     view.loc,
@@ -289,6 +299,67 @@ impl View {
                 });
             },
         );
+    }
+
+    pub(super) fn keep(self: &Rc<Self>, row: KdlBackup) {
+        if self.rt.read_only_mode || !row.scheduled() || row.removed() {
+            return;
+        }
+        let Some(ticket) = self.begin() else { return };
+        self.write(
+            ticket,
+            move || row.keep_as_manual(),
+            tr(
+                self.loc,
+                "已转为手动快照，计划清理会保留这一份。",
+                "Kept as a manual snapshot, excluded from automatic cleanup.",
+            ),
+            false,
+            false,
+        );
+    }
+
+    pub(super) fn change_schedule(
+        self: &Rc<Self>,
+        state: &schedule::State,
+        undo: bool,
+        values: niridesk_sys::SnapshotSchedule,
+    ) {
+        if self.rt.read_only_mode
+            || !values.valid()
+            || (undo && state.doc.undo_preview() != Some(values))
+        {
+            return;
+        }
+        if !undo && values == state.doc.values() {
+            self.message(
+                tr(self.loc, "计划没有变化。", "No schedule changes."),
+                false,
+            );
+            return;
+        }
+        let Some(ticket) = self.begin() else { return };
+        let dialog = schedule::confirm(self.loc, undo, values);
+        let doc = state.doc.clone();
+        self.confirm(ticket, dialog, move |view| {
+            view.write(
+                ticket,
+                move || {
+                    if undo {
+                        doc.undo().map(drop)
+                    } else {
+                        doc.save(values).map(drop)
+                    }
+                },
+                if undo {
+                    tr(view.loc, "已撤销计划更改。", "Schedule change undone.")
+                } else {
+                    tr(view.loc, "已保存快照计划。", "Snapshot schedule saved.")
+                },
+                false,
+                false,
+            );
+        });
     }
 
     pub(super) fn change_archive(self: &Rc<Self>, row: KdlBackup, erase: bool) {

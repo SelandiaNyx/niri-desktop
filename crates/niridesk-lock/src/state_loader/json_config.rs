@@ -186,14 +186,21 @@ pub fn load_visual_config_with_overrides(
             hide_media: crate::media_status::is_media_hidden_from_env(false),
         };
     };
-    load_visual_config_from_dir_with_corner_profile(
+    let mut visual = load_visual_config_from_dir_with_corner_profile(
         &dir,
         preset_override,
         mode_override,
         wallpaper_override,
         locale_override,
         corner_profile_override,
-    )
+    );
+    // Only the session locker may discover a personal lock image. The greeter
+    // shares the directory loader, but chooses its own public fallback. Letting
+    // that loader probe HOME made login backgrounds depend on who ran it.
+    if visual.wallpaper_path.is_none() {
+        visual.wallpaper_path = local_lock_wallpaper(visual.theme.mode);
+    }
+    visual
 }
 
 /// Load visual & locale configuration from a specific state directory (`language.json`,
@@ -216,7 +223,8 @@ pub fn load_visual_config_from_dir(
 }
 
 /// Load visual & locale configuration from a specific state directory with an optional explicit
-/// `CornerProfile` override.
+/// `CornerProfile` override. A missing wallpaper is left to the caller so
+/// the login screen cannot silently inherit a session-only lock image.
 pub fn load_visual_config_from_dir_with_corner_profile(
     dir: &Path,
     preset_override: Option<&str>,
@@ -302,7 +310,7 @@ pub fn load_visual_config_from_dir_with_corner_profile(
     let wallpaper_path = wallpaper_override
         .filter(|p| is_supported_image_file(p))
         .map(Path::to_path_buf)
-        .or_else(|| resolve_active_wallpaper(dir, mode));
+        .or_else(|| resolve_active_wallpaper(dir));
 
     let lock_json: LockJson =
         niridesk_sys::fs_safe::read_string_bounded_strict(&dir.join("lock.json"), 256 * 1024, true)
@@ -326,7 +334,7 @@ pub fn load_visual_config_from_dir_with_corner_profile(
     }
 }
 
-fn resolve_active_wallpaper(state_dir: &Path, mode: ColorMode) -> Option<PathBuf> {
+fn resolve_active_wallpaper(state_dir: &Path) -> Option<PathBuf> {
     if let Ok(raw) = niridesk_sys::fs_safe::read_string_bounded_strict(
         &state_dir.join("wallpaper.json"),
         256 * 1024,
@@ -352,26 +360,23 @@ fn resolve_active_wallpaper(state_dir: &Path, mode: ColorMode) -> Option<PathBuf
         }
     }
 
+    None
+}
+
+fn local_lock_wallpaper(mode: ColorMode) -> Option<PathBuf> {
     let lock_basename = match mode {
         ColorMode::Dark => "miku-lock-dark.png",
         ColorMode::Light => "miku-lock-light.png",
     };
-    let fixed_local = niridesk_sys::default_local_wallpapers_dir().join(lock_basename);
-    if fixed_local.is_file() {
-        return Some(fixed_local);
-    }
-
-    let asset_filename = format!("niri/assets/miku/{lock_basename}");
-    if let Some(home) = env::var_os("HOME")
-        .filter(|v| !v.is_empty() && Path::new(v).is_absolute())
-        .map(PathBuf::from)
-        .or_else(crate::security::current_unix_home_dir)
-    {
-        let cfg_asset = home.join(".config").join(&asset_filename);
-        if cfg_asset.is_file() {
-            return Some(cfg_asset);
+    if let Ok(home) = niridesk_sys::fs_safe::resolve_home_dir_trusted() {
+        let local = home.join("Pictures/Wallpapers").join(lock_basename);
+        if local.is_file() {
+            return Some(local);
         }
     }
 
-    None
+    let config =
+        niridesk_sys::fs_safe::resolve_xdg_dir_strict("XDG_CONFIG_HOME", ".config").ok()?;
+    let asset = config.join("niri/assets/miku").join(lock_basename);
+    asset.is_file().then_some(asset)
 }

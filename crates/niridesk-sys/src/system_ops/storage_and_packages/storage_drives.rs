@@ -4,6 +4,7 @@
 //! actions are available only in the current process and are never serialized.
 
 mod mounts;
+pub(super) use mounts::RootScope;
 mod removable;
 #[cfg(test)]
 mod tests;

@@ -127,8 +127,14 @@ impl KdlBackupDraft {
 #[derive(Default)]
 pub struct KdlBackupIndex {
     pub entries: Vec<KdlBackup>,
+    /// Date IDs and declared file counts from the earliest factory bundles.
+    /// Only read-only summaries are exposed, never their absolute paths.
+    pub factory_bundles: Vec<(String, usize)>,
     pub unreadable: usize,
     pub limited: bool,
+    // A background backup must not make another reviewed entry invisible.
+    pub(super) local_bytes: usize,
+    pub(super) local_incomplete: bool,
 }
 
 #[derive(Clone)]
@@ -138,6 +144,7 @@ pub struct KdlBackup {
     pub(super) origin: Origin,
     pub(super) removed: bool,
     pub(super) automatic: bool,
+    pub(super) scheduled: Option<(i64, String)>,
     pub(super) pending: bool,
     pub(super) links: usize,
 }
@@ -154,6 +161,23 @@ impl KdlBackup {
     }
     pub fn automatic(&self) -> bool {
         self.automatic
+    }
+    pub fn scheduled(&self) -> bool {
+        self.scheduled.is_some()
+    }
+
+    /// A user can keep a scheduled copy indefinitely. The original contents
+    /// and timestamp survive, and rotation can no longer select this row.
+    pub fn keep_as_manual(&self) -> io::Result<()> {
+        if !self.scheduled() || self.removed {
+            return Err(invalid());
+        }
+        let store = Store::open(&self.manager)?;
+        let lock = store.dir.lock()?;
+        let (mut archive, image) = store.exact(self)?;
+        archive.scheduled = None;
+        store.write(&lock, &archive, Some(&image), || Ok(()))?;
+        Ok(())
     }
     pub fn interrupted(&self) -> bool {
         self.pending
@@ -195,6 +219,11 @@ impl KdlBackup {
             )?;
         } else {
             archive.removed = !archive.removed;
+            // Restoring from Deleted is a deliberate request to keep this
+            // copy. A schedule must not immediately delete it a second time.
+            if !archive.removed {
+                archive.scheduled = None;
+            }
             store.write(&lock, &archive, Some(&image), || Ok(()))?;
         }
         Ok(())

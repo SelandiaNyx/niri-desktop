@@ -104,8 +104,8 @@ use crate::state::{ShellModel, UiEvent};
 
         assert_eq!(
             STUDIO_SETTINGS.len(),
-            111,
-            "expected full 100% parity (111 unique Studio cards) in STUDIO_SETTINGS"
+            112,
+            "expected full 100% parity (112 unique Studio cards) in STUDIO_SETTINGS"
         );
     }
 
@@ -380,7 +380,7 @@ use crate::state::{ShellModel, UiEvent};
         let checked = audit_command_catalog_copy().expect("audit_command_catalog_copy");
         let expected_fields = (OS_ACTIONS.len() + STUDIO_SETTINGS.len()) * UiLocale::ALL.len() * 3;
         assert_eq!(checked, expected_fields);
-        assert_eq!(checked, (27 + 111) * 2 * 3);
+        assert_eq!(checked, (27 + 112) * 2 * 3);
 
         for action in OS_ACTIONS {
             assert_no_forbidden_catalog_chars("action.id", action.id, true);

@@ -3,7 +3,7 @@
 //! Supported invocations:
 //! - `niridesk-capture region [--annotate] [--ocr] [--qr] [--pin] [--copy] [--save [PATH]] [--no-copy-text] [--json] [--output <NAME>] [--cursor]`
 //! - `niridesk-capture screen [--qr] [--pin] [--copy] [--save [PATH]] [--no-copy-text] [--json] [--output <NAME>] [--cursor]`
-//! - `niridesk-capture window [--qr] [--pin] [--copy] [--save [PATH]] [--no-copy-text] [--json] [--cursor]`
+//! - `niridesk-capture window [--pick] [--qr] [--pin] [--copy] [--save [PATH]] [--no-copy-text] [--json] [--cursor]`
 //! - `niridesk-capture edit <FILE> [--output <PATH>] [--copy] [--qr] [--pin] [--no-copy-text] [--json]`
 //! - `niridesk-capture pin <FILE> [--opacity <0.25..=1.0>] [--scale <0.25..=4.0>] [--no-copy-text] [--json]`
 //! - `niridesk-capture record [--target <TARGET>] [--fps <FPS>] [--codec <CODEC>] [--audio <SPEC>] [--output <PATH>] [--cursor|--no-cursor] [--check] [--json]`
@@ -76,9 +76,12 @@ pub struct ScreenArgs {
     pub show_cursor: bool,
 }
 
-/// Options for focused-window `niridesk-capture window`.
+/// Options for the current window or a single explicitly picked window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowArgs {
+    pub pick: bool,
+    /// Optional launcher guard, never a way to choose a target by PID.
+    pub exclude_pid: Option<u32>,
     /// Automatic recognition results only. Image copying and JSON are independent.
     pub copy_text: bool,
     pub qr: bool,
@@ -199,7 +202,7 @@ niridesk-capture — Screenshots, annotations, pinned images, OCR, QR codes and 
 USAGE:
   niridesk-capture region [--annotate] [--ocr] [--qr] [--pin] [--copy] [--save [PATH]] [--no-copy-text] [--json] [--output <NAME>] [--cursor] [--lang <SPEC>]
   niridesk-capture screen [--qr] [--pin] [--copy] [--save [PATH]] [--no-copy-text] [--json] [--output <NAME>] [--cursor]
-  niridesk-capture window [--qr] [--pin] [--copy] [--save [PATH]] [--no-copy-text] [--json] [--cursor]
+  niridesk-capture window [--pick] [--qr] [--pin] [--copy] [--save [PATH]] [--no-copy-text] [--json] [--cursor]
   niridesk-capture edit <FILE> [--output <PATH>] [--copy] [--qr] [--pin] [--no-copy-text] [--json]
   niridesk-capture pin <FILE> [--opacity <0.25..=1.0>] [--scale <0.25..=4.0>] [--no-copy-text] [--json]
   niridesk-capture record [--target <TARGET>] [--fps <FPS>] [--codec <CODEC>] [--audio <SPEC>] [--output <PATH>] [--cursor|--no-cursor] [--check] [--json]
@@ -212,6 +215,7 @@ FLAGS:
   --audio <SPEC>    Audio sources: none, desktop, mic, or both (default: desktop)
   --no-cursor       Hide hardware cursor during recording
   --check           Check encoder candidates and sharing support without recording
+  --pick            Click one window, or press Escape to cancel. Default: copy and save
   --annotate        Open vector annotation & privacy redaction toolbar after selection
   --ocr             Run offline Tesseract OCR (chi_sim+eng -> eng fallback) and copy text by default
   --qr              Run offline QR/barcode scan (optional zbarimg) and copy text by default

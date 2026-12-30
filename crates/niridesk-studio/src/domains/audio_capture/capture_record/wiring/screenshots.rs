@@ -2,7 +2,7 @@
 //! `"capture-center"`.
 //!
 //! - **Owns**: [`wire_open_folder_and_screenshots`] handling `open_cap_dir_btn`,
-//!   `btn_shot_region`, `btn_shot_win`, and `btn_shot_screen`.
+//!   `btn_shot_region`, `btn_pick_window`, `btn_shot_win`, and `btn_shot_screen`.
 //! - **Does NOT own**: Hardware video recording (`recorder.rs`) or error sanitization rules
 //!   (`sanitize.rs`).
 //! - **Lifecycle safety**: Runs filesystem existence checks off the GTK main thread via
@@ -17,7 +17,9 @@ use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{
-    CaptureError, ScreenshotTarget, capture_region_screenshot, trigger_niri_screenshot,
+    CaptureError, NiriClient, ScreenshotTarget,
+    capture::{PickWindowError, capture_picked_window},
+    capture_region_screenshot, trigger_niri_screenshot,
 };
 
 use super::super::resolve_existing_folder_target;
@@ -38,8 +40,91 @@ pub(super) fn wire_open_folder_and_screenshots(
     loc: UiLocale,
 ) {
     wire_open_folder(w, runtime, coord, last_capture_dir, loc);
-    wire_region_screenshot(w, runtime, coord, last_capture_dir, loc);
-    wire_compositor_screenshots(w, runtime, coord, loc);
+    for (button, action) in [
+        (&w.btn_shot_region, Shot::Region),
+        (&w.btn_pick_window, Shot::PickWindow),
+        (
+            &w.btn_shot_win,
+            Shot::Direct(ScreenshotTarget::FocusedWindow),
+        ),
+        (
+            &w.btn_shot_screen,
+            Shot::Direct(ScreenshotTarget::FocusedScreen),
+        ),
+    ] {
+        let rt = runtime.clone();
+        let buttons = w.shot_list.downgrade();
+        let status = w.cap_status_lbl.downgrade();
+        let annotate = w.annotate_switch.downgrade();
+        let dir = Rc::clone(last_capture_dir);
+        let coord = coord.clone();
+        button.connect_clicked(move |button| {
+            if rt.read_only_mode || rt.gallery || !button.is_mapped() || !button.is_sensitive() {
+                return;
+            }
+            let Some(group) = buttons.upgrade() else {
+                return;
+            };
+            // Only one screenshot or picker may own this card. A second
+            // invocation could replace a running selection grab in Niri.
+            group.set_sensitive(false);
+            if matches!(action, Shot::PickWindow)
+                && let Some(label) = status.upgrade()
+            {
+                set_message(
+                    &label,
+                    tr(
+                        loc,
+                        "单击其他窗口，按退出键取消。",
+                        "Click another window. Press Escape to cancel.",
+                    ),
+                );
+            }
+            let edit = annotate.upgrade().is_some_and(|sw| sw.is_active());
+            let group = buttons.clone();
+            let status = status.clone();
+            let dir = Rc::clone(&dir);
+            let done = coord.clone();
+            coord.spawn_scoped(
+                &rt,
+                run_shot(action, rt.niri.clone(), edit, loc),
+                move |result| {
+                    let Some(group) = group.upgrade() else {
+                        return;
+                    };
+                    group.set_sensitive(true);
+                    let Some(label) = status.upgrade() else {
+                        return;
+                    };
+                    let message = match result {
+                        ShotResult::Saved(path, note) => {
+                            if let Some(parent) = path.parent() {
+                                *dir.borrow_mut() = parent.to_path_buf();
+                            }
+                            let safe_path = sanitize_path_display(&path.display().to_string());
+                            label.add_css_class("nd-user-content");
+                            label.set_text(&safe_path);
+                            label.set_tooltip_text(Some(&safe_path));
+                            note.map(str::to_owned)
+                        }
+                        ShotResult::Status(msg) => {
+                            set_message(&label, msg);
+                            None
+                        }
+                        ShotResult::Error(msg) => {
+                            set_message(&label, &msg);
+                            Some(msg)
+                        }
+                    };
+                    if let Some(msg) = message
+                        && group.is_mapped()
+                    {
+                        done.toast(&msg);
+                    }
+                },
+            );
+        });
+    }
 }
 
 fn wire_open_folder(
@@ -95,112 +180,122 @@ fn wire_open_folder(
     });
 }
 
-fn wire_region_screenshot(
-    w: &CaptureRecordWidgets,
-    runtime: &StudioRuntime,
-    coord: &DomainCoordinator,
-    last_capture_dir: &Rc<RefCell<PathBuf>>,
-    loc: UiLocale,
-) {
-    let rt = runtime.clone();
-    let annotate_sw_w = w.annotate_switch.downgrade();
-    let st_lbl_w = w.cap_status_lbl.downgrade();
-    let dir_ref = Rc::clone(last_capture_dir);
-    let coord_c = coord.clone();
-    w.btn_shot_region.connect_clicked(move |_| {
-        if rt.read_only_mode {
-            return;
-        }
-        let open_annotation = annotate_sw_w
-            .upgrade()
-            .is_some_and(|sw| sw.is_active());
-        let st_done_w = st_lbl_w.clone();
-        let dir_done = Rc::clone(&dir_ref);
-        let coord_done = coord_c.clone();
-        coord_c.spawn_scoped(
-            &rt,
-            async move { capture_region_screenshot(None, open_annotation).await },
-            move |res| match res {
-                Ok(out) => {
-                    if let Some(parent) = out.saved_path.parent() {
-                        *dir_done.borrow_mut() = parent.to_path_buf();
-                    }
-                    if let Some(st_done) = st_done_w.upgrade() {
-                        let safe_path = sanitize_path_display(&out.saved_path.display().to_string());
-                        st_done.add_css_class("nd-user-content");
-                        st_done.set_text(&safe_path);
-                        st_done.set_tooltip_text(Some(&safe_path));
-                    }
-                }
-                Err(CaptureError::Cancelled) => {
-                    if let Some(st_done) = st_done_w.upgrade() {
-                        st_done.remove_css_class("nd-user-content");
-                        st_done.set_text(tr(loc, "区域截图已取消。", "Region capture cancelled."));
-                        st_done.set_tooltip_text(None);
-                    }
-                }
-                Err(err) => {
-                    let msg = format_region_capture_error(&err, loc);
-                    if let Some(st_done) = st_done_w.upgrade() {
-                        st_done.remove_css_class("nd-user-content");
-                        st_done.set_text(&msg);
-                        st_done.set_tooltip_text(Some(&msg));
-                    }
-                    coord_done.toast(&msg);
-                }
-            },
-        );
-    });
+#[derive(Clone, Copy)]
+enum Shot {
+    Region,
+    PickWindow,
+    Direct(ScreenshotTarget),
 }
 
-fn wire_compositor_screenshots(
-    w: &CaptureRecordWidgets,
-    runtime: &StudioRuntime,
-    coord: &DomainCoordinator,
+enum ShotResult {
+    Saved(PathBuf, Option<&'static str>),
+    Status(&'static str),
+    Error(String),
+}
+
+fn set_message(label: &gtk4::Label, message: &str) {
+    label.remove_css_class("nd-user-content");
+    label.set_text(message);
+    label.set_tooltip_text(Some(message));
+}
+
+async fn run_shot(
+    action: Shot,
+    client: Option<NiriClient>,
+    edit: bool,
     loc: UiLocale,
-) {
-    for (btn, target) in [
-        (&w.btn_shot_win, ScreenshotTarget::FocusedWindow),
-        (&w.btn_shot_screen, ScreenshotTarget::FocusedScreen),
-    ] {
-        let rt = runtime.clone();
-        let st_lbl_w = w.cap_status_lbl.downgrade();
-        let coord_c = coord.clone();
-        btn.connect_clicked(move |_| {
-            if rt.read_only_mode {
-                return;
+) -> ShotResult {
+    match action {
+        Shot::Region => match capture_region_screenshot(None, edit).await {
+            Ok(out) => ShotResult::Saved(out.saved_path, None),
+            Err(CaptureError::Cancelled) => {
+                ShotResult::Status(tr(loc, "区域截图已取消。", "Region capture cancelled."))
             }
-            let Some(client) = rt.niri.clone() else {
-                return;
+            Err(err) => ShotResult::Error(format_region_capture_error(&err, loc)),
+        },
+        Shot::PickWindow => match capture_picked_window().await {
+            Ok(out) => {
+                let note = if out.copied_image {
+                    tr(
+                        loc,
+                        "窗口截图已复制并保存。",
+                        "Window screenshot copied and saved.",
+                    )
+                } else {
+                    tr(
+                        loc,
+                        "窗口截图已保存，但未能复制。",
+                        "Window screenshot saved. Copy failed.",
+                    )
+                };
+                ShotResult::Saved(out.saved_path, Some(note))
+            }
+            Err(PickWindowError::Cancelled) => {
+                ShotResult::Status(tr(loc, "已取消窗口截图。", "Window capture cancelled."))
+            }
+            Err(err) => ShotResult::Error(picker_error(err, loc).to_owned()),
+        },
+        Shot::Direct(target) => {
+            let Some(client) = client else {
+                return ShotResult::Error(
+                    tr(loc, "无法连接桌面。", "Cannot connect to the desktop.").to_owned(),
+                );
             };
-            let st_done_w = st_lbl_w.clone();
-            let coord_done = coord_c.clone();
-            coord_c.spawn_scoped(
-                &rt,
-                async move { trigger_niri_screenshot(&client, target, false, None).await },
-                move |res| match res {
-                    Ok(_) => {
-                        if let Some(st_done) = st_done_w.upgrade() {
-                            st_done.remove_css_class("nd-user-content");
-                            st_done.set_text(tr(
-                                loc,
-                                "已执行合成器原生截图。",
-                                "Screenshot captured.",
-                            ));
-                            st_done.set_tooltip_text(None);
-                        }
-                    }
-                    Err(err) => {
-                        let msg = format_compositor_screenshot_error(&err, loc);
-                        if let Some(st_done) = st_done_w.upgrade() {
-                            st_done.remove_css_class("nd-user-content");
-                            st_done.set_text(&msg);
-                            st_done.set_tooltip_text(Some(&msg));
-                        }
-                        coord_done.toast(&msg);
-                    }
-                },
-            );
-        });
+            // The native action acknowledges dispatch, not a saved image.
+            match trigger_niri_screenshot(&client, target, false, None).await {
+                Ok(()) => ShotResult::Status(tr(loc, "已发送截图请求。", "Screenshot requested.")),
+                Err(err) => ShotResult::Error(format_compositor_screenshot_error(&err, loc)),
+            }
+        }
+    }
+}
+
+fn picker_error(error: PickWindowError, loc: UiLocale) -> &'static str {
+    match error {
+        PickWindowError::Missing | PickWindowError::Unsupported => tr(
+            loc,
+            "缺少支持选择窗口的截图组件。",
+            "A compatible window capture helper is required.",
+        ),
+        PickWindowError::TimedOut => tr(
+            loc,
+            "选择已超时。如仍在选择窗口，请按退出键。",
+            "Selection timed out. Press Escape if the picker is still open.",
+        ),
+        PickWindowError::Unverified => tr(
+            loc,
+            "无法核对保存的窗口截图，请检查截图目录。",
+            "Could not verify the saved image. Check the screenshots folder.",
+        ),
+        PickWindowError::Failed | PickWindowError::Cancelled => tr(
+            loc,
+            "窗口截图失败，请检查窗口是否仍可见及截图目录是否可写。",
+            "Window capture failed. Check the window and the screenshots folder.",
+        ),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn picker_search_only_navigates_to_the_screenshot_card() {
+    use crate::search_jump::{JumpAction, build_jump_catalog, search_jump_catalog};
+    let catalog = build_jump_catalog(&[]);
+    for query in [
+        "选择窗口截图",
+        "窗口截图",
+        "截取当前窗口",
+        "window screenshot",
+        "choose window",
+        "pick window",
+    ] {
+        let hits = search_jump_catalog(&catalog, query, 1);
+        assert_eq!(
+            hits.first().map(|hit| &hit.item.action),
+            Some(&JumpAction::NavigateCard {
+                tab: niridesk_ipc::StudioTab::AudioCapture,
+                card_id: "capture-center",
+            }),
+            "{query}",
+        );
     }
 }

@@ -14,7 +14,7 @@ use niridesk_config::{
     login_power,
     pacman::{PackageSource, read_public},
     proof::{self, Operation, Request},
-    regional, scx,
+    regional, scx, snapper_time,
 };
 use niridesk_fs::transaction::{Directory, Snapshot, Stamp};
 
@@ -105,6 +105,9 @@ impl Install<'_> {
         }
         if target == SystemTarget::LoginPower {
             return login_power::read_public(&self.etc, rustix::process::getegid().as_raw());
+        }
+        if target == SystemTarget::SnapperTimeline {
+            return snapper_time::read_public(&self.etc, rustix::process::getegid().as_raw());
         }
         if target == SystemTarget::BluezExperimental {
             return bluez::read_public(&self.etc, rustix::process::getegid().as_raw()).map(Some);
@@ -281,11 +284,31 @@ impl Install<'_> {
             )
         };
         let regional = regional_sources();
+        // The same timer reset can silently remove another writer's calendar
+        // or monotonic trigger. Recheck its complete provenance on both sides
+        // of the file exchange, including authenticated undo.
+        let timeline_sources =
+            |image: Option<&Snapshot>| -> io::Result<Option<snapper_time::Context>> {
+                if target != SystemTarget::SnapperTimeline {
+                    return Ok(None);
+                }
+                snapper_time::Context::inspect(
+                    policy_root,
+                    niridesk_fs::effective_uid(),
+                    rustix::process::getegid().as_raw(),
+                    image,
+                )
+                .map(Some)
+            };
+        let timeline = timeline_sources(current.as_ref())?;
         let scx = scheduler(current.as_ref())?;
         let login = policy(current.as_ref())?;
         let bluez = service(current.as_ref())?;
         let source = consumer(current.as_ref())?;
         let version = |image: Option<&Snapshot>| -> io::Result<String> {
+            if let Some(ctx) = &timeline {
+                return Ok(ctx.version(image));
+            }
             if let Some(ctx) = &regional {
                 return Ok(ctx.version(image));
             }
@@ -348,6 +371,7 @@ impl Install<'_> {
             || service(current.as_ref())? != bluez
             || policy(current.as_ref())? != login
             || regional_sources() != regional
+            || timeline_sources(current.as_ref())? != timeline
             || scheduler(current.as_ref())? != scx
         {
             return Err(changed());
@@ -369,6 +393,7 @@ impl Install<'_> {
                     || service(value)? != bluez
                     || policy(value)? != login
                     || regional_sources() != regional
+                    || timeline_sources(value)? != timeline
                     || scheduler(value)? != scx
                 {
                     return Err(changed());

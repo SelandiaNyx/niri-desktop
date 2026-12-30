@@ -19,6 +19,8 @@ mod rail;
 pub use rail::{RailPlacement, RailPlacementDocument};
 mod recording;
 pub use recording::RecordingDocument;
+mod snapshots;
+pub use snapshots::{SnapshotFrequency, SnapshotSchedule, SnapshotScheduleDocument};
 mod storage;
 pub(crate) use storage::writable_root;
 #[cfg(test)]
@@ -45,6 +47,7 @@ pub(crate) enum File {
     RailPlacement,
     RailLayout,
     Recording,
+    Snapshots,
 }
 
 impl File {
@@ -58,6 +61,7 @@ impl File {
             Self::RailLayout => "rail-layout.json",
             Self::RailPlacement => "rail-placement.json",
             Self::Recording => "screen-recorder.json",
+            Self::Snapshots => SnapshotScheduleDocument::FILENAME,
         }
     }
 }

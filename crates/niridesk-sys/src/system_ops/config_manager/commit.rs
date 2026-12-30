@@ -106,6 +106,7 @@ impl ConfigFilesManager {
         // Old .bak entries serve only the optional archive browser. An
         // unavailable archive must never make a committed change retryable.
         if doc.0.bluetooth.is_none()
+            && doc.0.location.target != Some(niridesk_config::SystemTarget::SnapperTimeline)
             && doc.0.login.is_none()
             && doc.0.regional.is_none()
             && doc.0.scx.is_none()

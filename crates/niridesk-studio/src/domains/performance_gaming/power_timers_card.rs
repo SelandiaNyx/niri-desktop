@@ -3,6 +3,7 @@
 //! from a saved preference or from an old daemon's unconditional Ack.
 
 mod controls;
+mod custom;
 #[cfg(test)]
 mod tests;
 mod worker;
@@ -65,6 +66,11 @@ impl Panel {
         let source = self.current.borrow().clone();
         if action != Action::Read && source.is_none() {
             return;
+        }
+        if action == Action::Read {
+            // A refresh or remap can select another document. Do not attach
+            // an earlier draft to a newly resolved state root.
+            self.controls.dismiss_drafts();
         }
         self.invalidate();
         self.busy.set(true);
@@ -132,6 +138,12 @@ pub(super) fn build_power_timers_card(
             owner.run(action);
         });
     }
+    let owner = Rc::downgrade(&panel);
+    panel.controls.connect_custom(move |timer, minutes| {
+        if let Some(owner) = owner.upgrade() {
+            owner.run(Action::Set(timer, minutes));
+        }
+    });
     let owner = panel.clone();
     card.connect_map(move |_| owner.run(Action::Read));
     card.connect_unmap(move |_| {

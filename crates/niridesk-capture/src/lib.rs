@@ -15,6 +15,7 @@ pub mod recorder;
 pub mod sanitize;
 pub mod self_test;
 pub mod theme;
+mod window;
 
 use std::path::PathBuf;
 
@@ -63,6 +64,7 @@ pub use recorder::{
 pub use sanitize::is_bidi_or_invisible_format;
 pub use self_test::{SelfTestCheck, SelfTestReport, run_self_test};
 pub use theme::CaptureTheme;
+pub use window::{WindowReceipt, capture_window_with_receipt, execute_window_capture};
 
 /// Execute `niridesk-capture screen` directly via pure-Rust `zwlr_screencopy_manager_v1`.
 pub fn execute_screen_capture(args: &ScreenArgs) -> Result<CaptureResult, CaptureError> {
@@ -110,89 +112,6 @@ pub fn execute_screen_capture(args: &ScreenArgs) -> Result<CaptureResult, Captur
 
     Ok(CaptureResult {
         mode: "screen".into(),
-        geometry: Some(GeometryJson {
-            x: frame.logical_x,
-            y: frame.logical_y,
-            width: frame.logical_width,
-            height: frame.logical_height,
-        }),
-        physical_size: Some(DimensionsJson {
-            width: frame.width,
-            height: frame.height,
-        }),
-        saved_path,
-        copied_image,
-        ocr_text: None,
-        ocr_language: None,
-        copied_ocr_text: false,
-        qr_text,
-        qr_kind,
-        qr_summary,
-        copied_qr_text,
-        pinned,
-        annotations_count: 0,
-        cancelled: false,
-    })
-}
-
-/// Execute `niridesk-capture window` by locating the focused window via Niri IPC (with monitor
-/// fallback) and capturing its exact logical region via `zwlr_screencopy_manager_v1`.
-pub fn execute_window_capture(args: &WindowArgs) -> Result<CaptureResult, CaptureError> {
-    let mut client = ScreencopyClient::connect()?;
-    let outputs = client.outputs();
-    let solver = SnapSolver::snapshot_live(&outputs);
-    let focused = solver
-        .focused_window()
-        .ok_or(CaptureError::NoFocusedWindow)?;
-
-    let region = focused.rect.to_capture_region();
-    let frame = client.capture_output_region(
-        focused.output_name.as_deref(),
-        region,
-        args.show_cursor,
-    )?;
-    let surf = captured_frame_to_surface(&frame)?;
-    let png_bytes = surface_to_png_bytes(&surf)?;
-
-    let saved_path: Option<PathBuf> = if let Some(path) = resolve_save_path(&args.save) {
-        Some(write_bytes_atomic(&path, &png_bytes)?)
-    } else {
-        None
-    };
-
-    let mut copied_image = false;
-    if args.copy {
-        copy_png_to_clipboard(&png_bytes)?;
-        copied_image = true;
-    }
-
-    let mut qr_text = None;
-    let mut qr_kind = None;
-    let mut qr_summary = None;
-    let mut copied_qr_text = false;
-    if args.qr {
-        let qr = scan_png_bytes_for_qr(&png_bytes, args.copy_text && !args.copy)?;
-        if let Some(primary) = qr.primary() {
-            qr_text = Some(primary.preferred_copy_text().to_string());
-            qr_kind = Some(primary.kind_slug().to_string());
-            qr_summary = Some(primary.summary(CaptureTheme::load_active().locale));
-            copied_qr_text = qr.copied_to_clipboard;
-        }
-    }
-
-    let mut pinned = false;
-    if args.pin {
-        let pin_res = pin_window::run_pin_window_with_options(
-            surf,
-            focused.output_name.as_deref(),
-            PinViewState::default(),
-            args.copy_text,
-        )?;
-        pinned = pin_res.pinned;
-    }
-
-    Ok(CaptureResult {
-        mode: "window".into(),
         geometry: Some(GeometryJson {
             x: frame.logical_x,
             y: frame.logical_y,

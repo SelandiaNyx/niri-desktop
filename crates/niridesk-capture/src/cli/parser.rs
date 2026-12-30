@@ -239,6 +239,8 @@ fn parse_screen_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
 }
 
 fn parse_window_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
+    let mut pick = false;
+    let mut exclude_pid = None;
     let mut copy_text = true;
     let mut qr = false;
     let mut pin = false;
@@ -255,6 +257,18 @@ fn parse_window_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
         } else {
             match tok {
                 "-h" | "--help" => return Ok(CliCommand::Help),
+                "--pick" => pick = true,
+                "--exclude-pid" if exclude_pid.is_none() => {
+                    let value = take_required_value(tokens, &mut i, tok)?;
+                    let pid = value
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|pid| *pid != 0 && *pid <= i32::MAX as u32);
+                    if pid.is_none() {
+                        return Err(CaptureError::Cli("invalid parent process ID".into()));
+                    }
+                    exclude_pid = pid;
+                }
                 "--qr" => qr = true,
                 "--pin" | "-p" => pin = true,
                 "--copy" | "-c" => copy_explicit = true,
@@ -272,6 +286,9 @@ fn parse_window_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
         i += 1;
     }
 
+    if exclude_pid.is_some() && !pick {
+        return Err(CaptureError::Cli("--exclude-pid requires --pick".into()));
+    }
     let (copy, save) = if !copy_explicit && !save.is_enabled() && !qr && !pin {
         (true, SaveTarget::DefaultDir)
     } else {
@@ -279,6 +296,8 @@ fn parse_window_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
     };
 
     Ok(CliCommand::Window(WindowArgs {
+        pick,
+        exclude_pid,
         copy_text,
         qr,
         pin,

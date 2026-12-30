@@ -7,7 +7,9 @@ use super::{
     card_build::label,
     helpers::{INITIAL_SNAPSHOT_CAP, localize_snapshot_title},
 };
-use crate::domains::{build_list, clear_box_children, configure_ellipsize, make_pill_button};
+use crate::domains::{
+    build_disclosure, build_list, clear_box_children, configure_ellipsize, make_pill_button,
+};
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
@@ -28,13 +30,15 @@ pub(super) fn title(row: &KdlBackup, i: usize, l: UiLocale) -> String {
         tr(l, "中断前的备份", "Interrupted restore").to_owned()
     } else if row.automatic() {
         tr(l, "恢复前的备份", "Before restore").to_owned()
+    } else if row.scheduled() {
+        tr(l, "计划快照", "Scheduled snapshot").to_owned()
     } else {
         localize_snapshot_title(row.meta(), i, l)
     }
 }
 
 pub(super) fn identity(row: &KdlBackup, l: UiLocale) -> String {
-    let name = if row.automatic() {
+    let name = if row.automatic() || row.scheduled() || row.meta().label.is_empty() {
         title(row, 0, l)
     } else {
         row.meta().label.clone()
@@ -103,6 +107,22 @@ impl View {
             }
         });
         row.append(&action);
+        if record.scheduled() && !record.removed() {
+            let keep = make_pill_button(tr(l, "保留", "Keep"), false);
+            keep.set_sensitive(!self.rt.read_only_mode);
+            let help = tr(
+                l,
+                "转为手动快照，不再自动清理",
+                "Keep indefinitely as a manual snapshot",
+            );
+            keep.set_tooltip_text(Some(help));
+            let suffix = format!("{help} · {stamp}");
+            keep.update_property(&[gtk4::accessible::Property::Label(&suffix)]);
+            let view = self.clone();
+            let backup = record.clone();
+            keep.connect_clicked(move |_| view.keep(backup.clone()));
+            row.append(&keep);
+        }
         if !record.is_legacy() {
             let caption = if record.removed() {
                 tr(l, "永久删除", "Erase")
@@ -135,6 +155,25 @@ impl View {
         let other = index.entries.len() - visible.len();
         if let Some(count) = self.count.upgrade() {
             count.set_text(&visible.len().to_string());
+        }
+        if !deleted && !index.factory_bundles.is_empty() {
+            let details = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+            details.append(&label(tr(l,
+                "早期版本在重置前保存了这些文件。这里只显示清单，保留原件，不按旧路径恢复，也不参与自动清理。",
+                "Saved before a reset by an earlier version. Only the inventory is shown. The original files are preserved, excluded from automatic cleanup and never restored to old paths.")));
+            for (id, count) in &index.factory_bundles {
+                let line = tr(l, "{id} · 清单内有 {n} 个文件", "{id} · {n} files listed")
+                    .replace("{id}", id)
+                    .replace("{n}", &count.to_string());
+                details.append(&label(&line));
+            }
+            let total = index.factory_bundles.len().to_string();
+            list.append(&build_disclosure(
+                tr(l, "早期重置备份", "Earlier reset backups"),
+                Some(&total),
+                false,
+                &details,
+            ));
         }
         if index.unreadable > 0 || index.limited {
             let text = tr(

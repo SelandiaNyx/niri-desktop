@@ -14,7 +14,7 @@ niridesk-capture  截图、标注、贴图、文字识别、二维码和录屏
 用法
   niridesk-capture region [--annotate] [--ocr] [--qr] [--pin] [--copy] [--save [路径]] [--no-copy-text] [--json] [--output <显示器>] [--cursor] [--lang <语言>]
   niridesk-capture screen [--qr] [--pin] [--copy] [--save [路径]] [--no-copy-text] [--json] [--output <显示器>] [--cursor]
-  niridesk-capture window [--qr] [--pin] [--copy] [--save [路径]] [--no-copy-text] [--json] [--cursor]
+  niridesk-capture window [--pick] [--qr] [--pin] [--copy] [--save [路径]] [--no-copy-text] [--json] [--cursor]
   niridesk-capture edit <图片> [--output <路径>] [--copy] [--qr] [--pin] [--no-copy-text] [--json]
   niridesk-capture pin <图片> [--opacity <透明度>] [--scale <缩放>] [--no-copy-text] [--json]
   niridesk-capture record [--target <来源>] [--fps <帧率>] [--codec <编码>] [--audio <声音>] [--output <文件>] [--cursor|--no-cursor] [--check] [--json]
@@ -27,6 +27,7 @@ niridesk-capture  截图、标注、贴图、文字识别、二维码和录屏
   --audio <声音>    静音 none、桌面 desktop、麦克风 mic 或两者 both，默认桌面声音
   --no-cursor       录屏时隐藏指针
   --check           检查编码器和共享功能，不启动录制
+  --pick            单击要截图的窗口，按退出键取消。默认复制并保存
   --annotate        选区后显示标注和隐私遮挡工具
   --ocr             离线识别文字，默认复制结果
   --qr              离线识别二维码或条码，默认复制内容

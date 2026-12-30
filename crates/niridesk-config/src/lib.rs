@@ -28,6 +28,7 @@ pub mod proof;
 pub mod regional;
 pub mod scx;
 pub mod services;
+pub mod snapper_time;
 mod sysfs;
 mod target;
 mod unit_paths;

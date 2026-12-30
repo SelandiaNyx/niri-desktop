@@ -148,6 +148,21 @@ pub(super) fn diagnostic(l: UiLocale, err: &CaptureError) -> String {
             "Could not process the image. Check its format and dimensions.",
         ),
         Json(_) => tr(l, "无法生成结果。", "Could not serialize the result."),
+        WindowPickTimeout => tr(
+            l,
+            "选择已超时。如仍在选择窗口，请按退出键。",
+            "Selection timed out. Press Escape if the picker is still open.",
+        ),
+        WindowUnavailable => tr(
+            l,
+            "窗口已关闭、受保护，或当前桌面无法单独截取这个窗口。",
+            "The window closed, is protected, or cannot be captured on this desktop.",
+        ),
+        WindowCopyRequired => tr(
+            l,
+            "当前桌面不支持只保存窗口截图。已取消，剪贴板未更改。",
+            "This desktop requires a clipboard copy to capture a window. Nothing was copied.",
+        ),
         NoFocusedWindow => tr(
             l,
             "请先选中要截图的窗口。",
@@ -195,7 +210,13 @@ pub(super) fn failure(l: UiLocale, err: &CaptureError) -> io::Result<ExitCode> {
     if !matches!(err, CaptureError::Cancelled) {
         writeln!(io::stderr().lock(), "{}", diagnostic(l, err))?;
     }
-    Ok(ExitCode::FAILURE)
+    // Preserve the conventional timeout exit status for the controller.
+    // A non-empty localized diagnostic is never parsed as a reply.
+    Ok(if matches!(err, CaptureError::WindowPickTimeout) {
+        ExitCode::from(124)
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
 pub(super) fn capabilities(

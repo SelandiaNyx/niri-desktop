@@ -23,6 +23,10 @@ const MAX_ROWS: usize = 512;
 const INDEX_BYTES: usize = 128 * 1024 * 1024;
 
 impl KdlBackupIndex {
+    pub(in super::super) fn fits_scheduled(&self, bytes: usize) -> bool {
+        self.entries.len() < MAX_ROWS && bytes <= INDEX_BYTES.saturating_sub(self.local_bytes)
+    }
+
     fn add(&mut self, row: io::Result<KdlBackup>) {
         match row {
             Ok(backup) => self.entries.push(backup),
@@ -70,6 +74,7 @@ pub(in super::super) fn index(manager: &NiriSnapshotManager) -> io::Result<KdlBa
                 continue;
             }
             remaining -= bytes;
+            index.local_bytes += bytes;
             index.add(
                 store
                     .read(id)
@@ -78,8 +83,24 @@ pub(in super::super) fn index(manager: &NiriSnapshotManager) -> io::Result<KdlBa
         }
         store.verify()?;
     }
+    // Only local v2 records are eligible for rotation. An unreadable
+    // legacy manifest must not stop or change the schedule.
+    index.local_incomplete = index.limited || index.unreadable > 0;
     listing.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut old_budget = super::factory::MAX_BUNDLES;
     for (name, ty, _) in listing {
+        if let Some(id) = name.to_str().filter(|name| super::factory::date_id(name)) {
+            if old_budget == 0 {
+                index.limited = true;
+                continue;
+            }
+            old_budget -= 1;
+            match super::factory::inspect(&root, id, ty) {
+                Ok(count) => index.factory_bundles.push((id.to_owned(), count)),
+                Err(_) => index.unreadable += 1,
+            }
+            continue;
+        }
         if !name.as_encoded_bytes().starts_with(b"snap-") {
             continue;
         }
@@ -126,6 +147,7 @@ fn legacy_row(manager: &NiriSnapshotManager, root: &Directory, id: &str) -> io::
         origin: Origin::Legacy(proof::version(&scope, Some(&meta))),
         removed: false,
         automatic: false,
+        scheduled: None,
         pending: false,
         links: 0,
     })
@@ -161,6 +183,7 @@ pub(in super::super) fn legacy_files(row: &KdlBackup) -> io::Result<Archive> {
         links: 0,
         removed: false,
         automatic: false,
+        scheduled: None,
         pending: false,
         files: Default::default(),
     };

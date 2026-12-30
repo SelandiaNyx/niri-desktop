@@ -24,6 +24,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+mod factory;
 mod index;
 pub(super) use index::{index, legacy_files};
 
@@ -66,6 +67,10 @@ pub(super) struct Archive {
     pub links: usize,
     pub removed: bool,
     pub automatic: bool,
+    // Before-restore records have per-file installed versions. Scheduled
+    // records are full backups. Absence must re-encode exactly like v2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled: Option<i64>,
     pub pending: bool,
     pub files: BTreeMap<String, Item>,
 }
@@ -84,6 +89,7 @@ impl Archive {
             scope,
             created,
             automatic,
+            scheduled: None,
             pending: automatic,
             removed: false,
             links: 0,
@@ -124,6 +130,9 @@ impl Archive {
             .is_some_and(proof::is_token)
             || !proof::is_token(&self.scope)
             || self.label != sanitize_single_line(&self.label, 120)
+            || self
+                .scheduled
+                .is_some_and(|slot| self.automatic || slot < 0)
             || self.links > 16384
             || self.files.is_empty()
             || self.files.len() > FILES
@@ -150,7 +159,7 @@ impl Archive {
         Ok(())
     }
 
-    fn bytes(&self) -> io::Result<Vec<u8>> {
+    pub(super) fn bytes(&self) -> io::Result<Vec<u8>> {
         self.check()?;
         let bytes = serde_json::to_vec(self).map_err(|_| invalid())?;
         if bytes.len() > RECORD {
@@ -321,6 +330,9 @@ impl<'a> Store<'a> {
             },
             removed: record.removed,
             automatic: record.automatic,
+            scheduled: record
+                .scheduled
+                .map(|minute| (minute, record.scope.clone())),
             pending: record.pending,
             links: record.links,
         })

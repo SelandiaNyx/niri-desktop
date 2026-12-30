@@ -12,6 +12,14 @@ NiriDesk 采用多层确定性验证门禁，所有检查均可在不干扰宿�
 
 ### 隔离环境与复验范围
 
+#### 配置迁移和桌面维护
+
+- `cargo test --offline --locked -p niridesk-sys --lib -- kdl_snapshot preference_document::snapshots snapper_policy snapper_time system_cleanup storage_drives` 覆盖本地计划、旧重置清单与挂载边界。配置快照另在隔离根验证真实分钟触发，监听启动后保存计划，关闭编辑器，等待下个时段并核实仅增加一份，撤销后不再创建。
+- `cargo test --offline --locked -p niridesk-config -- snapper_time` 对照管理员助手的日历语法、受管文件和来源检查。单卷策略只在模拟 Snapper 总线上提交。测试全局时刻时使用隔离根和模拟授权，核实取消、外部变更与首次创建撤销，不启动系统服务。
+- 在独立挂载和 PID 命名空间生成合成软件包与已归档日志，模拟授权后调用发行版清理工具。核对预览过期、取消、其他磁盘、保留数量、活动日志和另一机器的目录。授权期间再增加旧归档，回执只能计算预览内的文件。真实用户环境只做只读预览。
+- 在私有 Wayland 会话重叠两个同名纯色窗口，另设遮挡层和受保护窗口。分别检查 `Alt+Print`、`Ctrl+Alt+Print`、选择窗口按钮、取消和超时。核对整窗颜色与尺寸、剪贴板、文件身份及受保护内容的遮蔽。电源面板展开三组自定义选项，仅在临时状态文件中核实保存和撤销。
+- `./packaging/tests/control.sh` 模拟连续升级和安装，核对两列旧清单转换、历史备份、原有链接和未登记文件。实际切换前单独备份正在使用的程序与用户状态，数据库使用一致性副本。
+
 - 默认壁纸在私有显示环境运行 `cargo test --offline --locked -p niridesk-sys -p niridesk-shell --lib -- default_stage:: default_handoff:: backend::wallpaper:: default_backdrop:: --test-threads=1 --nocapture`。确认出现 `DEFAULT_BACKDROP_VERIFIED` 和 `WALLPAPER_REPLY_VERIFIED`。另在双屏隔离桌面检查空白账户首启的背景层数量、切换图片、播放视频和 Stage 退场。显式选择的媒体以各自的回退策略为准。 对照视频被拒且无预览、缓存文件移除、连续选择后旧回复迟到、渲染端断开的反馈。提前拒绝时核实原画面和已保存的选择。
 - 受管视频运行 `cargo test --offline --locked -p niridesk-wallpaperd -p niridesk-sys -p niridesk-ipc -p niridesk-protocol --lib -- managed:: wallpaperd_e2e:: wallpaper::tests::peer:: wallpaper_result:: --test-threads=1`。模拟断线、过期、少一块屏幕及旧版本。私有双输出桌面另查每屏媒体路径、实际解码尺寸、已提交版本及选择文件，包含首次损坏、替换失败、同文件重选、全局视频转静图和损坏偏好。仅计图层无法发现空屏。 额外验证手工进程不被接管、Shell 异常退出后原播放器能按新版本交接。
 - GTK 背景在支持图层协议的私有双输出会话运行 `cargo test --offline --locked -p niridesk-shell --lib -- surfaces::wallpaper::surface::outputs:: default_backdrop:: backend::wallpaper::prepare:: --test-threads=1 --nocapture`。检查 `WALLPAPER_OUTPUTS_VERIFIED 2`、`WALLPAPER_PREVIEW_VERIFIED` 和每屏图层的实际缓冲。核对损坏首选、同路径文件变更、重新接入和零输出恢复。无图形环境的成功退出无法替代这些检查。
@@ -68,6 +76,7 @@ Shell 守护进程的独立集成测试用 `gtk4-broadwayd` 建立本地 Unix �
 - 代理界面额外用私有 Broadway 与空白测试目录运行 `mapped_proxy_review_cancel_save_undo_and_external_change`。验证详情不回显代理值、取消不写入、保存后可撤销、并发改动阻止旧确认。场景会话还需确认旧命令只请求导航、过期确认不能重放、手动接管后不会被恢复覆盖。
 - 发布测试应覆盖首次生成、已有文件、手工改动和撤销。另用隔离的 XDG 目录、从 Git 导出的完整 Niri 目录和安装清单验证旧版默认文件。Niri、Alacritty 都须能发布、撤销并恢复原字节，单独追加一个换行后拒绝直接替换。禁止对当前桌面链接做此试验。
 - 登录背景另跑 `cargo test -p niridesk-config --offline --locked --test admin_namespace isolated_admin_protocol_greeter -- --ignored`，将 `NIRIDESK_PRIVATE_GREETER_TEST_BINARY` 指向本轮隔离构建的 Studio，再运行 `cargo test -p niridesk-sys --offline --locked --lib private_greeter_decoder_ -- --ignored`。需要无特权用户命名空间和可执行的临时目录。检查像素、越界尺寸、截断文件、归属变更、撤销和第三方文件保护。
+- 使用包含深浅两种个人锁屏图片的临时家目录复验 `studio_background_is_a_real_fallback_but_explicit_images_win` 和 `explicit_state_directory_does_not_inherit_personal_lock_images`。指定配置目录内的图片应按显式文件、普通背景、受管位图的顺序选择，空目录不能带入个人锁屏图片。
 - 负载与电源状态运行 `cargo test --offline --locked -p niridesk-fs -p niridesk-sys -p niridesk-ctl -- runtime_power:: cpufreq:: hardware::cpu:: hardware::frequency:: hardware::gpu_ probe_topology_in`。合成在线编号空洞、共享调频域、同地址设备替换、权限不足与状态不明。`./check.sh --config` 用无写端的管道检查显卡启动分类不会读取链路与显存。Studio 的 `cockpit_card::tests::` 在私有图形会话覆盖休眠、暂停和拔除。
 - 处理器调频运行 `cargo test --offline --locked -p niridesk-config -- cpu::` 和 `cargo test --offline --locked -p niridesk-sys --lib -- deep_kernel::cpu_power::`。使用模拟策略和私有日志覆盖共享成员、热插拔、能效联动、相反开关极性、撤销与回读不一致。在隔离图形会话执行 `cargo test --offline --locked -p niridesk-studio --lib -- silicon_scx::cpu:: --nocapture`，确认两种语言各出现一次 `CPU_MAPPED_GTK_COMPLETED`。无显示时跳过的控件测试不能代替实窗验证。
 - Arch、Zen 与 LTS 的独立虚拟机各启动两次，使用实际 `power-profiles-daemon 0.30`、Polkit 和守护程序提供的两档回退或三档模拟驱动。验证不支持的档位不会改文件、节能切换和撤销、三个偏好交替写入后逐字节撤销，以及临时请求失焦释放和外部覆盖优先。焦点通过合成窗口记录输入，未测实体功耗或显示器色温。

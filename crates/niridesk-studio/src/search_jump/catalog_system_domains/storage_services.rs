@@ -49,6 +49,15 @@ pub(super) const CARDS: &[StaticCardSpec] = &[
     },
     StaticCardSpec {
         tab: StudioTab::StorageServices,
+        card_id: "storage-system-cleaner",
+        zh: "系统盘清理",
+        en: "System Disk Cleanup",
+        sub_zh: "检查系统盘可用空间，按保留策略清理旧软件包和归档日志",
+        sub_en: "Check free space and review old package archives and logs before cleanup",
+        kw: "system disk cleanup root volume pacman paccache journal logs vacuum free space 系统盘清理 清理系统盘 清理磁盘 释放空间 过期日志 归档日志 旧软件包 软件包缓存",
+    },
+    StaticCardSpec {
+        tab: StudioTab::StorageServices,
         card_id: "storage-cleaner",
         zh: "缩略图缓存与回收站安全清理",
         en: "Thumbnail Cache & Trash Cleaner",
@@ -88,9 +97,9 @@ pub(super) const CARDS: &[StaticCardSpec] = &[
         card_id: "storage-snapper",
         zh: "系统快照",
         en: "System snapshots",
-        sub_zh: "选择子卷，浏览历史记录或创建并核实新快照",
-        sub_en: "Select a subvolume, browse its history or create and verify a new snapshot",
-        kw: "snapper btrfs snapshot backup create 系统快照 创建快照 恢复点 子卷 备份",
+        sub_zh: "按子卷设置自动快照、保留数量与保护时间，浏览或创建恢复点",
+        sub_en: "Set automatic snapshots, retention counts and minimum age by subvolume, browse or create restore points",
+        kw: "snapper btrfs system snapshot automatic snapshots backup create schedule timeline retention count hourly daily weekly minimum age cleanup 系统快照 创建快照 自动快照 快照设置 快照数量 保留数量 快照时间 保留时间 频率 定时快照 时间线 清理策略 保护期 恢复点 子卷 备份",
     },
     StaticCardSpec {
         tab: StudioTab::StorageServices,

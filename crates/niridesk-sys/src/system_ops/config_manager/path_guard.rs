@@ -161,9 +161,15 @@ impl ConfigFilesManager {
             ConfigCategory::DesktopApps if entry.id == "app.bashrc" => &self.home_dir,
             ConfigCategory::DesktopApps => &self.xdg_config_dir,
         };
+        // A single structured, Polkit-only target is allowed inside the
+        // system unit tree. Keep both the generic catalog and pacnew guard
+        // closed to every other unit, including arbitrary sibling fragments.
+        let snapper_time = entry.id == SystemTarget::SnapperTimeline.id()
+            && entry == &super::snapper_time::entry(self)
+            && !is_sensitive_etc_path(root);
         if !root.is_absolute()
             || has_parent_dir_traversal(&entry.path)
-            || is_sensitive_etc_path(&entry.path)
+            || (is_sensitive_etc_path(&entry.path) && !snapper_time)
         {
             return Err(denied());
         }

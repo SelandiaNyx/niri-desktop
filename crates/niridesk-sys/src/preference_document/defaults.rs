@@ -22,7 +22,7 @@ pub(crate) struct Projection {
 fn managed(file: File) -> &'static [&'static str] {
     match file {
         // Schedule, rail modules and physical output choices are independent of style presets.
-        File::DayNight | File::RailPlacement | File::RailLayout | File::Recording => &[],
+        File::DayNight | File::RailPlacement | File::RailLayout | File::Recording | File::Snapshots => &[],
         File::Appearance => appearance::EDITABLE,
         File::Performance => &["mode", "work_mode", "auto_dynamic"],
         File::NightLight => &["enabled", "kelvin"],
@@ -46,7 +46,7 @@ fn displayable(value: &Value) -> bool {
 pub(crate) fn reset(file: File, current: &str) -> io::Result<Projection> {
     fields::validate(file, current)?;
     let defaults = match file {
-        File::DayNight | File::RailPlacement | File::RailLayout | File::Recording => {
+        File::DayNight | File::RailPlacement | File::RailLayout | File::Recording | File::Snapshots => {
             return Err(ErrorKind::InvalidInput.into());
         }
         File::Appearance => serde_json::to_value(AppearanceConfigFile::default())?,

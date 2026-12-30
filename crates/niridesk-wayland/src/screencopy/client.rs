@@ -106,58 +106,7 @@ impl ScreencopyClient {
     }
 
     fn dispatch_step_with_deadline(&mut self, deadline: Instant) -> Result<(), ScreencopyError> {
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(ScreencopyError::Io(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "timed out waiting for Wayland screencopy frame event",
-            )));
-        }
-        self.conn.flush()?;
-        if let Some(guard) = self.event_queue.prepare_read() {
-            let remain_ms = deadline
-                .saturating_duration_since(now)
-                .as_millis()
-                .clamp(1, i32::MAX as u128) as i32;
-            let mut pfd = libc::pollfd {
-                fd: guard.connection_fd().as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: `pfd` references the live Wayland display socket FD for this single poll call.
-            let prc = unsafe { libc::poll(&raw mut pfd, 1, remain_ms) };
-            if prc < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    drop(guard);
-                    return Ok(());
-                }
-                return Err(ScreencopyError::Io(err));
-            }
-            if prc == 0 {
-                drop(guard);
-                return Err(ScreencopyError::Io(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "timed out waiting for Wayland screencopy socket readiness",
-                )));
-            }
-            if (pfd.revents & libc::POLLNVAL) != 0 {
-                drop(guard);
-                return Err(ScreencopyError::Io(io::Error::from_raw_os_error(
-                    libc::EBADF,
-                )));
-            }
-            if (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
-                match guard.read() {
-                    Ok(_) => {}
-                    Err(wayland_client::backend::WaylandError::Io(err))
-                        if err.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(err) => return Err(ScreencopyError::Backend(err)),
-                }
-            }
-        }
-        self.event_queue.dispatch_pending(&mut self.state)?;
-        Ok(())
+        dispatch_until(&self.conn, &mut self.event_queue, &mut self.state, deadline)
     }
 
     /// Capture an entire Wayland output (by connector name, or the primary output if `None`).
@@ -429,6 +378,68 @@ impl ScreencopyClient {
             transform: output.transform,
         })
     }
+}
+
+/// Shared by output capture and isolated toplevel capture. The deadline
+/// includes every poll and unrelated event, including registry setup.
+pub(super) fn dispatch_until<State>(
+    conn: &Connection,
+    event_queue: &mut EventQueue<State>,
+    state: &mut State,
+    deadline: Instant,
+) -> Result<(), ScreencopyError> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(ScreencopyError::Io(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "timed out waiting for Wayland screencopy frame event",
+        )));
+    }
+    conn.flush()?;
+    if let Some(guard) = event_queue.prepare_read() {
+        let remain_ms = deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .clamp(1, i32::MAX as u128) as i32;
+        let mut pfd = libc::pollfd {
+            fd: guard.connection_fd().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` references the live Wayland display socket FD for this single poll call.
+        let prc = unsafe { libc::poll(&raw mut pfd, 1, remain_ms) };
+        if prc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                drop(guard);
+                return Ok(());
+            }
+            return Err(ScreencopyError::Io(err));
+        }
+        if prc == 0 {
+            drop(guard);
+            return Err(ScreencopyError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out waiting for Wayland screencopy socket readiness",
+            )));
+        }
+        if (pfd.revents & libc::POLLNVAL) != 0 {
+            drop(guard);
+            return Err(ScreencopyError::Io(io::Error::from_raw_os_error(
+                libc::EBADF,
+            )));
+        }
+        if (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+            match guard.read() {
+                Ok(_) => {}
+                Err(wayland_client::backend::WaylandError::Io(err))
+                    if err.kind() == io::ErrorKind::WouldBlock => {}
+                Err(err) => return Err(ScreencopyError::Backend(err)),
+            }
+        }
+    }
+    event_queue.dispatch_pending(state)?;
+    Ok(())
 }
 
 impl Drop for ScreencopyClient {

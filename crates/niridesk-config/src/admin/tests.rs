@@ -16,6 +16,7 @@ mod camera;
 mod pacman_options;
 mod regional;
 mod scx;
+mod snapper_time;
 use super::install::Install;
 use niridesk_config::{
     SystemTarget as Target,

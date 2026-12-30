@@ -10,10 +10,13 @@ use super::{NiriError, is_bidi_or_format_char};
 use crate::cmd_env::{SessionEnvScope, sanitized_tokio_command};
 
 mod archive;
+mod calendar;
 mod capture;
 mod manager;
 mod policy;
 mod restore;
+mod runner;
+mod schedule;
 mod stage;
 #[cfg(test)]
 mod tests;

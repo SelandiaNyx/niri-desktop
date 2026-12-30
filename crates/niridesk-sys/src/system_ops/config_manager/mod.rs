@@ -88,6 +88,7 @@ mod operations;
 pub mod pacman_options;
 pub mod regional;
 pub mod scx_policy;
+pub mod snapper_time;
 mod validate;
 pub use document::ConfigDocument;
 mod path_guard;

@@ -8,6 +8,7 @@ mod copy;
 mod dialog;
 mod helpers;
 mod row_build;
+mod schedule;
 
 #[cfg(test)]
 mod tests;
@@ -41,6 +42,7 @@ struct View {
     dialog: RefCell<Option<glib::WeakRef<libadwaita::AlertDialog>>>,
     toolbar: glib::WeakRef<gtk4::Box>,
     factory: glib::WeakRef<gtk4::Box>,
+    schedule: glib::WeakRef<gtk4::Box>,
     list: glib::WeakRef<gtk4::Box>,
     status: glib::WeakRef<gtk4::Label>,
     entry: glib::WeakRef<gtk4::Entry>,

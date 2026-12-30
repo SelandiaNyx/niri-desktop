@@ -5,8 +5,8 @@
 mod console;
 
 use niridesk_capture::{
-    CaptureError, CaptureResult, CliCommand, execute_edit, execute_pin, execute_record,
-    execute_region_capture, execute_screen_capture, execute_window_capture, parse_cli_args,
+    CaptureError, CaptureResult, CliCommand, capture_window_with_receipt, execute_edit,
+    execute_pin, execute_record, execute_region_capture, execute_screen_capture, parse_cli_args,
     run_record_check, run_self_test,
 };
 use niridesk_design::UiLocale;
@@ -86,9 +86,27 @@ fn run() -> io::Result<ExitCode> {
         CliCommand::Screen(args) => {
             status = finish(locale, "screen", args.json, execute_screen_capture(&args))?
         }
-        CliCommand::Window(args) => {
-            status = finish(locale, "window", args.json, execute_window_capture(&args))?
-        }
+        CliCommand::Window(args) => match capture_window_with_receipt(&args) {
+            Ok(receipt) => {
+                if args.json {
+                    console::json(&mut out, &receipt)?;
+                } else {
+                    console::capture(&mut out, locale, &receipt.capture)?;
+                    if args.copy && !receipt.capture.copied_image {
+                        writeln!(
+                            io::stderr().lock(),
+                            "{}",
+                            niridesk_design::tr(
+                                locale,
+                                "图片已保存，但未能复制到剪贴板。",
+                                "The image was saved, but the clipboard copy failed.",
+                            )
+                        )?;
+                    }
+                }
+            }
+            Err(err) => status = finish(locale, args.mode(), args.json, Err(err))?,
+        },
         CliCommand::Edit(args) => status = finish(locale, "edit", args.json, execute_edit(&args))?,
         CliCommand::Pin(args) => status = finish(locale, "pin", args.json, execute_pin(&args))?,
     }

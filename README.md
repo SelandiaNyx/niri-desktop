@@ -27,7 +27,7 @@
 | 桌面子系统 | 原生 Rust 实现模块 | 核心技术规格 |
 | :--- | :--- | :--- |
 | 空间侧栏、快捷面板、OSD、电源、Polkit | `niridesk-shell` | `gtk4-layer-shell`（无冗余 `libadwaita`）、惰性 `LRU(2)` CSS、无启动预热按需构建、`pending_unmaps` 帧时钟安全退隐 + `350ms` `unrealize`/`malloc_trim(0)` 回收、Quick Deck 2.0（可折叠 PipeWire 单应用混音 `per_app_mixer.rs`、麦克风静音胶囊、MPRIS 2.0 进度条/多播放器/CPU `MemoryTexture` `LRU(4)` 专辑封面、`Instant` 零空转番茄钟/20-20-20 护眼计时 `focus_timer/` 同步至 Rail 胶囊）、模块化电源菜单 `surfaces/power/{mod,state_shared,ui_build,inhibitors,tests}.rs`（`/proc/uptime`、`systemd-inhibit` 阻止横幅、UEFI 重启与 3s 可取消倒计时） |
-| 启动器、窗口直达、速算、`>` 命令面板与剪贴板 2.0 | `niridesk-shell` (**Omni-Ray**) | `760×480` 双栏虚拟化列表、20 秒 `.desktop` 热刷新、`BoundedIconCache` (256 上限)、前缀路由（`:` 350+ 双语表情/颜文字 `omniray_emoji/`、`;` 故障隔离片段 `omniray_snippets.rs`、`.` 有界异步 `$HOME` 文件快跳 `power_modes/`、`!` UID 过滤 `/proc` 进程管理、Unix 时间戳/时区换算、离线工具集 v13 含 `ppi`/`dpi`、`mask`/`netmask`、`freq`/`period`、`base`/`radix`、`mime`、`ascii`、`semver`、`mac`、`jwt`、`html`、`ip`、`bits`、`hex`、`sha512`、`crc32`、`case`、`slug`、`glob`、`ieee`、`wc`、`rot13`、`dur`、`b32`、`json` 与 `roman`、模糊窗口切换 `Ctrl+W` 关闭）、剪贴板 2.0（`Ctrl+P` 固定、`All/Pinned/Text/Links/Images` 分类过滤、异步内联 `tesseract` 图片 OCR 与安全本地粘贴转换 `clipboard_ops/`），以及 **`>` 命令面板（27 项即时 OS 动作含 Niri 26.04 投屏/总览、桌面模式直切与欢迎向导 + 109 项 Studio 设置项）** |
+| 启动器、窗口直达、速算、`>` 命令面板与剪贴板 2.0 | `niridesk-shell` (**Omni-Ray**) | `760×480` 双栏虚拟化列表、20 秒 `.desktop` 热刷新、`BoundedIconCache` (256 上限)、前缀路由（`:` 350+ 双语表情/颜文字 `omniray_emoji/`、`;` 故障隔离片段 `omniray_snippets.rs`、`.` 有界异步 `$HOME` 文件快跳 `power_modes/`、`!` UID 过滤 `/proc` 进程管理、Unix 时间戳/时区换算、离线工具集 v13 含 `ppi`/`dpi`、`mask`/`netmask`、`freq`/`period`、`base`/`radix`、`mime`、`ascii`、`semver`、`mac`、`jwt`、`html`、`ip`、`bits`、`hex`、`sha512`、`crc32`、`case`、`slug`、`glob`、`ieee`、`wc`、`rot13`、`dur`、`b32`、`json` 与 `roman`、模糊窗口切换 `Ctrl+W` 关闭）、剪贴板 2.0（`Ctrl+P` 固定、`All/Pinned/Text/Links/Images` 分类过滤、异步内联 `tesseract` 图片 OCR 与安全本地粘贴转换 `clipboard_ops/`），以及 **`>` 命令面板（27 项即时 OS 动作含 Niri 26.04 投屏/总览、桌面模式直切与欢迎向导 + 112 项 Studio 设置项）** |
 | AI 助手侧栏 2.0 (`Super+A`) | `niridesk-shell` & `niridesk-sys::ai` | `420px` 贴边图层抽屉、SQLite WAL 多轮会话、SSRF 防护、OpenAI/Gemini/DeepSeek/Ollama 流式输出、提示词芯片、代码块一键复制胶囊与 **离主线程零 PII 脱敏硬件诊断上下文芯片** |
 | 智能 D-Bus 通知中心 2.0、规则引擎与农历/提醒日历抽屉 | `niridesk-shell` & `niridesk-sys` | 模块化 `surfaces/notifications/{mod,calendar_panel/,grouping,otp_extract,dnd_schedule,tests}` + `niridesk-sys::lunar_calendar`：`org.freedesktop.Notifications`、全量 500 条可滚通知与可折叠应用堆叠栈、**1900–2100 中国农历/24 节气/节日 + 周条/月历切换 + 内联 SQLite 提醒与 15s 自动弹窗**、Toast 与抽屉双语 2FA/OTP 一键复制胶囊、定时 DND 贪睡、一键静音应用、SwayNC 正则过滤、`Ctrl+F` 检索与全键盘导航 (`j/k/d/c/v/a/t/Esc`) |
 | 系统托盘与菜单 | `niridesk-sys::sni_tray`、`niridesk-shell` | 同一对象只显示一次。托盘重排、应用重启或菜单延迟返回时，操作仍核对原图标的归属 |
@@ -36,7 +36,7 @@
 | 空闲调度、唤醒抑制与硬件色温夜览 | `niridesk-wayland` | `ext-idle-notify-v1` v2、`zwp-idle-inhibit-v1`、`zwlr-gamma-control-v1` (`2500K–6500K`) |
 | 原生会话锁与 `greetd` 登录界面 | `niridesk-lock` & `niridesk-greeter` | `ext-session-lock-v1`、`wp-fractional-scale-v1`、三缓冲 SHM、零 GTK 共享库 `niridesk-backdrop` 三角抖动磨砂玻璃、`libpam` 与 `PR_SET_DUMPABLE=0`；**双端 0 `libgtk-4`/`libgdk-4`/`libadwaita` 链接**；锁屏内置 MPRIS 正在播放/多电池/Caps-Lock-XKB (`media_status/`)，登录器内置动态多电池徽章 (`power_badge/`) |
 | 灯效预览与鼠标控制 | `niridesk-rgb` | 按需检查设备，支持已核实的 Razer HyperSpeed 鼠标。无法确定型号或恢复方法的灯控器只提供预览。 |
-| All-in-One 全系统控制中枢 (`Super+I`) | `niridesk-studio` | `libadwaita >= 1.5`、`opt-level = "s"` 体积优化、`<60ms` 瞬时呈现、柔和粉彩圆底图标分组侧栏、`Home` 总览与 **新手 5 项就绪引导条 (`onboarding_strip/`)** + [桌面场景预览和恢复](docs/ARCHITECTURE.md#35-桌面场景)、10 大控制域分段子标签（含 EDID 三态防串屏选择器、总览与手势、[会话和固定工作区](docs/ARCHITECTURE.md#40-工作区名称与外观设置)、[本机配置快照](docs/ARCHITECTURE.md#39-niri-配置与本机快照)、Niri 26.04 动态投屏控制卡、Domain 1「桌面 + 锁屏」双联预览 +「终端与外壳」、Domain 3 置顶 **Fcitx5 输入法中心**、Domain 8 **AUR 助手引导/迁移助手**、19 套 WCAG AAA 预设含暮岚星蓝）、`Ctrl+K` 及 `niridesk-ctl studio <tab> --card <id>` 深跳转（`109` 唯一卡片 / `111` 跳转锚点，含 4 步可跳过 OOBE 欢迎向导 `--welcome`/`--oobe`） |
+| All-in-One 全系统控制中枢 (`Super+I`) | `niridesk-studio` | `libadwaita >= 1.5`、`opt-level = "s"` 体积优化、`<60ms` 瞬时呈现、柔和粉彩圆底图标分组侧栏、`Home` 总览与 **新手 5 项就绪引导条 (`onboarding_strip/`)** + [桌面场景预览和恢复](docs/ARCHITECTURE.md#35-桌面场景)、10 大控制域分段子标签（含 EDID 三态防串屏选择器、总览与手势、[会话和固定工作区](docs/ARCHITECTURE.md#40-工作区名称与外观设置)、[本机配置快照](docs/ARCHITECTURE.md#39-niri-配置与本机快照)、Niri 26.04 动态投屏控制卡、Domain 1「桌面 + 锁屏」双联预览 +「终端与外壳」、Domain 3 置顶 **Fcitx5 输入法中心**、Domain 8 **AUR 助手引导/迁移助手**、19 套 WCAG AAA 预设含暮岚星蓝）、`Ctrl+K` 及 `niridesk-ctl studio <tab> --card <id>` 深跳转（`112` 唯一卡片 / `114` 跳转锚点，含 4 步可跳过 OOBE 欢迎向导 `--welcome`/`--oobe`） |
 | `<0.5ms` IPC 控制器、补全与 5 阶段混沌压测 | `niridesk-ctl` | 8 字节帧头 `Bincode`/`Json` Unix Socket RPC、直达子命令（`windows`/`commands`/`theme-toggle`/`night-light-toggle`/`mode`/`rail-reload`/`island`/`doctor --bundle`）、原生 **`bash`/`fish`/`zsh` 补全生成 (`completions/`，由 `control.sh` 与 Arch/AUR PKGBUILD 自动安装)**、模块化 `src/monkey/`（10 子模块，含 Wave 2–5 探针）及 Wayland 虚拟键鼠门禁 |
 
 ---
@@ -165,7 +165,7 @@ NiriDesk/
 
 | 快捷键 | 功能说明 | 底层路由 (`niridesk-ctl`) |
 | :--- | :--- | :--- |
-| **`Super+Space`** | **Omni-Ray** 应用/窗口/速算、前缀模式（`:` `;` `.` `!`）与 `>` 命令面板（**27 项 OS 动作 + 109 项 Studio 设置项**） | `niridesk-ctl launcher` / `windows` / `commands` |
+| **`Super+Space`** | **Omni-Ray** 应用/窗口/速算、前缀模式（`:` `;` `.` `!`）与 `>` 命令面板（**27 项 OS 动作 + 112 项 Studio 设置项**） | `niridesk-ctl launcher` / `windows` / `commands` |
 | **`Super+V`** / `Super+Shift+V` | **Omni-Ray** 剪贴板 2.0（`Ctrl+P` 固定、分类过滤、异步图片 OCR 与安全粘贴转换） / 清空未固定记录 | `niridesk-ctl clipboard` / `clipboard-clear` |
 | **`Super+A`** | **AI 助手侧栏 (`AI Assistant Drawer`)**（支持一键附带脱敏硬件诊断上下文） | `niridesk-ctl ai` |
 | **`Super+Shift+A`** | **快捷控制面板 (`Quick Control Deck`)**（支持一键深跳对应 Studio 设置卡片） | `niridesk-ctl quick` |
@@ -178,6 +178,8 @@ NiriDesk/
 | **`Super+Return`** / `Super+T` | 启动终端（Alacritty，自动加载当前动态主题） | `niridesk-ctl launch terminal` |
 | **`Super+E` / `W` / `C`** | 文件管理器 / 浏览器 / 代码编辑器 | `niridesk-ctl launch files/browser/editor` |
 | **`Super+Shift+S`** / `Print` | Niri 原生交互截图 / 全屏截图（另有 `niridesk-capture` 磁吸标注） | Niri `screenshot` / `screenshot-screen` |
+| **`Alt+Print`** | 截取当前窗口并保存 | Niri `screenshot-window` |
+| **`Ctrl+Alt+Print`** | 点选一个窗口，复制并保存。按 `Esc` 取消 | `niridesk-capture window --pick --copy --save` |
 | **`Super+Shift+C`** | Niri 原生屏幕像素取色 + 剪贴板写入 + 色卡 OSD | `niridesk-ctl color-pick` |
 | **`Super+Shift+O`** | 选区离线屏幕识字 (`OCR`) 并自动复制至剪贴板 | `niridesk-ctl ocr` |
 | **`Super+Shift+R`** | 切换原生硬件屏幕录制 (`niridesk-capture record` + `ffmpeg`) | `niridesk-ctl record` |
@@ -192,6 +194,16 @@ NiriDesk/
 ---
 
 ## 5. All-in-One Studio 11 页控制中枢 (`niridesk-studio`)
+
+用 `Ctrl+K` 搜索下列名称即可直达。按 `Super+Space` 打开启动器后也可以在 `>` 命令面板搜索。
+
+| 想做的事 | 操作 |
+|---|---|
+| 备份桌面配置 | 打开“配置快照与恢复出厂设置”中的“自动配置快照”。选择频率、时间、数量和保留天数。点“保留”可将一份计划快照转为手动快照。 |
+| 安排系统快照 | 在“系统快照”里读取快照，选择子卷，设置各档保留数量与保护期。各卷共用[系统快照时间](docs/ARCHITECTURE.md#21-快照与崩溃转储)。 |
+| 清理系统盘 | 搜索“系统盘清理”。分别选择旧软件包或归档日志，预览后再确认授权。清理无法撤销。 |
+| 截取其他窗口 | 在“截图与硬件录屏”点“选择窗口”，再单击目标。也可用上表的快捷键。 |
+| 修改电源计时 | 在“外设与电源”分别选择锁屏、关闭显示器和待机时间。三行都支持 15、30、60 分钟、永不休眠、自定义。“永不休眠”仅停用当前行。 |
 
 0. **系统总览首页 (`Home`，默认落地页)**：**新手 5 项就绪引导清单 (`home-onboarding`：AUR 助手 / 镜像源 / Fcitx5 输入法 / 默认终端 / 过期软件包，5/5 全通自动收起为单行绿带)**、桌面场景预览、恢复与保留，整机硬件与系统概览、按体检结果显示建议，内存参数由「配置」页单独审阅和撤销、**有界 `.pacnew`/`.pacsave` 注意力横幅（一键跳转 Domain 10 处理）**与无线电量修复条、2×4 快捷控制磁贴 + **4 磁贴实时 Wave 1–2 子系统遥测条（`VPN`/`系统代理`/`Echo-Cancel`/`Systemd 定时器`）**，以及 2×2 快速直达工作台；左侧导航按「日常体验 / 连接与性能 / 系统与底层」分组呈现。
 

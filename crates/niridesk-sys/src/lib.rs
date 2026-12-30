@@ -66,6 +66,7 @@ mod preference_document;
 pub use preference_document::{
     AppearanceDocument, DayNightDocument, DayNightMode, DayNightSettings, NightLightDocument,
     PowerTimer, PowerTimersDocument, RailLayoutDocument, RailPlacement, RailPlacementDocument,
+    SnapshotFrequency, SnapshotSchedule, SnapshotScheduleDocument,
 };
 mod managed_file;
 pub mod net_advanced;

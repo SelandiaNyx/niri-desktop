@@ -5,7 +5,18 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Snapshot schedules and disk cleanup
+
+- Schedule local configuration snapshots by the hour, day or week. Limit copies by count and age, skip unchanged data, or keep selected copies indefinitely. Earlier reset inventories remain read-only.
+- Review Snapper retention and minimum ages per volume. Change or undo the shared timeline schedule separately with the privileged configuration helper.
+- Preview old packages and archived journals on the system filesystem. Confirm each cleanup independently and verify which previewed files disappeared.
+- Use the same 15, 30, 60 minute, never and custom choices for screen locking, display power and suspend. Keep existing custom values.
+- Preserve unregistered desktop files on repeated installs after migrating an older deployment manifest.
+- Keep personal lock images from overriding the login background when reading a separate greeter configuration.
+
 ### Capture and recording
+
+- Capture a window by clicking it in Studio or pressing `Ctrl+Alt+Print`. Press `Esc` to cancel. `Alt+Print` still captures the focused window. Match the selected window to the compositor and preserve protected content masking.
 
 - Choose a window through the system picker. Accept only the authorized stream and stop on revocation. Screen capture stays on the selected output.
 - Save and undo recording settings independently of starting a session. Check the actual session before stopping it and verify the finalized video before reporting success. Keep existing files intact.

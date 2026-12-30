@@ -205,6 +205,8 @@ impl ConfigFilesManager {
             self.open_entry(super::scx_policy::entry(self, backend))
         } else if id == SystemTarget::LoginPower.id() {
             self.open_entry(super::login_power::entry(self))
+        } else if id == SystemTarget::SnapperTimeline.id() {
+            self.open_entry(super::snapper_time::entry(self))
         } else {
             self.open_document(id)
         }
@@ -245,6 +247,9 @@ impl ConfigFilesManager {
         } else if location.target == Some(SystemTarget::LoginPower) {
             let (etc, gid) = self.package_root()?;
             login_power::read_public(&etc, gid)?
+        } else if location.target == Some(SystemTarget::SnapperTimeline) {
+            let (etc, gid) = self.package_root()?;
+            niridesk_config::snapper_time::read_public(&etc, gid)?
         } else if location.target == Some(SystemTarget::BluezExperimental) {
             let (etc, gid) = self.package_root()?;
             Some(bluez::read_public(&etc, gid)?)
@@ -322,6 +327,9 @@ impl ConfigFilesManager {
             entry.requires_polkit = false;
         }
         let version = match (&package_source, &image) {
+            _ if location.target == Some(SystemTarget::SnapperTimeline) => self
+                .snapper_sources(image.as_ref())?
+                .version(image.as_ref()),
             _ if let Some(context) = &regional => context.version(image.as_ref()),
             (_, Some(file)) if let Some(context) = &scx => context.version(file),
             _ if let Some(policy) = &login => policy.version(image.as_ref()),
@@ -397,6 +405,7 @@ impl ConfigFilesManager {
                                         t,
                                         SystemTarget::BluezExperimental
                                             | SystemTarget::LoginPower
+                                            | SystemTarget::SnapperTimeline
                                             | SystemTarget::CameraBlock
                                     )
                             })

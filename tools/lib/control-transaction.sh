@@ -15,6 +15,7 @@ declare -A deployment_from=() deployment_before=() deployment_after=() deploymen
 deployment_work=""
 deployment_done=false
 deployment_legacy=false
+deployment_existing_desktop=false
 deployment_pending=""
 deployment_manifest_hash=-
 
@@ -130,6 +131,14 @@ deployment_load() {
     deployment_manifest_hash="$(deployment_fingerprint "${originals_manifest}")"
     local key orig hash path extra old_root="${state_home}/selandia-niri"
     while IFS=$'\t' read -r key orig hash path extra || [[ -n "${key}" ]]; do
+        # Preserve unregistered files on every subsequent desktop install,
+        # including after converting the two-column manifest. A build-only
+        # manifest contains just bin and completion keys. It cannot turn a
+        # first installation into a repair of an existing desktop.
+        case "${key}" in
+            niri|systemd/user/*|xdg-desktop-portal/*|xdg-desktop-portal-wlr/*)
+                deployment_existing_desktop=true ;;
+        esac
         # The project rename moved the entire XDG state tree. Recognize only
         # the exact retired prefix of two-column records when the old tree is
         # absent. The normal key, timestamp and parent checks still apply.
@@ -219,7 +228,7 @@ deployment_plan_item() {
             printf '  %s %s\n' "$(msg_tr 'Leaving identical untracked entry in place' '保留相同的未登记文件')" "${dest}"
         fi
         return 0
-    elif [[ ( "${action}" == update || "${deployment_legacy}" == true ) &&
+    elif [[ ( "${action}" == update || "${deployment_existing_desktop}" == true ) &&
         "${key}" != @guard && -z "${deployment_orig[${key}]:-}" && "${before}" != - ]]; then
         printf '  %s %s\n' "$(msg_tr 'Keeping untracked entry during upgrade' '升级时保留未登记的文件')" "${dest}" >&2
         return 0

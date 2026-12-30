@@ -13,6 +13,7 @@ use std::{
 mod anchors;
 mod policy;
 mod recovery;
+mod schedule;
 
 struct Fixture {
     root: SocketWorkspace,

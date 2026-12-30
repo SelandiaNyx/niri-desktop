@@ -33,6 +33,7 @@ struct Candidate {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CacheCleanupPlan {
+    keep: usize,
     executable: PathBuf,
     roots: Vec<PathBuf>,
     packages: BTreeSet<String>,
@@ -123,6 +124,7 @@ fn archive_name(filename: &str) -> Result<&str, PackageError> {
 }
 
 fn parse(
+    keep: usize,
     executable: PathBuf,
     roots: Vec<PathBuf>,
     text: &str,
@@ -183,6 +185,7 @@ fn parse(
     }
     files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     let plan = CacheCleanupPlan {
+        keep,
         executable,
         roots,
         packages,
@@ -194,11 +197,11 @@ fn parse(
     Ok(plan)
 }
 
-fn options(roots: &[PathBuf], dry_run: bool) -> Result<Vec<String>, PackageError> {
+fn options(roots: &[PathBuf], keep: usize, dry_run: bool) -> Result<Vec<String>, PackageError> {
     let mut args = vec![
         if dry_run { "--dryrun" } else { "--remove" }.to_owned(),
         "--keep".into(),
-        CacheCleanupPlan::KEEP.to_string(),
+        keep.to_string(),
         "--nocolor".into(),
     ];
     if dry_run {
@@ -232,19 +235,36 @@ async fn probe(bin: &Path, args: &[String]) -> Result<String, PackageError> {
 }
 
 pub async fn preview_cache_cleanup() -> Result<CacheCleanupPlan, PackageError> {
-    let executable = resolve_polkit_target("paccache").ok_or(PackageError::CacheToolMissing)?;
-    let config = resolve_polkit_target("pacman-conf").ok_or(PackageError::Unavailable)?;
-    let configured = probe(&config, &["CacheDir".to_owned()]).await?;
-    let roots = tokio::task::spawn_blocking(move || checked_roots(&configured))
-        .await
-        .map_err(|_| PackageError::CacheUnverified)??;
-    let text = probe(&executable, &options(&roots, true)?).await?;
-    tokio::task::spawn_blocking(move || parse(executable, roots, &text, read_candidate))
-        .await
-        .map_err(|_| PackageError::CacheUnverified)?
+    CacheCleanupPlan::preview_keeping(CacheCleanupPlan::KEEP).await
 }
 
 impl CacheCleanupPlan {
+    /// Never offer a complete purge. The reviewed retention follows the receipt
+    /// through the second dry run and into the authorized invocation.
+    pub async fn preview_keeping(keep: usize) -> Result<Self, PackageError> {
+        if !matches!(keep, 2 | 3 | 5) {
+            return Err(PackageError::Invalid);
+        }
+        let executable = resolve_polkit_target("paccache").ok_or(PackageError::CacheToolMissing)?;
+        let config = resolve_polkit_target("pacman-conf").ok_or(PackageError::Unavailable)?;
+        let configured = probe(&config, &["CacheDir".to_owned()]).await?;
+        let roots = tokio::task::spawn_blocking(move || checked_roots(&configured))
+            .await
+            .map_err(|_| PackageError::CacheUnverified)??;
+        let text = probe(&executable, &options(&roots, keep, true)?).await?;
+        tokio::task::spawn_blocking(move || parse(keep, executable, roots, &text, read_candidate))
+            .await
+            .map_err(|_| PackageError::CacheUnverified)?
+    }
+
+    pub fn keep(&self) -> usize {
+        self.keep
+    }
+
+    pub(crate) fn roots(&self) -> &[PathBuf] {
+        &self.roots
+    }
+
     pub const KEEP: usize = 2;
 
     pub fn archive_count(&self) -> usize {
@@ -269,7 +289,7 @@ impl CacheCleanupPlan {
                 .ok_or(PackageError::Unavailable)?
                 .to_owned(),
         ];
-        args.extend(options(&self.roots, false)?);
+        args.extend(options(&self.roots, self.keep, false)?);
         // paccache re-evaluates its policy after authentication. Restrict any such
         // change to the reviewed packages in the reviewed cache roots.
         args.push("--".into());
@@ -281,7 +301,7 @@ impl CacheCleanupPlan {
     }
 
     pub async fn apply_via_polkit(self) -> Result<PackageOpOutcome, PackageError> {
-        let refreshed = preview_cache_cleanup().await?;
+        let refreshed = Self::preview_keeping(self.keep).await?;
         let args = self.confirmed_args(&refreshed)?;
         transaction::execute(&args, "paccache removal", "Package cache pruned".to_owned()).await
     }

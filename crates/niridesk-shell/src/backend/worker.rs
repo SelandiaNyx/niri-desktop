@@ -77,7 +77,13 @@ pub(super) async fn run_backend_worker(
         || niridesk_ipc::nested::verified_display().is_some(),
     );
 
-    let mut bg_tasks: Vec<JoinHandle<()>> = Vec::with_capacity(8);
+    let mut bg_tasks: Vec<JoinHandle<()>> = Vec::with_capacity(9);
+    // Isolated previews must never service a real profile's scheduled backups.
+    if !ephemeral {
+        bg_tasks.push(tokio::spawn(
+            niridesk_sys::niri::NiriSnapshotManager::run_snapshot_schedule(),
+        ));
+    }
     let (locker, mut locker_state_rx) = SessionLockerHandle::new();
     let wireless_prober = WirelessBatteryProber::new(ui_tx.clone());
 

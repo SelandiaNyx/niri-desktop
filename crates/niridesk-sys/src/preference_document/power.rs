@@ -20,6 +20,9 @@ pub enum PowerTimer {
 
 impl PowerTimer {
     pub const ALL: [Self; 3] = [Self::Lock, Self::Screen, Self::Suspend];
+    /// Wayland idle-notify uses unsigned milliseconds. Never silently round a
+    /// longer request down to a different timeout when registering a timer.
+    pub const MAX_MINUTES: u32 = u32::MAX / 60_000;
 
     pub fn minutes(self, state: State) -> u32 {
         match self {
@@ -30,11 +33,7 @@ impl PowerTimer {
     }
 
     pub fn presets(self) -> &'static [u32] {
-        match self {
-            Self::Lock => &[5, 10, 15, 30],
-            Self::Screen => &[10, 15, 30, 60],
-            Self::Suspend => &[15, 30, 60, 0],
-        }
+        &[15, 30, 60, 0]
     }
 
     fn name(self) -> &'static str {
@@ -50,7 +49,7 @@ pub(super) fn decode(text: &str) -> io::Result<State> {
     let values: State = serde_json::from_str(text).map_err(|_| ErrorKind::InvalidData)?;
     if PowerTimer::ALL
         .iter()
-        .any(|k| k.minutes(values) > u32::MAX / 60_000)
+        .any(|k| k.minutes(values) > PowerTimer::MAX_MINUTES)
     {
         return Err(ErrorKind::InvalidData.into());
     }
@@ -102,7 +101,9 @@ impl PowerTimersDocument {
     }
 
     pub fn set(&self, timer: PowerTimer, minutes: u32) -> io::Result<Self> {
-        if !timer.presets().contains(&minutes) {
+        // Presets are a presentation choice. Zero disables this timer only,
+        // and every positive duration we can read must also be writable.
+        if minutes > PowerTimer::MAX_MINUTES {
             return Err(ErrorKind::InvalidInput.into());
         }
         if timer.minutes(self.values) == minutes {
@@ -155,14 +156,20 @@ mod tests {
     }
 
     #[test]
-    fn power_timer_first_create_can_be_removed_but_custom_or_overflow_is_never_normalized() {
+    fn power_timer_first_create_can_be_removed_and_overflow_is_never_normalized() {
         let dir = SocketWorkspace::new().unwrap();
         let root = dir.join("state/niridesk");
         let path = root.join("power.json");
         let doc = PowerTimersDocument::open_in(&root).unwrap();
         assert_eq!(doc.values(), State::default());
-        assert!(doc.set(PowerTimer::Lock, 0).is_err());
-        assert!(doc.set(PowerTimer::Screen, 17).is_err());
+        for timer in PowerTimer::ALL {
+            for invalid in [PowerTimer::MAX_MINUTES + 1, u32::MAX] {
+                assert_eq!(
+                    doc.set(timer, invalid).err().unwrap().kind(),
+                    ErrorKind::InvalidInput
+                );
+            }
+        }
         doc.set(PowerTimer::Suspend, 30).unwrap();
         assert!(!root.exists());
         doc.set(PowerTimer::Suspend, 0).unwrap().undo().unwrap();
@@ -179,6 +186,40 @@ mod tests {
             fs::write(&path, &text).unwrap();
             assert!(PowerTimersDocument::open_in(&root).is_err());
             assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn power_timer_presets_custom_minutes_and_disable_are_independent_and_reversible() {
+        let root = SocketWorkspace::new().unwrap();
+        let path = root.join("power.json");
+        let original =
+            r#"{"lock_minutes":7,"screen_minutes":13,"suspend_minutes":89,"manual":1.200}"#;
+        fs::write(&path, original).unwrap();
+        for timer in PowerTimer::ALL {
+            assert_eq!(timer.presets(), &[15, 30, 60, 0]);
+            for minutes in [0, 1, 5, 10, 15, 30, 60, 123, PowerTimer::MAX_MINUTES] {
+                let before = PowerTimersDocument::open_in(&root).unwrap();
+                let saved = before.set(timer, minutes).unwrap();
+                let current = PowerTimersDocument::open_in(&root).unwrap();
+                assert_eq!(current.values(), saved.values());
+                assert_eq!(current.undo_preview(), Some(before.values()));
+                for key in PowerTimer::ALL {
+                    let expected = if timer == key {
+                        minutes
+                    } else {
+                        key.minutes(before.values())
+                    };
+                    assert_eq!(key.minutes(current.values()), expected);
+                }
+                assert!(
+                    fs::read_to_string(&path)
+                        .unwrap()
+                        .contains("\"manual\":1.200")
+                );
+                current.undo().unwrap();
+                assert_eq!(fs::read_to_string(&path).unwrap(), original);
+            }
         }
     }
 }

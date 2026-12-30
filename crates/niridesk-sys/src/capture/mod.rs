@@ -5,6 +5,7 @@
 //! - **Submodule layout**:
 //!   - `screenshot.rs` — `niridesk-capture` binary resolution, region/edit/OCR arg builders, JSON
 //!     output parsing, Niri zero-copy screenshot IPC, and detached editor launch.
+//!   - `window.rs` — One interactive window selection with a verified PNG publication receipt.
 //!   - `recorder.rs` — `ScreenRecorderConfig`, `ScreenRecorderController` + graceful `SIGINT` Drop.
 //!   - `recognition.rs` — Single region OCR/code invocation, opt-out checks and bounded receipts.
 //!   - `ocr_and_color.rs` — Offline Tesseract OCR and 24-entry SQLite/JSON color swatch ring.
@@ -28,6 +29,7 @@ mod ocr_and_color;
 mod recognition;
 mod recorder;
 mod screenshot;
+mod window;
 
 #[cfg(test)]
 mod tests;
@@ -52,6 +54,7 @@ pub use self::screenshot::{
     is_niridesk_capture_available, open_image_in_satty, open_in_satty, parse_niridesk_capture_json,
     resolve_niridesk_capture_binary, trigger_niri_screenshot,
 };
+pub use self::window::{PickWindowError, WindowScreenshot, capture_picked_window};
 pub use crate::preference_document::RecordingDocument;
 
 pub(super) const CAPTURE_INTERACTIVE_TIMEOUT: Duration = Duration::from_secs(120);
