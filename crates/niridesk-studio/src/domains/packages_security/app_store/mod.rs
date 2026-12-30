@@ -4,6 +4,7 @@
 //! - `filters`: category filtering, search ranking, and single-language badge/summary formatters.
 //! - `card_build`: outer section card, category pill bar, search entry, refresh button, and grid.
 //! - `tile_build`: individual curated app tile with Polkit install/uninstall and AUR terminal launch.
+//! - `manage`: resolve one installed package only on demand and reuse the application editor.
 //!
 //! # Non-Responsibilities
 //! - Does NOT own live Arch repo / AUR search (`repo_upgrade/`), full installed browser
@@ -16,6 +17,7 @@
 
 mod card_build;
 mod filters;
+mod manage;
 mod tile_build;
 
 #[cfg(test)]

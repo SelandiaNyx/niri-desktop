@@ -81,9 +81,9 @@ pub(super) const ENTRIES_WAVE_EXTENSIONS: &[StudioSettingEntry] = &[
         icon_name: "camera-disabled-symbolic",
         title_zh: "麦克风与摄像头隐私护盾",
         title_en: "Mic & Camera Privacy Shield",
-        subtitle_zh: "查看可见的视频与录音活动、静音默认麦克风并管理 uvcvideo 加载规则",
-        subtitle_en: "Review visible video and capture activity, mute the default mic, and manage the uvcvideo loading rule",
-        keywords: "audio-privacy-shield privacy camera mic uvcvideo v4l2 隐私护盾 摄像头 麦克风",
+        subtitle_zh: "检查单个应用的门户权限、查看采集活动、静音默认麦克风和管理摄像头加载规则",
+        subtitle_en: "Check app portal permissions, review capture activity, mute the default mic and manage the camera loading rule",
+        keywords: "audio-privacy-shield privacy camera mic uvcvideo v4l2 app portal permissions flatpak 隐私护盾 摄像头 麦克风 应用门户权限 沙盒",
     },
     StudioSettingEntry {
         tab: StudioTab::NetworkRemote,

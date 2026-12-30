@@ -34,6 +34,11 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 - Manage Bluetooth devices per adapter. Pairing, trust and removing a pairing use separate confirmations. Stop the current discovery session when leaving the page.
 - Keep input method order and custom settings when choosing a new default. Verify each reversible edit before restoring Fcitx and application settings.
 
+### App privacy
+
+- Review an existing camera or microphone choice for one verified Flatpak in application controls or the privacy panel. Confirm grants and reversals separately. Keep sandbox access and active capture distinct.
+- Refuse ambiguous installations and replaced services. Warn about concurrent edits and report an uncertain result if a sent request cannot be verified.
+
 ### Studio desktop controls
 
 - Review a single shortcut, window rule or group of desktop preferences before writing it. Preserve handwritten KDL and keep executable arguments out of the search index. Ask separately before extending lock-screen access.

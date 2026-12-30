@@ -327,16 +327,14 @@ fn autostart_subtext_tooltip_and_toast_sanitize_untrusted_fields() {
     );
 
     let no_comment = sample_autostart("exec.desktop", "Runner", "  \t\u{202E} ", "run\n--bg", None);
-    assert_eq!(autostart_subtext(&no_comment), "run --bg · exec.desktop");
+    assert_eq!(autostart_subtext(&no_comment), "run · exec.desktop");
     assert_eq!(
         autostart_tooltip(&no_comment),
-        "Runner\nexec.desktop — run --bg\n/xdg/sys/autostart/exec.desktop"
+        "Runner\nexec.desktop — run\n/xdg/sys/autostart/exec.desktop"
     );
 
-    // NOTE: When both `comment` and `exec` sanitize to empty, `autostart_subtext` emits a
-    // leading middot separator (`" · <desktop_id>"`).
     let empty_meta = sample_autostart("bare.desktop", "Bare", "\u{202E}\x07", " \n ", None);
-    assert_eq!(autostart_subtext(&empty_meta), " · bare.desktop");
+    assert_eq!(autostart_subtext(&empty_meta), "bare.desktop");
 
     assert_eq!(
         autostart_toggle_toast(true, "Runner", UiLocale::ZhCn),
@@ -550,4 +548,23 @@ fn exact_login_id_keeps_case_and_spaces_even_when_another_name_scores_equally() 
     assert_eq!(result.len(), 1);
     assert_eq!(result[0].1.exec, "app");
     assert_eq!(filter_and_sort_autostart_entries(&entries, "my app").len(),2);
+}
+
+#[test]
+fn private_login_arguments_never_reach_search_subtitles_or_tooltips() {
+    for (command, program) in [
+        ("/opt/bin/app --password private-marker", "app"),
+        ("\"/dir with space/tool\" --secret private-marker", "tool"),
+        ("env KEY=private-marker sh -c code", "env"),
+        ("/dir/helper\tprivate-marker", "helper"),
+        ("%u private-marker", ""),
+        ("\"broken private-marker", ""),
+        ("VAR=private-marker other", ""),
+    ] {
+        let entry = sample_autostart("sample.desktop", "Sample", "", command, None);
+        assert_eq!(entry.program_name().unwrap_or_default(), program);
+        assert!(!autostart_subtext(&entry).contains("private-marker"));
+        assert!(!autostart_tooltip(&entry).contains("private-marker"));
+        assert!(filter_and_sort_autostart_entries(&[entry], "private-marker").is_empty());
+    }
 }

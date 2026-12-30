@@ -19,6 +19,7 @@ use crate::runtime::StudioRuntime;
 #[derive(Default)]
 pub(super) struct CatalogScans {
     latest: Cell<u64>,
+    store_lookup: Cell<u64>,
     clear_updates: Cell<bool>,
     mutation: Cell<bool>,
 }
@@ -30,11 +31,24 @@ enum Origin {
 }
 
 impl CatalogScans {
+    /// Clicking a second tile supersedes an earlier lookup, even while the
+    /// first is waiting for a package query. Neither click refreshes the store.
+    pub(super) fn begin_store_lookup(&self) -> u64 {
+        let next = self.store_lookup.get().wrapping_add(1);
+        self.store_lookup.set(next);
+        next
+    }
+
+    pub(super) fn owns_store_lookup(&self, ticket: u64) -> bool {
+        self.store_lookup.get() == ticket
+    }
+
     pub(super) fn current(&self) -> u64 {
         self.latest.get()
     }
 
     fn start(&self, origin: Origin) -> u64 {
+        self.begin_store_lookup();
         if let Origin::Mutation { clear_updates } = origin {
             self.clear_updates
                 .set(clear_updates || self.clear_updates.get());
@@ -206,6 +220,29 @@ fn refresh(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn store_choices_are_exclusive_and_never_start_or_consume_a_scan() {
+        let scans = CatalogScans::default();
+        let catalogue = scans.current();
+        let first = scans.begin_store_lookup();
+        let second = scans.begin_store_lookup();
+        assert!(!scans.owns_store_lookup(first));
+        assert!(scans.owns_store_lookup(second));
+        assert_eq!(scans.current(), catalogue);
+        let refresh = scans.start(Origin::Mutation {
+            clear_updates: true,
+        });
+        assert!(!scans.owns_store_lookup(second));
+        let third = scans.begin_store_lookup();
+        assert!(matches!(
+            scans.finish(refresh),
+            Some(Origin::Mutation {
+                clear_updates: true
+            })
+        ));
+        assert!(scans.owns_store_lookup(third));
+    }
 
     #[test]
     fn slow_probes_never_replace_a_newer_catalog_or_consume_upgrade_state() {

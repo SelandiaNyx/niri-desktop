@@ -11,13 +11,15 @@
 //!     and Unicode Bidi characters; entries whose `Exec` is empty after sanitization are skipped.
 //!   - All writes go through symlink-rejecting atomic rename (`managed_file::replace`).
 
-use std::collections::{BTreeSet, HashMap};
-use std::fs;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use niridesk_ipc::UiLocale;
 
-use super::evidence::{Receipt, Review, Source, conflict};
+pub(super) use super::conditions::login_restriction;
+use super::evidence::{
+    AutostartCreation, Launcher, Receipt, Review, Source, confirm_launcher, conflict,
+};
 use super::ini_codec::{
     checked_fields, fields_enabled_state, parse_desktop_entry_fields,
     render_new_autostart_desktop_file, resolve_localized_field, upsert_desktop_autostart_flags,
@@ -74,7 +76,7 @@ pub(super) fn scan(dirs: &[PathBuf], user_dir: &Path, locale: &str) -> Vec<Autos
         collect_autostart_desktop_ids(dir, &mut ids);
     }
     collect_autostart_desktop_ids(user_dir, &mut ids);
-    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_else(|_| "niri".into());
+    let desktop = super::conditions::desktop();
 
     let mut out = Vec::new();
     for desktop_id in ids {
@@ -118,7 +120,7 @@ pub(super) fn scan(dirs: &[PathBuf], user_dir: &Path, locale: &str) -> Vec<Autos
         };
         let exec = fields
             .get("Exec")
-            .map(|s| sanitize_desktop_value(s))
+            .map(|s| sanitize_desktop_value(&s.replace('\t', " ")))
             .unwrap_or_default();
         if exec.is_empty() {
             continue;
@@ -174,46 +176,6 @@ pub(super) fn scan(dirs: &[PathBuf], user_dir: &Path, locale: &str) -> Vec<Autos
     out
 }
 
-pub(super) fn login_restriction(
-    fields: &HashMap<String, String>,
-    desktop: &str,
-) -> Option<AutostartRestriction> {
-    use AutostartRestriction::*;
-    let matches_session = |list: &String| {
-        list.split(';')
-            .filter(|v| !v.is_empty())
-            .any(|v| desktop.split(':').any(|d| d == v.trim()))
-    };
-    if !fields.contains_key("Type") {
-        return Some(MissingType);
-    }
-    if fields
-        .get("OnlyShowIn")
-        .is_some_and(|list| !matches_session(list))
-        || fields.get("NotShowIn").is_some_and(matches_session)
-    {
-        return Some(OtherDesktop);
-    }
-    if fields
-        .get("X-systemd-skip")
-        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
-    {
-        return Some(SkippedByGenerator);
-    }
-    if let Some(bin) = fields.get("TryExec").filter(|v| !v.is_empty()) {
-        use std::os::unix::fs::PermissionsExt;
-        let available = if Path::new(bin).is_absolute() {
-            fs::metadata(bin).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        } else {
-            crate::system_ops::command_in_path(bin)
-        };
-        if !available {
-            return Some(MissingExecutable);
-        }
-    }
-    None
-}
-
 const MASK: &str =
     "[Desktop Entry]\nType=Application\nHidden=true\nX-GNOME-Autostart-enabled=false\n";
 
@@ -237,7 +199,7 @@ pub(super) fn plan_update(
     current: Option<&str>,
     system: Option<&str>,
     enabled: bool,
-    app: Option<&DesktopAppEntry>,
+    app: Option<(&DesktopAppEntry, &Launcher)>,
 ) -> Result<Option<String>, SystemOpsError> {
     let invalid = || SystemOpsError::Validation("autostart entry has no usable command".into());
     if let Some(raw) = current {
@@ -275,7 +237,11 @@ pub(super) fn plan_update(
     if current.is_some() {
         return Err(invalid());
     }
-    render_new_autostart_desktop_file(app.ok_or_else(invalid)?).map(Some)
+    let (app, launcher) = app.ok_or_else(invalid)?;
+    let mut text = render_new_autostart_desktop_file(app)?;
+    text.push_str(launcher.checks()?);
+    checked_fields(&text)?;
+    Ok(Some(text))
 }
 
 fn set_in_dirs(
@@ -366,6 +332,35 @@ pub fn undo_app_autostart(desktop_id: &str) -> Result<(), SystemOpsError> {
     }
     .undo()
     .map(|_| ())
+}
+
+impl AutostartCreation {
+    /// Worker-only. Check the actual winning launcher and absence of any
+    /// login rule, including a malformed file that the list cannot display.
+    pub fn inspect(app: &DesktopAppEntry) -> Result<Self, SystemOpsError> {
+        let id = &app.desktop_id;
+        super::validate_desktop_id(id)?;
+        let user = default_user_autostart_dir()?.join(id);
+        if Source::read(user.clone())?.is_some() || Source::system(&system_dirs(), id)?.is_some() {
+            return Err(conflict());
+        }
+        confirm_launcher(id, &user, app, &xdg_application_dirs())?.preview()
+    }
+
+    /// Bind the click to the exact file reviewed by the application sheet.
+    /// Conditions live outside DesktopAppEntry and can change even when its
+    /// public name, argv and path are byte-for-byte identical.
+    pub fn create_for(&self, app: &DesktopAppEntry) -> Result<Receipt, SystemOpsError> {
+        Target {
+            id: &app.desktop_id,
+            dirs: &system_dirs(),
+            user: &default_user_autostart_dir()?,
+            app: Some(app),
+            launchers: &xdg_application_dirs(),
+            expected: Expected::Creation(self),
+        }
+        .set(true)
+    }
 }
 
 impl AutostartEntry {

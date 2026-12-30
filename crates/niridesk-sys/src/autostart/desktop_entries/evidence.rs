@@ -14,6 +14,7 @@ use super::ini_codec::checked_fields;
 use super::io_and_paths::read_bounded_desktop_file;
 use super::manager::is_mask;
 use super::{AutostartEntry, MAX_AUTOSTART_FILE_BYTES};
+use super::{AutostartRestriction, conditions};
 use crate::apps_and_store::{DesktopAppEntry, current_launcher};
 use crate::managed_file::{Image, check_owner};
 use crate::system_ops::SystemOpsError;
@@ -105,6 +106,7 @@ pub(super) fn provider_key(user_path: &Path, provider: Option<&Source>) -> Strin
 pub struct Review {
     version: String,
     command: Option<String>,
+    system_command: bool,
     pub(super) undo: Option<String>,
 }
 
@@ -140,6 +142,7 @@ impl Review {
         Ok(Some(Self {
             version,
             command: login_command(&fields),
+            system_command: depends_on_system(user),
             undo: None,
         }))
     }
@@ -180,6 +183,19 @@ impl Receipt {
 }
 
 impl AutostartEntry {
+    /// A disabled user mask can reveal the vendor's command when removed.
+    /// A full personal override never borrows the lower command.
+    pub fn uses_system_command(&self) -> bool {
+        self.review.as_ref().is_some_and(|r| r.system_command)
+    }
+
+    /// UI and search must not disclose arbitrary command arguments.
+    pub fn program_name(&self) -> Option<&str> {
+        Path::new(conditions::program(&self.exec)?)
+            .file_name()?
+            .to_str()
+    }
+
     pub fn supports_launcher(app: &DesktopAppEntry) -> bool {
         app_command(app).is_some()
     }
@@ -233,12 +249,55 @@ fn app_command(app: &DesktopAppEntry) -> Option<String> {
     command(&app.exec_raw, path, app.terminal)
 }
 
+/// UI token for creating a rule that was absent. No command, file content
+/// or application path crosses the asynchronous review boundary.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AutostartCreation {
+    pub(super) version: String,
+    pub restriction: Option<AutostartRestriction>,
+    pub conditional: bool,
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct Launcher {
+    pub version: String,
+    checks: Result<String, &'static str>,
+    restriction: Option<AutostartRestriction>,
+}
+
+impl Launcher {
+    // A dependency can appear or disappear while a row is on screen.
+    // Recheck its observed availability as well as the file version.
+    pub(super) fn agrees_with(&self, review: &AutostartCreation) -> bool {
+        self.version == review.version
+            && self.restriction == review.restriction
+            && self
+                .checks()
+                .is_ok_and(|v| v.is_empty() != review.conditional)
+    }
+
+    pub(super) fn checks(&self) -> Result<&str, SystemOpsError> {
+        self.checks
+            .as_deref()
+            .map_err(|why| SystemOpsError::Validation((*why).into()))
+    }
+
+    pub(super) fn preview(self) -> Result<AutostartCreation, SystemOpsError> {
+        let conditional = !self.checks()?.is_empty();
+        Ok(AutostartCreation {
+            version: self.version,
+            restriction: self.restriction,
+            conditional,
+        })
+    }
+}
+
 pub(super) fn confirm_launcher(
     id: &str,
     user_path: &Path,
     app: &DesktopAppEntry,
     roots: &[PathBuf],
-) -> Result<String, SystemOpsError> {
+) -> Result<Launcher, SystemOpsError> {
     let mismatch = || SystemOpsError::Validation("autostart-launcher-changed".into());
     if app.desktop_id != id || !app.desktop_path.is_absolute() {
         return Err(mismatch());
@@ -256,5 +315,9 @@ pub(super) fn confirm_launcher(
     if file_command(&fields).as_ref() != Some(&key) {
         return Err(mismatch());
     }
-    Ok(launcher.version)
+    Ok(Launcher {
+        version: launcher.version,
+        checks: conditions::copy_checks(&fields),
+        restriction: conditions::login_restriction(&fields, &conditions::desktop()),
+    })
 }

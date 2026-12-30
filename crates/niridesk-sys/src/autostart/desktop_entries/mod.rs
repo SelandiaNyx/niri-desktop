@@ -6,6 +6,7 @@
 //!     and regular `.desktop` filename enumeration.
 //!   - `ini_codec`: `[Desktop Entry]` INI parsing, locale fallback resolution, enabled-state
 //!     evaluation, new-entry rendering, and autostart flag upsertion.
+//!   - `conditions`: inspect executable and session prerequisites without launching anything.
 //!   - `evidence`: bind an observed login rule to its command and first effective system file.
 //!   - `transaction`: verify observed sources, persist single-entry undo and guard publication.
 //!   - `manager`: merged system/user scanning (`scan_autostart_entries*`) and transactional
@@ -15,6 +16,7 @@
 //! - **Explicitly does NOT own**: Host firewall, container service Polkit controls, or terminal
 //!   maintenance commands (`../system_controls.rs`).
 
+mod conditions;
 mod evidence;
 mod ini_codec;
 mod io_and_paths;
@@ -31,6 +33,7 @@ use serde::{Deserialize, Serialize};
 pub use io_and_paths::{
     default_system_autostart_dir, default_user_autostart_dir, validate_desktop_id,
 };
+pub use evidence::AutostartCreation;
 pub use manager::{
     scan_autostart_entries, scan_autostart_entries_for_locale,
     scan_autostart_entries_for_locale_in, scan_autostart_entries_in, set_app_autostart,
@@ -71,4 +74,7 @@ pub enum AutostartRestriction {
     SkippedByGenerator,
     MissingType,
     LinkedFile,
+    /// A desktop-specific condition or an ambiguous prerequisite needs
+    /// evaluation by the login service. Configured does not mean running.
+    Conditional,
 }

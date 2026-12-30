@@ -9,7 +9,7 @@ mod replacement;
 
 pub use replacement::preview_replacement_removal;
 
-pub use desktop::{DesktopPackage, probe_desktop_package};
+pub use desktop::{DesktopPackage, PackageLaunchers, probe_desktop_package};
 
 use std::path::{Path, PathBuf};
 

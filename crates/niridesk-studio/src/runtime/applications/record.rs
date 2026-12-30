@@ -44,6 +44,7 @@ impl Settings {
 pub(crate) struct AppRecord {
     values: RefCell<Settings>,
     pub(crate) changed: Changes,
+    pub(crate) portal: super::portal::History,
     generation: Cell<u64>,
     writing: Cell<bool>,
 }

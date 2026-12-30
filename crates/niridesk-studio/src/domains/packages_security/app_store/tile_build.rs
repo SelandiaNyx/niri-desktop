@@ -96,6 +96,14 @@ pub(super) fn build_curated_app_tile(
     footer.set_halign(gtk4::Align::End);
 
     if entry.installed {
+        footer.append(&super::manage::button(
+            &entry.package_name,
+            runtime,
+            coord,
+            shared,
+            hooks,
+            loc,
+        ));
         footer.append(&remove_button(
             Request::Package(entry.package_name.clone()),
             runtime,

@@ -52,8 +52,8 @@ pub use polkit_ops::{
     uninstall_packages_via_polkit,
 };
 pub use removal::{
-    DesktopPackage, RemovalPlan, RemovalScope, RemovalTarget, preview_package_removal,
-    preview_replacement_removal, probe_desktop_package,
+    DesktopPackage, PackageLaunchers, RemovalPlan, RemovalScope, RemovalTarget,
+    preview_package_removal, preview_replacement_removal, probe_desktop_package,
 };
 pub use search::{RepoSearchResult, parse_pacman_ss_output, search_arch_packages};
 pub use transaction::PackageError;

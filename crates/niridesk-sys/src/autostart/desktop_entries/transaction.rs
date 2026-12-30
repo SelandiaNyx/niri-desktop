@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use super::MAX_AUTOSTART_FILE_BYTES as LIMIT;
 use super::evidence::{
-    Receipt, Review, Source, confirm_launcher, conflict, depends_on_system, provider_key,
+    AutostartCreation, Launcher, Receipt, Review, Source, confirm_launcher, conflict,
+    depends_on_system, provider_key,
 };
 use super::ini_codec::checked_fields;
 use super::io_and_paths::validate_desktop_id;
@@ -125,6 +126,7 @@ pub(super) enum Expected<'a> {
     /// Explicit, synchronous list API without a cached screen.
     Latest,
     Absent,
+    Creation(&'a AutostartCreation),
     Seen(&'a Review),
 }
 
@@ -167,7 +169,7 @@ impl Target<'_> {
         Ok(())
     }
 
-    fn check_app(&self, review: Option<&Review>) -> Result<Option<String>, Error> {
+    fn check_app(&self, review: Option<&Review>) -> Result<Option<Launcher>, Error> {
         if let Some(app) = self.app {
             if review.is_some_and(|r| !r.matches(app)) {
                 return Err(conflict());
@@ -239,10 +241,15 @@ impl Target<'_> {
                     return Err(conflict());
                 }
             }
-            Expected::Absent if seen.is_some() => return Err(conflict()),
+            Expected::Absent | Expected::Creation(_) if seen.is_some() => return Err(conflict()),
             _ => {}
         }
         let launcher = self.check_app(seen.as_ref())?;
+        if let Expected::Creation(expected) = self.expected
+            && launcher.as_ref().is_none_or(|v| !v.agrees_with(expected))
+        {
+            return Err(Error::Validation("autostart-launcher-changed".into()));
+        }
 
         let (desired, provider, journal) = if let Some(change) = undo {
             change.validate(&path, system)?;
@@ -252,7 +259,7 @@ impl Target<'_> {
                 raw(&current),
                 system.map(|s| s.text.as_str()),
                 enable.ok_or_else(conflict)?,
-                self.app,
+                self.app.zip(launcher.as_ref()),
             )?;
             let desired = text.map(|text| Image {
                 text,

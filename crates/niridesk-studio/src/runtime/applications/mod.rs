@@ -3,6 +3,7 @@
 //! changes and page rebuilds. Only Seed is constructed off the GTK thread.
 //! Process matching for control lives separately in niridesk_sys, never in the icon index.
 
+mod portal;
 mod record;
 #[cfg(test)]
 mod tests;

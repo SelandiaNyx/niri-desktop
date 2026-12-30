@@ -5,6 +5,7 @@
 mod autostart_section;
 mod cpu_section;
 mod package_section;
+pub(in crate::domains::packages_security) use package_section::package_caption;
 mod sanitize;
 mod services;
 #[cfg(test)]
@@ -43,8 +44,8 @@ pub(in crate::domains::packages_security) fn manage_button(
         &button,
         tr(
             loc,
-            "管理窗口、自启、启动设置和关联服务",
-            "Manage windows, login, launch settings and services",
+            "管理窗口、自启、启动设置、关联服务和门户权限",
+            "Manage windows, login, launch settings, services and portal permissions",
         ),
     );
     let (controls, shared, hooks, coord) = (
@@ -53,19 +54,29 @@ pub(in crate::domains::packages_security) fn manage_button(
         hooks.clone(),
         coord.clone(),
     );
-    button.connect_clicked(move |anchor| {
-        controls.present(
-            anchor,
-            tr(loc, "应用控制", "Application controls"),
-            |local, dialog| {
-                // Window and package information arrives asynchronously. Reserve
-                // room so a button cannot move under the pointer during a click.
-                dialog.set_content_height(492);
-                build_app_controls(local, &shared, &hooks, &coord, dialog)
-            },
-        );
-    });
+    button.connect_clicked(move |anchor| open_controls(anchor, &controls, &shared, &hooks, &coord));
     button
+}
+
+/// Store selections and installed rows must share the same editor, including
+/// its per-application state, feedback lifetime and action guards.
+pub(in crate::domains::packages_security) fn open_controls(
+    anchor: &gtk4::Button,
+    controls: &Rc<Controls>,
+    shared: &AppControlShared,
+    hooks: &DomainSyncHooks,
+    coord: &DomainCoordinator,
+) {
+    controls.present(
+        anchor,
+        tr(controls.loc, "应用控制", "Application controls"),
+        |local, dialog| {
+            // Window and package information arrives asynchronously. Reserve
+            // room so a button cannot move under the pointer during a click.
+            dialog.set_content_height(492);
+            build_app_controls(local, shared, hooks, coord, dialog)
+        },
+    );
 }
 
 fn build_app_controls(
@@ -114,8 +125,9 @@ fn build_app_controls(
     let tabs = crate::domains::build_segmented(
         &[
             ("overview", tr(loc, "概览", "Overview"), None),
-            ("settings", tr(loc, "启动设置", "Launch settings"), None),
+            ("settings", tr(loc, "启动", "Launch"), None),
             ("services", tr(loc, "服务", "Services"), None),
+            ("privacy", tr(loc, "隐私", "Privacy"), None),
         ],
         "overview",
         move |name| {
@@ -156,6 +168,8 @@ fn build_app_controls(
     pages.add_named(&settings, Some("settings"));
     let services = services::build(app, rt, coord, loc);
     pages.add_named(&services, Some("services"));
+    let privacy = crate::domains::app_controls::portal::editor(rt, coord, loc, app);
+    pages.add_named(&privacy, Some("privacy"));
     root.append(&pages);
     root.append(&controls.history());
     root

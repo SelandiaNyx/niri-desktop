@@ -145,6 +145,9 @@ pub(in crate::domains::audio_capture) fn build_media_privacy_card(
     let holders_list = build_list();
 
     body.append(&grid);
+    body.append(&crate::domains::app_controls::portal::chooser(
+        runtime, coord, loc,
+    ));
     body.append(&camera_rule);
     body.append(&holders_list);
     if runtime.read_only_mode {

@@ -2,6 +2,8 @@
 //! Only the worker touches XDG files. The UI publishes a fresh scan after a write, even
 //! when its originating row has disappeared or the write was rejected after an edit.
 
+mod consent;
+
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
@@ -10,7 +12,7 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{
     AutostartEntry, AutostartRestriction, DesktopAppEntry, SystemOpsError,
-    scan_autostart_entries_for_locale,
+    autostart::AutostartCreation, scan_autostart_entries_for_locale,
 };
 
 use super::autostart_and_pacman::autostart_toggle_toast;
@@ -25,6 +27,7 @@ pub(in crate::domains::packages_security) struct AutostartState {
     generation: Cell<u64>,
     writing: Cell<bool>,
     pending_rule: RefCell<Option<String>>,
+    exact_rule: RefCell<Option<String>>,
     login_tab: glib::WeakRef<gtk4::Button>,
     search: glib::WeakRef<gtk4::SearchEntry>,
     refresh: RefCell<Option<Weak<dyn Fn()>>>,
@@ -54,7 +57,20 @@ impl AutostartState {
             return;
         };
         search.set_text(id);
+        self.exact_rule.replace(Some(id.to_owned()));
         tab.emit_clicked();
+    }
+
+    /// A refresh can remove a rule while navigating here. Never substitute a
+    /// similarly named application for a missing exact link. Ordinary manual
+    /// searches regain fuzzy matching when the query changes.
+    pub(super) fn missing_target(&self, rows: &[AutostartEntry], query: &str) -> bool {
+        let mut target = self.exact_rule.borrow_mut();
+        if target.as_deref() != Some(query) {
+            *target = None;
+            return false;
+        }
+        !rows.iter().any(|row| row.desktop_id == query)
     }
 
     fn render(&self) {
@@ -113,6 +129,11 @@ pub(super) fn restriction_caption(reason: AutostartRestriction, loc: UiLocale) -
             tr(loc, "缺少应用类型标记", "Missing application type")
         }
         AutostartRestriction::LinkedFile => tr(loc, "软链接，仅供查看", "Linked file, read only"),
+        AutostartRestriction::Conditional => tr(
+            loc,
+            "是否启动取决于登录环境",
+            "Startup depends on the session",
+        ),
     }
 }
 
@@ -174,16 +195,17 @@ fn update_and_scan(
     id: &str,
     seen: Option<&AutostartEntry>,
     app: Option<&DesktopAppEntry>,
+    creation: Option<&AutostartCreation>,
     action: Action,
     loc: UiLocale,
 ) -> (
     Result<Option<AutostartRestriction>, SystemOpsError>,
     Vec<AutostartEntry>,
 ) {
-    let changed = match (seen, action, app) {
-        (Some(row), Action::Set(enabled), app) => row.set_reviewed(enabled, app),
-        (Some(row), Action::Undo, app) => row.undo_reviewed(app),
-        (None, Action::Set(true), Some(app)) => AutostartEntry::create_for(app),
+    let changed = match (seen, action, app, creation) {
+        (Some(row), Action::Set(enabled), app, None) => row.set_reviewed(enabled, app),
+        (Some(row), Action::Undo, app, None) => row.undo_reviewed(app),
+        (None, Action::Set(true), Some(app), Some(preview)) => preview.create_for(app),
         _ => Err(SystemOpsError::Validation(
             "autostart-source-changed".into(),
         )),
@@ -210,6 +232,8 @@ pub(super) struct LoginControl<'a> {
     pub title: &'a str,
     pub entry: Option<&'a AutostartEntry>,
     pub app: Option<&'a DesktopAppEntry>,
+    pub creation: Option<AutostartCreation>,
+    pub from_list: bool,
     pub state: &'a Rc<AutostartState>,
 }
 
@@ -263,7 +287,7 @@ impl LoginControl<'_> {
         }
 
         let suppress = Rc::new(Cell::new(false));
-        let apply = {
+        let apply: Rc<dyn Fn(Action)> = {
             let sw = sw.downgrade();
             let undo = undo.downgrade();
             let suppress = Rc::clone(&suppress);
@@ -272,13 +296,14 @@ impl LoginControl<'_> {
             let id = self.id.to_owned();
             let title = self.title.to_owned();
             let app = self.app.cloned();
+            let creation = self.creation;
             let seen = self.entry.cloned();
-            let from_list = app.is_none();
+            let from_list = self.from_list;
             Rc::new(move |action: Action| {
                 let (Some(switch), Some(button)) = (sw.upgrade(), undo.upgrade()) else {
                     return;
                 };
-                if !feedback.current() {
+                if !feedback.current() || !switch.is_mapped() {
                     return;
                 }
                 if !state.begin_write() {
@@ -295,6 +320,7 @@ impl LoginControl<'_> {
                 switch.set_sensitive(false);
                 button.set_sensitive(false);
                 let (id_bg, app, seen) = (id.clone(), app.clone(), seen.clone());
+                let creation = creation.clone();
                 let title = title.clone();
                 let state = state.clone();
                 let done = feedback.clone();
@@ -302,7 +328,14 @@ impl LoginControl<'_> {
                 rt.spawn_on_main(
                     async move {
                         tokio::task::spawn_blocking(move || {
-                            update_and_scan(&id_bg, seen.as_ref(), app.as_ref(), action, loc)
+                            update_and_scan(
+                                &id_bg,
+                                seen.as_ref(),
+                                app.as_ref(),
+                                creation.as_ref(),
+                                action,
+                                loc,
+                            )
                         })
                         .await
                     },
@@ -349,6 +382,12 @@ impl LoginControl<'_> {
                 );
             })
         };
+        let apply = match (self.app, self.entry) {
+            (None, Some(entry)) => {
+                consent::guard(entry, &sw, self.state, Rc::clone(&suppress), apply, loc)
+            }
+            _ => apply,
+        };
         let on_toggle = Rc::clone(&apply);
         sw.connect_state_set(move |_, want| {
             if suppress.get() {
@@ -366,7 +405,7 @@ mod tests {
     use super::*;
     use niridesk_design::validate_single_language_copy;
 
-    fn sample() -> AutostartEntry {
+    pub(super) fn sample() -> AutostartEntry {
         AutostartEntry {
             desktop_id: "demo.desktop".into(),
             name: "Sample".into(),
@@ -381,6 +420,19 @@ mod tests {
             user_override_path: None,
             source_path: "demo.desktop".into(),
         }
+    }
+
+    #[test]
+    fn missing_login_target_never_substitutes_a_similar_name_or_case_variant() {
+        let state = AutostartState::default();
+        let rows = [sample()];
+        state.exact_rule.replace(Some("Demo.desktop".into()));
+        assert!(state.missing_target(&rows, "Demo.desktop"));
+        assert!(!state.missing_target(&rows, "dem"));
+        assert!(!state.missing_target(&rows, "Demo.desktop"));
+        state.exact_rule.replace(Some("demo.desktop".into()));
+        assert!(!state.missing_target(&rows, "demo.desktop"));
+        assert!(state.missing_target(&[], "demo.desktop"));
     }
 
     #[test]
@@ -412,6 +464,7 @@ mod tests {
                 SkippedByGenerator,
                 MissingType,
                 LinkedFile,
+                Conditional,
             ] {
                 validate_single_language_copy(loc, restriction_caption(reason, loc)).unwrap();
             }

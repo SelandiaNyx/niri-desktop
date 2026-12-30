@@ -18,7 +18,10 @@ use crate::domains::{DomainCoordinator, clear_box_children, configure_ellipsize}
 use crate::i18n_helpers::format_bytes_compact;
 use crate::runtime::StudioRuntime;
 
-fn package_caption(name: &str, packages: &[InstalledPackageInfo]) -> String {
+pub(in crate::domains::packages_security) fn package_caption(
+    name: &str,
+    packages: &[InstalledPackageInfo],
+) -> String {
     let mut text = name.to_owned();
     if let Some(pkg) = packages.iter().find(|p| p.name == name) {
         let version = sanitize_display_text(&pkg.version, 100);

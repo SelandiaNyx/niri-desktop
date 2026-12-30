@@ -5,6 +5,7 @@
 mod keyfile;
 mod ops;
 mod parse;
+pub mod portal;
 mod store;
 mod transport;
 mod types;

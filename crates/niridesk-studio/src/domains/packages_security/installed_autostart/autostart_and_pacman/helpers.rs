@@ -38,7 +38,10 @@ pub(super) fn filter_and_sort_autostart_entries<'a>(
 ) -> Vec<(u32, &'a AutostartEntry)> {
     // An exact desktop ID is an unambiguous deep link. A differently-cased
     // filename, display name or command substring must not crowd it off page one.
-    if let Some(entry) = entries.iter().find(|entry| entry.desktop_id == query.trim()) {
+    if let Some(entry) = entries
+        .iter()
+        .find(|entry| entry.desktop_id == query.trim())
+    {
         return vec![(u32::MAX, entry)];
     }
     let searching = !query.trim().is_empty();
@@ -48,7 +51,7 @@ pub(super) fn filter_and_sort_autostart_entries<'a>(
             let score = score_search_match(
                 query,
                 &[&entry.name, &entry.desktop_id],
-                &[&entry.comment, &entry.exec],
+                &[&entry.comment, entry.program_name().unwrap_or_default()],
             )?;
             Some((score, entry))
         })
@@ -88,8 +91,7 @@ pub(super) fn filter_and_sort_packages<'a>(
             PkgBrowserTab::AllPackages => true,
         })
         .filter_map(|pkg| {
-            let score =
-                score_search_match(query, &[&pkg.name], &[&pkg.description, &pkg.version])?;
+            let score = score_search_match(query, &[&pkg.name], &[&pkg.description, &pkg.version])?;
             Some((score, pkg))
         })
         .collect();
@@ -116,16 +118,21 @@ pub(super) fn filter_and_sort_packages<'a>(
     matched
 }
 
-/// Build the sanitized secondary line for an autostart entry (comment if present, else `exec`).
+/// Show the program name only. Exec arguments can include credentials,
+/// document paths or shell scripts. Keep them out of tooltips and search.
 pub(super) fn autostart_subtext(entry: &AutostartEntry) -> String {
     let did = sanitize_display_text(&entry.desktop_id, MAX_DESKTOP_ID_CHARS);
     let comment = sanitize_display_text(&entry.comment, MAX_SUBTEXT_CHARS);
     let primary = if !comment.is_empty() {
         comment
     } else {
-        sanitize_display_text(&entry.exec, MAX_SUBTEXT_CHARS)
+        sanitize_display_text(entry.program_name().unwrap_or_default(), MAX_SUBTEXT_CHARS)
     };
-    format!("{primary} · {did}")
+    if primary.is_empty() {
+        did
+    } else {
+        format!("{primary} · {did}")
+    }
 }
 
 /// Build the sanitized multi-line tooltip for an autostart entry.
@@ -137,14 +144,22 @@ pub(super) fn autostart_tooltip(entry: &AutostartEntry) -> String {
     let name = sanitize_display_text(&entry.name, MAX_ENTRY_NAME_CHARS);
     let comment = sanitize_display_text(&entry.comment, MAX_TOOLTIP_FIELD_CHARS);
     let did = sanitize_display_text(&entry.desktop_id, MAX_DESKTOP_ID_CHARS);
-    let exec = sanitize_display_text(&entry.exec, MAX_TOOLTIP_FIELD_CHARS);
+    let exec = sanitize_display_text(
+        entry.program_name().unwrap_or_default(),
+        MAX_TOOLTIP_FIELD_CHARS,
+    );
     let path_disp =
         sanitize_display_text(&effective_path.to_string_lossy(), MAX_TOOLTIP_FIELD_CHARS);
 
-    if comment.is_empty() {
-        format!("{name}\n{did} — {exec}\n{path_disp}")
+    let line = if exec.is_empty() {
+        did
     } else {
-        format!("{name}\n{comment}\n{did} — {exec}\n{path_disp}")
+        format!("{did} — {exec}")
+    };
+    if comment.is_empty() {
+        format!("{name}\n{line}\n{path_disp}")
+    } else {
+        format!("{name}\n{comment}\n{line}\n{path_disp}")
     }
 }
 

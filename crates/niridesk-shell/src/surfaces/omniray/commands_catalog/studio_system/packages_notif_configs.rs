@@ -93,7 +93,7 @@ pub(super) const ENTRIES_PACKAGES_NOTIF_CONFIGS: &[StudioSettingEntry] = &[
         title_en: "Installed Apps, Packages & Autostart",
         subtitle_zh: "搜索应用，检查卸载清单，管理或撤销登录自启设置",
         subtitle_en: "Search apps, review removals, and manage or undo login startup settings",
-        keywords: "apps packages autostart startup login undo uninstall removal preview launch 应用 软件包 开机自启 自启管理 撤销 卸载 预览 依赖",
+        keywords: "apps packages autostart startup login undo uninstall removal preview launch app privacy 应用 软件包 开机自启 自启管理 撤销 卸载 预览 依赖 单应用隐私",
     },
     StudioSettingEntry {
         tab: StudioTab::PackagesSecurity,

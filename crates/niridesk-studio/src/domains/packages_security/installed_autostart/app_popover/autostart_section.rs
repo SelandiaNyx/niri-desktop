@@ -10,7 +10,7 @@ use niridesk_ipc::{StudioTab, UiLocale};
 use std::{cell::RefCell, rc::Rc};
 
 use super::super::super::shared::AppControlShared;
-use super::super::autostart_controls::LoginControl;
+use super::super::autostart_controls::{AutostartState, LoginControl, restriction_caption};
 use super::super::helpers::autostart_status_caption;
 use crate::domains::{
     DomainCoordinator, app_controls::Controls, clear_box_children, make_pill_button,
@@ -30,6 +30,31 @@ fn unsupported_launcher(loc: UiLocale) -> &'static str {
         "启动参数依赖原文件，无法安全复制为登录项。",
         "Launch arguments depend on the original file and cannot be copied safely to a login rule.",
     )
+}
+
+fn creation_blocked(reason: &str, loc: UiLocale) -> &'static str {
+    match reason {
+        "autostart-terminal" => tr(
+            loc,
+            "此应用需要终端，登录服务无法保留这种启动方式。",
+            "This app needs a terminal. The login service cannot preserve that launch method.",
+        ),
+        "autostart-bus" => tr(
+            loc,
+            "此应用由会话服务激活，无法安全改用备用命令。",
+            "This app uses session activation. Switching to the fallback command is unsafe.",
+        ),
+        "autostart-activation" => tr(
+            loc,
+            "无法保留原有启动方式或条件，不能新建登录项。",
+            "Cannot create a login rule that preserves the launch method and conditions.",
+        ),
+        _ => tr(
+            loc,
+            "无法核对启动器或已有登录项，请刷新后重试。",
+            "Could not verify the launcher or login rule. Refresh and try again.",
+        ),
+    }
 }
 
 fn describe(card: &gtk4::Box, loc: UiLocale, text: &str) -> (gtk4::Label, gtk4::Label) {
@@ -54,6 +79,72 @@ fn rule_button(loc: UiLocale, caption: &gtk4::Label) -> gtk4::Button {
         caption.upcast_ref()
     ])]);
     button
+}
+
+/// The shared catalog omits desktop conditions and activation details.
+/// Inspect only the one launcher whose sheet is open, and require the same
+/// version on commit. Rebuilding this row invalidates the old label handles.
+fn prepare_creation(
+    controls: &Rc<Controls>,
+    app_title: &str,
+    state: &Rc<AutostartState>,
+    card: &gtk4::Box,
+    title: &gtk4::Label,
+    caption: &gtk4::Label,
+) {
+    use niridesk_sys::{SystemOpsError, autostart::AutostartCreation};
+    let loc = controls.loc;
+    caption.set_text(tr(loc, "正在核对启动器…", "Checking the launcher…"));
+    let (card, title, caption) = (card.downgrade(), title.downgrade(), caption.downgrade());
+    let state = state.clone();
+    let owner = controls.clone();
+    let app_title = app_title.to_owned();
+    let app = controls.app.clone();
+    controls.rt.spawn_on_main(
+        async move { tokio::task::spawn_blocking(move || AutostartCreation::inspect(&app)).await },
+        move |result| {
+            let (Some(card), Some(title), Some(caption)) =
+                (card.upgrade(), title.upgrade(), caption.upgrade())
+            else {
+                return;
+            };
+            if !owner.feedback.current() || !title.is_ancestor(&card) {
+                return;
+            }
+            let preview = match result {
+                Ok(Ok(preview)) => preview,
+                Ok(Err(SystemOpsError::Validation(reason))) => {
+                    caption.set_text(creation_blocked(&reason, loc));
+                    return;
+                }
+                _ => {
+                    caption.set_text(creation_blocked("", loc));
+                    return;
+                }
+            };
+            caption.set_text(if let Some(reason) = preview.restriction {
+                restriction_caption(reason, loc)
+            } else if preview.conditional {
+                tr(
+                    loc,
+                    "开启时保留启动器原有的条件",
+                    "Keeps the launcher's startup checks",
+                )
+            } else {
+                autostart_status_caption(None, loc)
+            });
+            LoginControl {
+                id: &owner.app.desktop_id,
+                title: &app_title,
+                entry: None,
+                app: Some(&owner.app),
+                creation: Some(preview),
+                from_list: false,
+                state: &state,
+            }
+            .append(&card, &title, &owner.rt, owner.feedback.clone(), loc);
+        },
+    );
 }
 
 pub(super) fn build_autostart_section(
@@ -115,12 +206,20 @@ pub(super) fn build_autostart_section(
                     }
                 });
                 card.append(&button);
+            } else if state.ready.get()
+                && !unsupported
+                && entry.is_none()
+                && !controls.rt.read_only_mode
+            {
+                prepare_creation(&controls, &app_title, &state, &card, &title, &caption);
             } else if state.ready.get() && !unsupported {
                 LoginControl {
                     id: &app.desktop_id,
                     title: &app_title,
                     entry: entry.as_ref(),
                     app: Some(app),
+                    creation: None,
+                    from_list: false,
                     state: &state,
                 }
                 .append(
@@ -180,6 +279,10 @@ mod tests {
                 for text in [
                     independent_rule(loc),
                     unsupported_launcher(loc),
+                    creation_blocked("autostart-terminal", loc),
+                    creation_blocked("autostart-bus", loc),
+                    creation_blocked("autostart-activation", loc),
+                    creation_blocked("", loc),
                     button.label().as_deref().unwrap(),
                 ] {
                     niridesk_design::validate_single_language_copy(loc, text).unwrap();

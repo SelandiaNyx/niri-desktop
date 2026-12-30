@@ -88,9 +88,14 @@ Shell 守护进程的独立集成测试用 `gtk4-broadwayd` 建立本地 Unix �
 
 ### 单应用控制
 
+- 单应用门户测试分别筛选 `flatpak_containers::flatpak::portal::` 与 `app_controls::portal::`。隔离图形会话核对中英文、初始未选择、切换清空、双入口忙态、只读项、取消与撤销到允许时再次确认。搜索分别覆盖 `audio-privacy-shield` 与 `pkg-browser`。
+- `private_portal_session` 只在无网络、无服务目录的临时总线上显式运行，使用独立的 `nd-portal-test.` 前缀运行目录及合成服务。检查未激活、版本降级、同一应用、唯一所有者、权限拒绝、审阅过期、最后一次读取时退出、写入后失联和无重试。
+- Arch、Zen 7.3.11 与 LTS 6.18.71 的隔离虚拟机不挂载宿主目录，不接网卡或实体设备。在内存盘中使用已核验发行版签名的 Flatpak 1.18.6 和 OSTree 2026.6 建立本地仓库。以普通用户访问 1.22.2 版桌面门户提供的 PermissionStore v2。每种内核分别验证个人与系统单独安装、未启动不唤醒、缺失记录只读、两个设备的双向更改和撤销、拒绝旧审阅与后加的同名桌面覆盖。再分别安装第二分支和同一提交的另一范围副本，均须拒绝。旁侧合成记录不变。样本不含可运行的应用，未测试实际门户授权或采集。
+
 - `cargo test -p niridesk-sys --offline --lib -- app_preferences apps_and_store::instances desktop_launch apps_and_store::tests::launch_spec flatpak_containers` 覆盖文件冲突、原始字节保留、假窗口与消息丢失、字面参数、核心裁剪和子进程回收。只对测试启动的进程执行调度操作。
 - `cargo test -p niridesk-studio --offline --lib -- app_controls applications gaming_affinity packages_security::installed_autostart` 检查异步读写时序、索引和分页、编辑器与自启状态。
-- `cargo test -p niridesk-sys --offline --lib -- autostart::desktop_entries:: desktop_scanner::current:: managed_file::tests::` 覆盖同名不同命令、子目录与链接优先级、字段码、同步后来源变化、撤销重新显露系统规则和旧记录限制。
+- `cargo test -p niridesk-sys -p niridesk-studio --offline --locked --lib -- removal::desktop::store:: app_store::manage:: packages_security::catalog_sync::` 检查包内入口、重名、遮蔽和旧请求。额外图形验证在无网络的用户与挂载命名空间中使用临时软件包数据库，只允许 `pacman -Qql --` 和 `pacman -Qqo --`。核对双语界面、建卡零查询、多入口明确选择、无入口仍保留卸载、切页与重新选择、文件及归属变化时拒绝打开。禁止启动应用或提权。
+- `cargo test -p niridesk-sys --offline --lib -- autostart::desktop_entries:: desktop_scanner::current:: managed_file::tests::` 覆盖同名不同命令、子目录与链接优先级、字段码、同步后来源变化、撤销重新显露系统规则和旧记录限制。另测启动器条件变化、终端与总线激活拒绝、独立登录项确认及参数隐私。用隔离的 `HOME`、XDG 目录和可执行样例检查 `systemd-xdg-autostart-generator` 输出。验证 `OnlyShowIn` 和 `NotShowIn` 对应的条件、`X-systemd-skip` 跳过、`TryExec` 依赖消失时不生成单元及撤销后文件消失。只读取生成文本，不启动服务。
 - 图形回归在隔离的 XDG、网络、挂载、PID 和总线中进行。构造多页测试入口及带匹配身份的测试窗口，从两页交叉保存和撤销，比较原始文件、窗口编号与各线程允许核心。外部修改后撤销须拒绝覆盖。分别检查 Esc、切换焦点、请求关闭、保留保存提示、冷启动和可选工具缺失。设置 `G_DEBUG=fatal-warnings`。
 
 ### 服务管理

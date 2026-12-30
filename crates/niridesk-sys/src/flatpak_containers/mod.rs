@@ -30,6 +30,7 @@ pub use containers::{
     parse_docker_ps_json_lines, parse_podman_ps_json, probe_container_inventory,
     probe_live_containers, read_container_logs, sanitize_container_logs,
 };
+pub use flatpak::portal;
 pub use flatpak::{
     FlatpakAction, FlatpakAppInfo, FlatpakAppsReport, FlatpakError, FlatpakOutcome,
     FlatpakPermission, FlatpakPermissions, FlatpakReview, FlatpakScope, apply_flatpak_action,

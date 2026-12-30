@@ -11,7 +11,7 @@ pub use crate::app_store_and_netsec::host_controls::{
     ALLOWED_CONTAINER_RUNTIME_UNITS, HostFirewallBackend,
 };
 pub use desktop_entries::{
-    AutostartEntry, AutostartRestriction, default_system_autostart_dir, default_user_autostart_dir,
+    AutostartCreation, AutostartEntry, AutostartRestriction, default_system_autostart_dir, default_user_autostart_dir,
     scan_autostart_entries, scan_autostart_entries_for_locale,
     scan_autostart_entries_for_locale_in, scan_autostart_entries_in, set_app_autostart,
     set_app_autostart_in, undo_app_autostart, undo_app_autostart_in, validate_desktop_id,

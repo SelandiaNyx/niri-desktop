@@ -31,7 +31,12 @@ pub(in crate::domains::packages_security::installed_autostart) fn populate_autos
     let entries = shared.autostart.entries.borrow();
     let desktop_apps = shared.library.apps.borrow();
 
-    let matched = filter_and_sort_autostart_entries(&entries, state.query);
+    let missing = shared.autostart.missing_target(&entries, state.query);
+    let matched = if missing {
+        Vec::new()
+    } else {
+        filter_and_sort_autostart_entries(&entries, state.query)
+    };
     let total = matched.len();
     let page = state.pager.window(total);
     let enabled_total = entries.iter().filter(|e| e.enabled).count();
@@ -49,11 +54,19 @@ pub(in crate::domains::packages_security::installed_autostart) fn populate_autos
     ));
 
     if matched.is_empty() {
-        let empty = gtk4::Label::new(Some(tr(
-            locale,
-            "未找到匹配的开机自启项目。",
-            "No matching autostart entries found.",
-        )));
+        let empty = gtk4::Label::new(Some(if missing {
+            tr(
+                locale,
+                "找不到原登录项，请刷新后重新选择。",
+                "The original login rule could not be found. Refresh and select it again.",
+            )
+        } else {
+            tr(
+                locale,
+                "未找到匹配的开机自启项目。",
+                "No matching autostart entries found.",
+            )
+        }));
         empty.add_css_class("nd-caption");
         empty.set_halign(gtk4::Align::Start);
         container.append(&empty);
@@ -99,9 +112,15 @@ pub(in crate::domains::packages_security::installed_autostart) fn populate_autos
         col.append(&sub_lbl);
         row.append(&col);
 
-        let warning = entry.restriction.map(|reason| restriction_caption(reason, locale)).or_else(|| {
-            entry.review.is_none().then(|| super::super::autostart_controls::unverified_text(locale))
-        });
+        let warning = entry
+            .restriction
+            .map(|reason| restriction_caption(reason, locale))
+            .or_else(|| {
+                entry
+                    .review
+                    .is_none()
+                    .then(|| super::super::autostart_controls::unverified_text(locale))
+            });
         let origin_badge = if let Some(warning) = warning {
             let b = gtk4::Label::new(Some(warning));
             b.add_css_class("nd-badge");
@@ -129,7 +148,11 @@ pub(in crate::domains::packages_security::installed_autostart) fn populate_autos
             id: &entry.desktop_id,
             title: &display_name,
             entry: Some(entry),
-            app: None,
+            // A launcher's command may change while this list stays open.
+            // Revalidate matches in the worker just as the app sheet does.
+            app: desktop_apps.iter().find(|app| entry.matches_launcher(app)),
+            creation: None,
+            from_list: true,
             state: &shared.autostart,
         }
         .append(&row, &title_lbl, rt, coord.feedback(), locale);

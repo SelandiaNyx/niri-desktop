@@ -109,6 +109,22 @@ use crate::state::{ShellModel, UiEvent};
     }
 
     #[test]
+    fn portal_and_app_privacy_find_the_existing_studio_destinations() {
+        use crate::surfaces::omniray::query_engine::{OmniItem, query_command_palette_only};
+        for (query, id) in [
+            ("应用门户权限", "audio-privacy-shield"),
+            ("portal permissions", "audio-privacy-shield"),
+            ("单应用隐私", "pkg-browser"),
+            ("app privacy", "pkg-browser"),
+        ] {
+            let hits = query_command_palette_only(query);
+            assert!(hits.iter().any(|item| matches!(
+                item, OmniItem::StudioSetting(setting) if setting.card_id == id
+            )), "{query}");
+        }
+    }
+
+    #[test]
     fn omniray_catalog_registers_home_modes_parity_entry() {
         let entry = STUDIO_SETTINGS
             .iter()

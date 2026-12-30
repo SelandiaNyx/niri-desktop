@@ -83,7 +83,7 @@ pub(super) const CARDS: &[StaticCardSpec] = &[
         en: "Installed Applications & Packages Browser",
         sub_zh: "搜索应用与软件包，启动应用或在卸载前检查依赖和版本",
         sub_en: "Find apps and packages, launch apps, or check versions and dependencies before removal",
-        kw: "apps software applications packages icon icons launch uninstall removal preview explicit foreign aur orphans 软件 应用 图标 软件包 卸载 预览 依赖 启动 显式 列表",
+        kw: "apps software applications packages icon icons launch uninstall removal preview explicit foreign aur orphans app privacy 软件 应用 图标 软件包 卸载 预览 依赖 启动 显式 列表 单应用隐私",
     },
     StaticCardSpec {
         tab: StudioTab::PackagesSecurity,

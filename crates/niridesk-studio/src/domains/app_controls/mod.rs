@@ -12,6 +12,7 @@ mod help;
 mod history;
 pub(crate) use help::Caption;
 pub(crate) mod pagination;
+pub(in crate::domains) mod portal;
 mod routing;
 mod search;
 mod windows;

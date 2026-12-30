@@ -143,11 +143,22 @@ impl Cli {
         }
         Ok(cmd)
     }
-}
 
-impl Transport for Cli {
-    async fn query(&self, args: Vec<String>) -> Result<String, Error> {
-        let mut cmd = self.command("flatpak", false)?;
+    // The portal inspector only needs local installation metadata. Supplying an
+    // explicit unreachable socket also prevents libdbus from autolaunching a
+    // session bus or a system helper if their addresses are absent.
+    pub(super) async fn local_query(&self, args: Vec<String>) -> Result<String, Error> {
+        let mut cmd = sanitized_system_command("flatpak", SessionEnvScope::Minimal)
+            .map_err(|_| Error::Missing)?;
+        for (name, path) in &self.roots {
+            cmd.env(name, path);
+        }
+        cmd.env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/dev/null")
+            .env("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/dev/null");
+        Self::probe(cmd, args).await
+    }
+
+    async fn probe(mut cmd: tokio::process::Command, args: Vec<String>) -> Result<String, Error> {
         cmd.args(args);
         let out = run_command_output_bounded_async(
             cmd,
@@ -165,6 +176,12 @@ impl Transport for Cli {
             return Err(Error::Unsupported);
         }
         String::from_utf8(out.stdout).map_err(|_| Error::Unsupported)
+    }
+}
+
+impl Transport for Cli {
+    async fn query(&self, args: Vec<String>) -> Result<String, Error> {
+        Self::probe(self.command("flatpak", false)?, args).await
     }
 
     async fn mutate(&self, mut args: Vec<String>, system: bool) -> Result<(), Error> {

@@ -4,6 +4,9 @@
 //! The preview tracks sibling launchers so removing a suite is explicit to the user.
 
 mod services;
+mod store;
+
+pub use store::PackageLaunchers;
 
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
@@ -115,11 +118,22 @@ impl DesktopPackage {
         &self.name
     }
 
-    /// Both removal and the app-specific service view require the full manifest.
-    /// The caller separately checks the selected launcher remains in the list.
+    /// Removal and service actions must prove their selected desktop file
+    /// remains in a nonempty manifest.
     async fn file_list(&self, executable: &Path) -> Result<Vec<u8>, PackageError> {
+        let files = Self::query_file_list(&self.name, executable).await?;
+        if files.is_empty() {
+            return Err(PackageError::Blocked);
+        }
+        Ok(files)
+    }
+
+    // The store starts with a package name. An installed metapackage can
+    // legitimately have no files, but a truncated response is never a list.
+    async fn query_file_list(name: &str, executable: &Path) -> Result<Vec<u8>, PackageError> {
+        validate_arch_package_name(name).map_err(|_| PackageError::Invalid)?;
         let mut cmd = probe_command(executable);
-        cmd.args(["-Qql", "--", &self.name]);
+        cmd.args(["-Qql", "--", name]);
         let out = polkit::run_command_output_bounded_async(
             cmd,
             PREVIEW_TIMEOUT,
@@ -130,7 +144,9 @@ impl DesktopPackage {
         if !out.status.success() {
             return Err(PackageError::Changed);
         }
-        if out.stdout.len() >= MAX_PACKAGE_FILES || !out.stdout.ends_with(b"\n") {
+        if out.stdout.len() >= MAX_PACKAGE_FILES
+            || !out.stdout.is_empty() && !out.stdout.ends_with(b"\n")
+        {
             return Err(PackageError::Blocked);
         }
         Ok(out.stdout)

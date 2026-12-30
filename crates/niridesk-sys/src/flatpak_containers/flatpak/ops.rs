@@ -16,7 +16,7 @@ use super::{
     FlatpakScope as Scope, build_flatpak_launch_spec, keyfile,
 };
 
-const LIST: &str = "--columns=application,name,version,branch,origin,installation,size,arch,active";
+pub(super) const LIST: &str = "--columns=application,name,version,branch,origin,installation,size,arch,active";
 const PS: &str = "--columns=instance,application,arch,branch,commit";
 
 /// Immutable evidence from fresh, scoped probes. Never log the private file

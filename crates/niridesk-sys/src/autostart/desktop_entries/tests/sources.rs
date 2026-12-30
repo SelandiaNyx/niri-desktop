@@ -362,3 +362,154 @@ fn changing_the_backups_after_sync_keeps_the_external_journal_and_returns_a_warn
     assert_eq!(fs::read_to_string(f.record()).unwrap(), "external");
     assert!(!f.entry().can_undo);
 }
+
+#[test]
+fn new_rule_retains_main_activation_checks_without_importing_actions() {
+    use super::super::evidence::confirm_launcher;
+    let f = Files::new();
+    let user = f.user.join(ID);
+    let dirs = std::slice::from_ref(&f._tmp.root);
+    for checks in [
+        "OnlyShowIn=niri;GNOME;\nTryExec=/proc/self/exe\n",
+        "NotShowIn=KDE;\nX-systemd-skip=true\n",
+        "AutostartCondition=if-exists settings\nX-KDE-autostart-condition=app:group:key:true\nX-GNOME-Autostart-Phase=Applications\n",
+    ] {
+        let raw =
+            format!("{APP}{checks}X-Unrelated=outside\n[Desktop Action Demo]\nExec=alternate\n");
+        fs::write(&f.app.desktop_path, &raw).unwrap();
+        let preview = confirm_launcher(ID, &user, &f.app, dirs)
+            .unwrap()
+            .preview()
+            .unwrap();
+        assert!(preview.conditional);
+        let mut target = f.target(None, true);
+        target.expected = Expected::Creation(&preview);
+        let published = target.set(true).unwrap();
+        let entry = f.entry();
+        assert!(published.confirms(std::slice::from_ref(&entry)));
+        let written = fs::read_to_string(&user).unwrap();
+        assert!(written.contains(checks));
+        assert!(!written.contains("X-Unrelated"));
+        assert!(!written.contains("alternate"));
+        assert_eq!(entry.restriction, preview.restriction);
+        assert_eq!(entry.program_name(), Some("demo"));
+        assert!(!entry.uses_system_command());
+        assert!(f.target(Some(&entry), true).undo().unwrap().confirms(&[]));
+        assert_eq!(fs::read_to_string(&f.app.desktop_path).unwrap(), raw);
+        assert!(!user.exists());
+    }
+}
+
+#[test]
+fn no_fallback_activation_or_lost_unknown_or_ambiguous_conditions() {
+    let f = Files::new();
+    for condition in [
+        "DBusActivatable=true",
+        "X-GNOME-Autostart-enabled=false",
+        "X-Desktop-Autostart-Check=custom",
+        "AutostartCondition=if-exists test\\",
+        "OnlyShowIn=GNOME;\nNotShowIn=niri;",
+        "OnlyShowIn=GNOME;;niri;",
+        "TryExec=../helper",
+        "TryExec=",
+        "X-systemd-skip=unknown",
+        "Hidden=true",
+    ] {
+        fs::write(&f.app.desktop_path, format!("{APP}{condition}\n")).unwrap();
+        assert!(f.target(None, true).set(true).is_err(), "{condition}");
+        assert!(!f.user.join(ID).exists());
+        assert!(!f.record().exists());
+    }
+    let mut f = Files::new();
+    let raw = format!("{APP}Terminal=true\n");
+    fs::write(&f.app.desktop_path, &raw).unwrap();
+    f.app = crate::apps_and_store::parse_desktop_entry_str(ID, &f.app.desktop_path, &raw).unwrap();
+    assert!(f.target(None, true).set(true).is_err());
+    assert!(!f.user.join(ID).exists());
+}
+
+#[test]
+fn creation_rechecks_conditions_that_the_app_catalog_does_not_capture() {
+    use super::super::evidence::confirm_launcher;
+    let f = Files::new();
+    let user = f.user.join(ID);
+    let raw = format!("{APP}OnlyShowIn=niri;\n");
+    let changed = format!("{APP}OnlyShowIn=niri;GNOME;\n");
+    let roots = std::slice::from_ref(&f._tmp.root);
+    for race in [false, true] {
+        fs::write(&f.app.desktop_path, &raw).unwrap();
+        let preview = confirm_launcher(ID, &user, &f.app, roots)
+            .unwrap()
+            .preview()
+            .unwrap();
+        let mut target = f.target(None, true);
+        target.expected = Expected::Creation(&preview);
+        if race {
+            assert!(
+                target
+                    .apply(Some(true), || fs::write(&f.app.desktop_path, &changed)
+                        .unwrap())
+                    .is_err()
+            );
+        } else {
+            fs::write(&f.app.desktop_path, &changed).unwrap();
+            assert_eq!(
+                crate::apps_and_store::parse_desktop_entry_str(ID, &f.app.desktop_path, &changed)
+                    .as_ref(),
+                Some(&f.app)
+            );
+            assert!(target.set(true).is_err());
+        }
+        assert!(!user.exists());
+        assert!(!f.record().exists());
+    }
+}
+
+#[test]
+fn disabled_mask_and_same_name_override_refer_to_different_programs() {
+    let f = Files::new();
+    let vendor = f.system[0].join(ID);
+    fs::write(&vendor, APP).unwrap();
+    let file = f.user.join(ID);
+    fs::write(&file, "[Desktop Entry]\nHidden=true\n").unwrap();
+    let masked = f.entry();
+    assert!(masked.uses_system_command());
+    assert_eq!(masked.program_name(), Some("demo"));
+    let custom = format!("{OTHER}Hidden=true\n# handwritten\n");
+    fs::write(&file, &custom).unwrap();
+    let personal = f.entry();
+    assert!(!personal.uses_system_command());
+    assert_eq!(personal.program_name(), Some("other"));
+    assert!(f.target(Some(&masked), false).set(true).is_err());
+    assert_eq!(fs::read_to_string(file).unwrap(), custom);
+    assert_eq!(fs::read_to_string(vendor).unwrap(), APP);
+}
+
+#[test]
+fn unknown_desktops_and_ambiguous_user_filters_do_not_claim_exclusion() {
+    use super::super::{
+        AutostartRestriction::{Conditional, OtherDesktop},
+        conditions,
+    };
+    let mut fields = std::collections::HashMap::from([
+        ("Type".into(), "Application".into()),
+        ("OnlyShowIn".into(), "niri;".into()),
+    ]);
+    assert_eq!(
+        conditions::login_restriction(&fields, ""),
+        Some(Conditional)
+    );
+    assert_eq!(
+        conditions::login_restriction(&fields, "Niri"),
+        Some(OtherDesktop)
+    );
+    assert_eq!(conditions::login_restriction(&fields, "GNOME:niri"), None);
+    fields.insert("NotShowIn".into(), "GNOME;".into());
+    for desktops in ["niri:GNOME", "GNOME:niri"] {
+        assert_eq!(
+            conditions::login_restriction(&fields, desktops),
+            Some(Conditional)
+        );
+    }
+    assert!(conditions::copy_checks(&fields).is_err());
+}
