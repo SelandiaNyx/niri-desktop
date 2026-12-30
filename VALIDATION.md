@@ -96,6 +96,7 @@ Shell 守护进程的独立集成测试用 `gtk4-broadwayd` 建立本地 Unix �
 ### 私有工作目录
 
 - 用独立 0700 的运行目录复验 `cargo test --locked --offline -p niridesk-fs -p niridesk-capture --lib`。预置同名旧文件、目录及软链接，核对原件身份、内容和权限，正常退出后不留下本次测试目录。
+- 在无显示、无账号记录的隔离环境运行 `niridesk-capture --self-test --json`。普通用户和用户命名空间内的 root 均应在有安全运行目录或缓存时通过。两种路径都不可用时应明确拒绝写入，公共临时区保持空白。用 `cargo test --locked --offline -p niridesk-capture --lib recorder::encoder::synthetic::` 检查短片截断、伪造输出、无输入读取者及延迟退出的辅助进程。已安装 FFmpeg 时另核对真实两帧编码结果，缺失时明确跳过编码。
 - 对工作区测试使用同样的目录隔离。核验 `cargo test --offline --locked -p niridesk-ctl -- doctor::collect::system_probes::tests::` 实际执行三项。先在一次性目录模拟旧的同号进程遗留文件，退出后核对文件内容、索引节点号和修改时间。
 - `cargo test --locked --offline -p niridesk-sys --lib niri::tests::query_contract::` 默认只连测试自建套接字。要复验真实协议，仅在隔离总线与独立运行目录中的嵌套 Niri 子进程里，核实目标属于该会话，再运行 `NIRIDESK_TEST_NIRI_SOCKET="$NIRI_SOCKET" cargo test --locked --offline -p niridesk-sys --lib -- --ignored --exact niri::tests::query_contract::queries_nested_niri_readonly`。应有一项通过，目标缺失或失效时必须失败。
 

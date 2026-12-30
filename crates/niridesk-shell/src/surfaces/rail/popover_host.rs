@@ -34,26 +34,47 @@ pub(in crate::surfaces) fn set_accessible_tooltip(widget: &impl IsA<gtk4::Widget
 pub(in crate::surfaces) type ActiveRailPopoverSlot =
     Rc<RefCell<Option<(gtk4::Popover, gtk4::ApplicationWindow)>>>;
 
+/// GTK can emit `closed` synchronously inside `popdown`. A RefMut in
+/// an `if let` scrutinee would survive through the callback, which reads
+/// this same slot. Take ownership before calling any window code.
+fn dismiss_previous<T>(slot: &RefCell<Option<T>>, dismiss: impl FnOnce(T)) {
+    if let Some(previous) = slot.take() {
+        dismiss(previous);
+    }
+}
+
+fn set_menu_keyboard_mode(window: &gtk4::ApplicationWindow, mode: KeyboardMode) {
+    // A compositor may offer layer shell even when this window has no
+    // layer role. Querying the mode on a regular GtkWindow is invalid.
+    if crate::wayland_bridge::layer_shell_supported()
+        && window.is_layer_window()
+        && window.keyboard_mode() != mode
+    {
+        window.set_keyboard_mode(mode);
+    }
+}
+
 /// Dismiss and unparent any active `Spatial Rail` popover before presenting a replacement, always
 /// restoring `KeyboardMode::None` on the previous owning island window.
 pub(in crate::surfaces) fn retire_existing_popover(slot: &ActiveRailPopoverSlot) {
-    if let Some((old, old_win)) = slot.borrow_mut().take() {
-        if crate::wayland_bridge::layer_shell_supported() && old_win.keyboard_mode() != KeyboardMode::None {
-            old_win.set_keyboard_mode(KeyboardMode::None);
-        }
+    dismiss_previous(slot, |(old, old_win)| {
+        set_menu_keyboard_mode(&old_win, KeyboardMode::None);
         old.popdown();
-        // Defer `unparent()` out of synchronous hide/crossing dispatch to prevent GTK4
-        // `GDK_IS_SURFACE` assertions on closing layer-shell popovers (GTK issue #5844).
-        let old_weak = old.downgrade();
-        glib::idle_add_local_once(move || {
-            if let Some(old) = old_weak.upgrade()
-                && old.parent().is_some()
-                && !old.is_visible()
-            {
-                old.unparent();
-            }
-        });
-    }
+        defer_unparent(&old);
+    });
+}
+
+fn defer_unparent(popover: &gtk4::Popover) {
+    // Stay outside synchronous hide/crossing dispatch (GTK issue #5844).
+    let weak = popover.downgrade();
+    glib::idle_add_local_once(move || {
+        if let Some(pop) = weak.upgrade()
+            && pop.parent().is_some()
+            && !pop.is_visible()
+        {
+            pop.unparent();
+        }
+    });
 }
 
 /// Parent `popover` onto `anchor_widget`, temporarily raise Layer-Shell `KeyboardMode::OnDemand`
@@ -66,36 +87,34 @@ pub(in crate::surfaces) fn present_rail_popover(
 ) {
     popover.set_parent(anchor_widget);
     let slot_weak = Rc::downgrade(slot);
-    let win_weak = rail_window.downgrade();
     popover.connect_closed(move |pop| {
         if let Some(slot_cleanup) = slot_weak.upgrade() {
-            let matches_self = slot_cleanup
-                .borrow()
-                .as_ref()
-                .is_some_and(|(cur, _)| cur == pop);
-            if matches_self {
-                let _prev = slot_cleanup.borrow_mut().take();
-                if crate::wayland_bridge::layer_shell_supported()
-                    && let Some(win) = win_weak.upgrade()
-                    && win.keyboard_mode() != KeyboardMode::None
-                {
-                    win.set_keyboard_mode(KeyboardMode::None);
-                }
-            }
+            // An explicit retirement already took the old menu and owns
+            // its cleanup. A late close must not reset a successor's mode.
+            let previous = slot_cleanup
+                .borrow_mut()
+                .take_if(|(current, _)| current == pop);
+            let Some((_, window)) = previous else {
+                return;
+            };
+            set_menu_keyboard_mode(&window, KeyboardMode::None);
         }
-        let pop_weak = pop.downgrade();
-        glib::idle_add_local_once(move || {
-            if let Some(pop) = pop_weak.upgrade()
-                && pop.parent().is_some()
-                && !pop.is_visible()
-            {
-                pop.unparent();
-            }
-        });
+        defer_unparent(pop);
     });
     *slot.borrow_mut() = Some((popover.clone(), rail_window.clone()));
-    if crate::wayland_bridge::layer_shell_supported() && rail_window.keyboard_mode() != KeyboardMode::OnDemand {
-        rail_window.set_keyboard_mode(KeyboardMode::OnDemand);
-    }
+    set_menu_keyboard_mode(rail_window, KeyboardMode::OnDemand);
     popover.popup();
+}
+
+#[cfg(test)]
+#[test]
+fn synchronous_closed_can_inspect_the_slot_and_open_a_successor() {
+    let slot = RefCell::new(Some(1));
+    dismiss_previous(&slot, |old| {
+        assert_eq!(old, 1);
+        assert!(slot.borrow().is_none());
+        dismiss_previous(&slot, |_| panic!("duplicate dismissal"));
+        slot.replace(Some(2));
+    });
+    assert_eq!(slot.take(), Some(2));
 }

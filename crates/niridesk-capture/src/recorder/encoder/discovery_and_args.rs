@@ -5,17 +5,12 @@
 //! - Encoder selection ensuring NVENC is chosen ONLY when the active driver is `nvidia` (non-NVIDIA
 //!   and headless hosts cleanly fall back to `SoftwareX264` instead of failing on `libnvidia-encode`).
 //! - Option-injection-safe `ffmpeg` argv generation guarding leading-`-` paths and audio sources.
-//! - Headless synthetic 2-frame MP4 self-test.
 //!
 //! What this file does NOT own: pipe draining or process waiting (`process_utils.rs`).
 
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
-use std::os::unix::process::CommandExt;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_SYSFS_ATTR_BYTES: usize = 4 * 1024;
 const MAX_UEVENT_BYTES: usize = 64 * 1024;
@@ -36,12 +31,7 @@ fn read_string_bounded(path: &Path, max_bytes: usize) -> io::Result<String> {
     String::from_utf8(buf).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
-use super::process_utils::{
-    MAX_FFMPEG_STDERR_BYTES, SANITIZED_PATH, drain_stream_tail_bounded, resolve_bin_in_abs_path,
-    wait_child_bounded,
-};
 use super::{EncoderSelection, FfmpegRecordSpec, HardwareEncoderBackend, RecordCodecArg};
-use crate::error::CaptureError;
 
 /// Dynamically discover the primary DRM render node (`/dev/dri/renderD*`) and its kernel driver.
 pub fn discover_primary_render_node() -> Option<(PathBuf, Option<String>)> {
@@ -153,9 +143,7 @@ pub fn select_encoder_backend(
     let driver_norm = driver.map(|s| s.trim().to_ascii_lowercase());
     let prefers_nvenc = matches!(driver_norm.as_deref(), Some("nvidia"));
 
-    if prefers_nvenc
-        && let Some(enc) = pick_nvenc_encoder(ffmpeg_encoders_out, codec)
-    {
+    if prefers_nvenc && let Some(enc) = pick_nvenc_encoder(ffmpeg_encoders_out, codec) {
         return EncoderSelection {
             backend: HardwareEncoderBackend::Nvenc,
             ffmpeg_encoder: enc.to_string(),
@@ -353,96 +341,6 @@ pub fn build_ffmpeg_record_args(spec: &FfmpegRecordSpec) -> Vec<String> {
         safe_ffmpeg_output_arg(&spec.output_path),
     ]);
     args
-}
-
-/// Encode a tiny 2-frame synthetic `64x64` `bgr0` clip to verify the local `ffmpeg` pipeline
-/// end-to-end without requiring Wayland or GPU hardware access.
-pub fn verify_synthetic_encode_mp4() -> Result<u64, CaptureError> {
-    struct TempFileGuard(PathBuf);
-    impl Drop for TempFileGuard {
-        fn drop(&mut self) {
-            let _ = fs::remove_file(&self.0);
-        }
-    }
-
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let base_dir = crate::output::private_runtime_or_temp_dir("capture-rec-selftest")?;
-    let out_guard = TempFileGuard(base_dir.join(format!(
-        "niridesk-capture-rec-selftest-{}-{nonce}.mp4",
-        std::process::id()
-    )));
-    let out_path = out_guard.0.clone();
-
-    let spec = FfmpegRecordSpec {
-        width: 64,
-        height: 64,
-        fps: 30,
-        output_path: out_path.clone(),
-        selection: EncoderSelection {
-            backend: HardwareEncoderBackend::SoftwareX264,
-            ffmpeg_encoder: "libx264".to_string(),
-            render_node: None,
-            driver: None,
-            requested_codec: RecordCodecArg::H264,
-        },
-        include_desktop_audio: false,
-        include_microphone: false,
-        desktop_audio_source: String::new(),
-        microphone_source: String::new(),
-    };
-    let args = build_ffmpeg_record_args(&spec);
-    let ffmpeg_bin = resolve_bin_in_abs_path("ffmpeg").ok_or_else(|| {
-        CaptureError::CommandFailed("ffmpeg spawn failed: ffmpeg not found in PATH".into())
-    })?;
-    let mut child = Command::new(&ffmpeg_bin)
-        .args(&args)
-        .env_clear()
-        .env("PATH", SANITIZED_PATH)
-        .env("LC_ALL", "C")
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .map_err(|e| CaptureError::CommandFailed(format!("ffmpeg spawn failed: {e}")))?;
-
-    // Drain stderr concurrently BEFORE writing frames so `ffmpeg` never blocks on a full pipe.
-    let stderr_handle = child.stderr.take().and_then(|stderr| {
-        thread::Builder::new()
-            .name("niridesk-capture-ffmpeg-selftest-err".to_string())
-            .spawn(move || drain_stream_tail_bounded(stderr, MAX_FFMPEG_STDERR_BYTES))
-            .ok()
-    });
-
-    let frame = vec![0x66_u8; 64 * 64 * 4];
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&frame);
-        let _ = stdin.write_all(&frame);
-    }
-    let status_res = wait_child_bounded(
-        &mut child,
-        Duration::from_secs(10),
-        "ffmpeg synthetic encode",
-    );
-    let stderr = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let status = status_res?;
-    if !status.success() {
-        return Err(CaptureError::CommandFailed(
-            String::from_utf8_lossy(&stderr).trim().to_string(),
-        ));
-    }
-    let bytes = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
-    if bytes == 0 {
-        return Err(CaptureError::CommandFailed(
-            "synthetic MP4 output was empty".into(),
-        ));
-    }
-    Ok(bytes)
 }
 
 #[cfg(test)]

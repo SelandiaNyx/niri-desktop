@@ -106,6 +106,7 @@ pub(super) fn wire_popover_actions(ctx: PopoverActionsCtx<'_>) {
         pop_msg_lbl: ctx.pop_msg_lbl.downgrade(),
         root_w: ctx.root.downgrade(),
         dirty_flag: Rc::clone(ctx.dirty_flag),
+        refresh: ctx.refresh_slot.clone(),
         // The refresh button owns the loader, which in turn updates pause
         // and priority buttons. Their actions must not retain the loader.
         reload_detail: Rc::downgrade(ctx.reload_detail),
@@ -125,13 +126,7 @@ pub(super) fn wire_popover_actions(ctx: PopoverActionsCtx<'_>) {
     );
     priority::wire_priority_actions(&env, &ctx, &safe_name);
     signals::wire_state_actions(&env, ctx.pause_btn, ctx.resume_btn, &safe_name);
-    signals::wire_force_kill_action(
-        &env,
-        ctx.popover,
-        ctx.force_kill_btn,
-        ctx.refresh_slot,
-        &safe_name,
-    );
+    signals::wire_force_kill_action(&env, ctx.popover, ctx.force_kill_btn, &safe_name);
 
     // Clear strong button registries on popover destroy so Task Manager refreshes never leak.
     {

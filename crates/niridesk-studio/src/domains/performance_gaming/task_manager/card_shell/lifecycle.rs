@@ -141,6 +141,7 @@ pub(super) fn build_render_and_refresh(
         let coord_c = coord.clone();
         let session = Rc::clone(&state.session);
         let render_weak = state.render_procs_weak.clone();
+        let readback = state.refresh_procs_weak.clone();
         let in_flight = Rc::clone(&state.refresh_in_flight);
         let refresh_gen = Rc::clone(&state.refresh_gen);
         let pop_cnt = Rc::clone(&state.active_popovers);
@@ -159,6 +160,10 @@ pub(super) fn build_render_and_refresh(
                 return;
             }
             let Some(req_gen) = begin_refresh_ticket(&in_flight, &refresh_gen) else {
+                // The live timer already skips busy reads. A direct
+                // request here can follow an action whose result an older
+                // snapshot could not possibly have observed.
+                session.request_readback();
                 return;
             };
             if let Some(btn) = btn_w.upgrade() {
@@ -171,6 +176,7 @@ pub(super) fn build_render_and_refresh(
             let catalog = Arc::clone(&rt.applications.index.borrow());
             let session_done = Rc::clone(&session);
             let render_done = render_weak.clone();
+            let readback = readback.clone();
             let flight_done = Rc::clone(&in_flight);
             let gen_done = Rc::clone(&refresh_gen);
             let pop_done = Rc::clone(&pop_cnt);
@@ -189,6 +195,10 @@ pub(super) fn build_render_and_refresh(
                 flight_done.set(false);
                 if let Some(btn) = btn_fin.upgrade() {
                     btn.set_sensitive(true);
+                }
+                if session_done.take_readback() {
+                    invoke_weak_slot(&readback);
+                    return;
                 }
                 match res {
                     Ok(sample) => session_done.apply(sample),

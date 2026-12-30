@@ -29,6 +29,7 @@ pub(super) struct TaskSession {
     // The worker gets only a weak reference. Tombstone the previous request
     // before another map so a rapid hide/show cannot resume an old scan.
     permit: RefCell<Option<Arc<()>>>,
+    read_again: Cell<bool>,
 }
 
 impl TaskSession {
@@ -48,8 +49,22 @@ impl TaskSession {
         self.permit.take();
     }
 
+    /// A process action may finish while the previous scan still owns
+    /// the sampler. Revoke that old scan and coalesce readbacks. The
+    /// completion will start just one fresh CPU baseline and sample,
+    /// without publishing stale rows or retrying the action itself.
+    pub(super) fn request_readback(&self) {
+        self.permit.take();
+        self.read_again.set(true);
+    }
+
+    pub(super) fn take_readback(&self) -> bool {
+        self.read_again.replace(false)
+    }
+
     pub(super) fn hide(&self) {
         self.mapped.set(false);
+        self.read_again.set(false);
         self.permit.take();
         self.sampler.take();
         self.snapshot.take();
@@ -90,6 +105,9 @@ impl Request {
             let seed = tokio::task::spawn_blocking(ProcessSampler::new)
                 .await
                 .map_err(|_| unavailable())?;
+            if active.strong_count() == 0 {
+                return Err(unavailable());
+            }
             // The sampler needs two stat observations at least 20 ms apart.
             // Waiting asynchronously avoids a misleading first frame of zeros
             // and avoids opening cmdline/smaps twice just to seed CPU usage.

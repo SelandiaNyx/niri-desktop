@@ -6,7 +6,8 @@
 //!   and localized confirmation/result copy formatters.
 //! - **Does NOT own**: Signal, priority, or affinity syscalls or GTK widget construction.
 //! - **Safety**: Pure sanitization helpers (zero `unsafe`, zero panicking paths); popover label
-//!   updates and detail reloads are strictly gated on `root_w.upgrade()`.
+//!   updates and detail reloads require a mapped root. A late completion
+//!   asks the task card for one read, never for another mutation.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -16,7 +17,10 @@ use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 
-use super::super::{action::Action, popover_inspect::format_nice_value};
+use super::super::{
+    ProcRefreshWeakSlot, action::Action, card_shell::invoke_weak_slot,
+    popover_inspect::format_nice_value,
+};
 use crate::domains::DomainCoordinator;
 use crate::runtime::StudioRuntime;
 
@@ -36,6 +40,7 @@ pub(super) struct ActionEnv {
     pub(super) pop_msg_lbl: WeakRef<gtk4::Label>,
     pub(super) root_w: WeakRef<gtk4::Box>,
     pub(super) dirty_flag: Rc<Cell<bool>>,
+    pub(super) refresh: ProcRefreshWeakSlot,
     pub(super) reload_detail: std::rc::Weak<dyn Fn()>,
     pub(super) op_busy: Rc<Cell<bool>>,
     pub(super) set_controls_sensitive: Rc<dyn Fn(bool)>,
@@ -62,25 +67,27 @@ impl ActionEnv {
         }))
     }
 
-    /// Publish feedback to the main status bar and toast, and mirror it into the popover message
-    /// label if the popover root is still alive. Optionally triggers a detail reload.
-    /// Returns `true` when the popover root was still alive.
-    pub(super) fn publish_feedback(&self, msg: &str, reload_if_alive: bool) -> bool {
+    /// A closed popover can still have a live weak reference, but its
+    /// last unmap already consumed the dirty flag. Route late results to
+    /// the card, which independently checks generation and visibility.
+    pub(super) fn publish_feedback(&self, msg: &str, readback: bool) {
         if let Some(lbl) = self.status_lbl.upgrade() {
             lbl.set_text(msg);
         }
         self.coord.toast(msg);
-        if self.root_w.upgrade().is_some() {
+        if self.root_w.upgrade().is_some_and(|root| root.is_mapped()) {
+            if readback {
+                self.dirty_flag.set(true);
+            }
             if let Some(pop_lbl) = self.pop_msg_lbl.upgrade() {
                 pop_lbl.set_text(msg);
                 pop_lbl.set_visible(true);
             }
-            if reload_if_alive && let Some(reload) = self.reload_detail.upgrade() {
+            if readback && let Some(reload) = self.reload_detail.upgrade() {
                 reload();
             }
-            true
-        } else {
-            false
+        } else if readback {
+            invoke_weak_slot(&self.refresh);
         }
     }
 }

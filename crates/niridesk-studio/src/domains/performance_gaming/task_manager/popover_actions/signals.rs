@@ -6,7 +6,7 @@ use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_sys::UserSignal;
 
-use super::super::{ProcRefreshWeakSlot, action::Action};
+use super::super::action::Action;
 use super::feedback::{
     ActionEnv, format_kill_confirm_heading, format_kill_err_msg, format_kill_ok_msg,
     format_pause_confirm_heading, format_state_err_msg, format_state_ok_msg,
@@ -31,7 +31,6 @@ fn set_state(env: &ActionEnv, action: Action, suspend: bool) {
         move |result| {
             drop(action);
             // An exited or replaced process also invalidates the current view.
-            complete.dirty_flag.set(true);
             let message = match result {
                 Ok(()) => format_state_ok_msg(loc, target.pid(), suspend),
                 Err(error) => format_state_err_msg(loc, &error),
@@ -75,19 +74,16 @@ pub(super) fn wire_force_kill_action(
     env: &ActionEnv,
     popover: &gtk4::Popover,
     force_kill_btn: &gtk4::Button,
-    refresh_slot: &ProcRefreshWeakSlot,
     disp_name: &str,
 ) {
     let (target, loc) = (env.target, env.loc);
     let popover = popover.downgrade();
     let env = env.clone();
-    let slot = refresh_slot.clone();
     let name = disp_name.to_owned();
     force_kill_btn.connect_clicked(move |_| {
         let Some(action) = env.begin() else { return };
         let popover = popover.clone();
         let request = env.clone();
-        let slot = slot.clone();
         let Some(root) = env.root_w.upgrade() else {
             return;
         };
@@ -111,10 +107,7 @@ pub(super) fn wire_force_kill_action(
                             Ok(()) => format_kill_ok_msg(loc, target.pid()),
                             Err(error) => format_kill_err_msg(loc, &error),
                         };
-                        complete.publish_feedback(&message, false);
-                        if let Some(callback) = slot.upgrade().and_then(|s| s.borrow().clone()) {
-                            callback();
-                        }
+                        complete.publish_feedback(&message, true);
                     },
                 );
                 // Close only after dispatch. A rejected or cancelled review

@@ -15,10 +15,7 @@ use std::{
     time::Duration,
 };
 
-use super::super::{
-    ProcRefreshWeakSlot,
-    action::{Action, inline::Dismiss},
-};
+use super::super::action::{Action, inline::Dismiss};
 use super::{
     PopoverActionsCtx,
     feedback::{
@@ -30,7 +27,6 @@ use crate::domains::process_actions::priority_issue;
 
 struct Controller {
     env: ActionEnv,
-    refresh: ProcRefreshWeakSlot,
     serial: Cell<u64>,
     name: String,
     pending: RefCell<Option<Dismiss>>,
@@ -220,24 +216,13 @@ impl Controller {
                 true,
             ),
         };
-        if refresh {
-            self.env.dirty_flag.set(true);
-        }
-        let visible = self.env.publish_feedback(&message, refresh);
-        if refresh
-            && (!visible || !self.active())
-            && let Some(slot) = self.refresh.upgrade()
-            && let Some(run) = slot.borrow().clone()
-        {
-            run();
-        }
+        self.env.publish_feedback(&message, refresh);
     }
 }
 
 pub(super) fn wire_priority_actions(env: &ActionEnv, ctx: &PopoverActionsCtx<'_>, name: &str) {
     let controller = Rc::new(Controller {
         env: env.clone(),
-        refresh: ctx.refresh_slot.clone(),
         name: name.to_owned(),
         serial: Cell::new(0),
         pending: RefCell::default(),

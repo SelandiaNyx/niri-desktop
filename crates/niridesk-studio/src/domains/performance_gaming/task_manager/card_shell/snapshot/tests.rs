@@ -34,6 +34,28 @@ fn entry(pid: i32, owned: bool) -> ProcessEntry {
 }
 
 #[test]
+fn action_readbacks_revoke_stale_scans_coalesce_and_end_on_hide() {
+    let state = TaskSession::default();
+    state.mapped.set(true);
+    let stale = state.start();
+    for _ in 0..500 {
+        state.request_readback();
+    }
+    assert_eq!(stale.active.strong_count(), 0);
+    assert!(state.take_readback());
+    assert!(!state.take_readback());
+    let next = state.start();
+    assert_eq!(next.active.strong_count(), 1);
+    state.request_readback();
+    state.hide();
+    state.mapped.set(true);
+    let remapped = state.start();
+    assert_eq!(next.active.strong_count(), 0);
+    assert_eq!(remapped.active.strong_count(), 1);
+    assert!(!state.take_readback());
+}
+
+#[test]
 fn task_session_retires_rows_and_revokes_old_requests_even_after_remap() {
     let state = TaskSession::default();
     state.mapped.set(true);

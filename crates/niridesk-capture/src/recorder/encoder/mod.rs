@@ -4,12 +4,13 @@
 //! Decomposed into cohesive submodules under `crates/niridesk-capture/src/recorder/encoder/`:
 //! - `process_utils`: bounded pipe draining, isolated process-group wait/kill, and `ffmpeg` probe.
 //! - `discovery_and_args`: numeric `renderD*` discovery, strict vendor-aware encoder selection
-//!   (never mis-selecting NVENC on non-NVIDIA hosts), option-injection-safe `ffmpeg` argv builder,
-//!   and headless synthetic MP4 verification.
+//!   (never mis-selecting NVENC on non-NVIDIA hosts), option-injection-safe `ffmpeg` argv builder.
+//! - `synthetic`: bounded, descriptor-only MP4 self-test independent of the display and GPU.
 //! - `tests`: unit tests covering discovery order, encoder fallback, guards, and timeouts.
 
 mod discovery_and_args;
 mod process_utils;
+mod synthetic;
 
 #[cfg(test)]
 mod tests;
@@ -22,12 +23,13 @@ use crate::error::CaptureError;
 
 pub use discovery_and_args::{
     build_ffmpeg_record_args, discover_primary_render_node, discover_render_node_in,
-    ffmpeg_encoders_contains, select_encoder_backend, verify_synthetic_encode_mp4,
+    ffmpeg_encoders_contains, select_encoder_backend,
 };
 pub use process_utils::probe_ffmpeg_encoders;
 pub(super) use process_utils::{
     MAX_FFMPEG_STDERR_BYTES, drain_stream_tail_bounded, wait_child_bounded,
 };
+pub use synthetic::verify_synthetic_encode_mp4;
 
 /// Recording target mode requested on the `niridesk-capture record` command line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

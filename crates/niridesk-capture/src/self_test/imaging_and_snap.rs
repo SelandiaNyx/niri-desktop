@@ -11,8 +11,10 @@
 //! # Non-Responsibilities
 //! - Does NOT touch `$WAYLAND_DISPLAY`, GTK windows, or user screenshot directories.
 
-use std::fs;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::ffi::OsStr;
+use std::path::Path;
+
+use niridesk_fs::transaction::PrivateStage;
 
 use cairo::{Format, ImageSurface};
 use niridesk_wayland::{
@@ -26,10 +28,7 @@ use crate::annotations::{
 };
 use crate::error::CaptureError;
 use crate::niri_snap::{RectF, SnapSolver, SnapTargetKind};
-use crate::output::{
-    png_bytes_to_surface, private_runtime_or_temp_dir, read_bytes_bounded, surface_to_png_bytes,
-    write_bytes_atomic,
-};
+use crate::output::{png_bytes_to_surface, surface_to_png_bytes};
 
 /// Upper bound for reading back the synthetic 32×24 PNG self-test artifact.
 const MAX_SELFTEST_PNG_READ_BYTES: usize = 1024 * 1024;
@@ -284,17 +283,24 @@ pub(super) fn check_png_round_trip() -> Result<String, CaptureError> {
         return Err(CaptureError::SelfTest("invalid PNG header".into()));
     }
 
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let base_dir = private_runtime_or_temp_dir("capture-selftest")?;
-    let tmp_path = base_dir.join(format!(
-        "niridesk-capture-selftest-{}-{nonce}.png",
-        std::process::id()
-    ));
-    let written = write_bytes_atomic(&tmp_path, &png_bytes)?;
-    let disk_bytes = read_bytes_bounded(&written, MAX_SELFTEST_PNG_READ_BYTES, true)?;
-    let _ = fs::remove_file(&written);
+    // Test real atomic publication, but never replace a racing writer's file.
+    // create_input remembers our exact pre-rename inode. A late replacement
+    // cannot pass both checks or be adopted by directory cleanup on failure.
+    let mut stage = PrivateStage::in_runtime("capture-png").map_err(|error| {
+        CaptureError::Io(std::io::Error::new(
+            error.kind(),
+            format!("PNG staging needs a private runtime or cache directory ({error})"),
+        ))
+    })?;
+    let name = OsStr::new("roundtrip.png");
+    stage.create_input(Path::new(name), &png_bytes)?;
+    stage.seal()?;
+    let disk_bytes = stage
+        .directory()
+        .read(name, MAX_SELFTEST_PNG_READ_BYTES)?
+        .ok_or_else(|| CaptureError::SelfTest("PNG disappeared before readback".into()))?
+        .data;
+    stage.verify()?;
 
     if disk_bytes != png_bytes {
         return Err(CaptureError::SelfTest("atomic write bytes mismatch".into()));

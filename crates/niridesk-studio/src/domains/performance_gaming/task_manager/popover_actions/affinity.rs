@@ -54,7 +54,6 @@ pub(super) fn wire_affinity_actions(
                         drop(action);
                         match res {
                             Ok(threads_ok) => {
-                                env_fin.dirty_flag.set(true);
                                 let msg =
                                     format_affinity_ok_msg(loc, target_pid, &lbl_fin, threads_ok);
                                 env_fin.publish_feedback(&msg, true);

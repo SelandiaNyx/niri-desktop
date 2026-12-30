@@ -28,6 +28,7 @@ gtk4 = { workspace = true }
 gtk4-layer-shell = { workspace = true }
 libc = { workspace = true }
 pango = { workspace = true }
+rustix = { workspace = true, features = ["process"] }
 niridesk-design = { workspace = true }
 niridesk-wayland = { workspace = true }
 serde = { workspace = true }
