@@ -63,7 +63,7 @@ pub use crate::niri::{
     NiriKeybind, NiriLayerSurface, NiriLiveState, NiriLogicalOutput, NiriOutput, NiriOutputAction,
     NiriOutputMode, NiriOverviewState, NiriSnapshotManager, NiriTimestamp, NiriWindow,
     NiriWindowLayout, NiriWorkspace, OutputIdentityMode, OutputSelectorResolution,
-    WorkspaceColumnPips, WorkspaceReference, atomic_write_kdl_validated, default_niri_config_path,
+    WorkspaceColumnPips, WorkspaceReference, default_niri_config_path,
     is_placeholder_edid_serial, parse_niri_event, parse_niri_keybinds,
     render_display_settings_kdl, resolve_niri_socket, search_keybinds, validate_niri_config,
 };
@@ -128,15 +128,12 @@ pub use crate::wallpaper_engine::{
     should_auto_mute_wallpaper,
 };
 pub use crate::window_rules::{
-    CUSTOM_WINDOW_RULES_BEGIN_MARKER, CUSTOM_WINDOW_RULES_END_MARKER,
-    CUSTOM_WINDOW_RULES_FILE_HEADER, CUSTOM_WINDOW_RULES_REL_PATH, CustomWindowRule,
+    CustomWindowRule,
     MAX_WINDOW_RULE_COLUMN_PROPORTION, MAX_WINDOW_RULE_OPACITY,
     MIN_WINDOW_RULE_COLUMN_PROPORTION, MIN_WINDOW_RULE_OPACITY, TestNotificationDeliveryMethod,
     TestNotificationOutcome, build_notify_send_args, clear_notification_history_from,
-    escape_kdl_string, load_custom_window_rules, load_recent_notification_history,
-    load_recent_notification_history_from, parse_custom_window_rules_from_kdl,
-    render_custom_window_rules_block, save_custom_window_rules_validated,
-    send_test_desktop_notification, upsert_custom_window_rules_in_kdl,
+    load_recent_notification_history, load_recent_notification_history_from,
+    send_test_desktop_notification,
     validate_custom_window_rule, validate_window_rule_regex,
 };
 pub use crate::workspaces_config::{
@@ -145,4 +142,8 @@ pub use crate::workspaces_config::{
     NamedWorkspaceSpec, load_named_workspaces, parse_named_workspaces_from_kdl,
     render_named_workspaces_block, upsert_named_workspaces_in_kdl, validate_named_workspaces,
     validate_workspaces_kdl_text,
+};
+pub use crate::niri::shortcuts::{
+    CUSTOM_BINDS_BEGIN_MARKER, CUSTOM_BINDS_END_MARKER, CustomKeybindEntry, split_command_args,
+    validate_custom_keybind_chord,
 };

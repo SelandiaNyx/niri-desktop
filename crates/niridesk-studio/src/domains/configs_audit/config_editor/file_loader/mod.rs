@@ -51,7 +51,9 @@ impl Editor {
                 if let Ok(entries) = result {
                     *editor.catalog.borrow_mut() = entries;
                     editor.start(Phase::Ready);
-                    editor.filter(true);
+                    if !editor.open_pending_entry() {
+                        editor.filter(true);
+                    }
                 } else {
                     editor.status(
                         tr(

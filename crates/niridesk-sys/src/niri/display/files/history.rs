@@ -133,13 +133,26 @@ impl Store {
         let mut hash = Context::new(&SHA256);
         hash.update(b"niridesk-display-undo-v2");
         hash.update(self.installation.as_bytes());
-        for source in [Some(&self.config), self.manual.as_ref()] {
+        for name in [super::BASE, super::MANUAL] {
+            let source = self
+                .graph
+                .members()
+                .get(Path::new(name))
+                .and_then(Option::as_ref);
             hash.update(&[u8::from(source.is_some())]);
             if let Some(file) = source {
                 hash.update(&file.stamp.mode.to_le_bytes());
                 hash.update(&file.data.len().to_le_bytes());
                 hash.update(&file.data);
             }
+        }
+        // Older receipts already bind the root and monitor.kdl. Extend that
+        // evidence only for layouts inherited from other included sources.
+        // A change to unrelated commands must not invalidate future undo.
+        if let Some(outputs) = self.fallback.additional_outputs() {
+            hash.update(b"output-sources-v1");
+            hash.update(&outputs.len().to_le_bytes());
+            hash.update(outputs.as_bytes());
         }
         let data = serde_json::to_vec(&(
             &record.before,

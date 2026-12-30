@@ -14,8 +14,8 @@
 use crate::system_ops::SystemOpsError;
 
 use super::{
-    CustomKeybindEntry, MAX_CHORD_LEN, MAX_CHORD_TOKEN_LEN, MAX_CHORD_TOKENS, MAX_COMMAND_ARGS,
-    MAX_COMMAND_ARG_BYTES, MAX_COMMAND_RAW_BYTES, MAX_TITLE_CHARS,
+    CustomKeybindEntry, MAX_CHORD_LEN, MAX_CHORD_TOKEN_LEN, MAX_CHORD_TOKENS,
+    MAX_COMMAND_ARG_BYTES, MAX_COMMAND_ARGS, MAX_COMMAND_RAW_BYTES, MAX_TITLE_CHARS,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -25,7 +25,7 @@ enum ActiveQuote {
 }
 
 /// Canonical 17 Unicode Bidi override/isolate marks and invisible zero-width format chars.
-pub(in crate::system_identity) use crate::text_sanitize::is_bidi_or_invisible_format as is_bidi_format_char;
+pub(super) use crate::text_sanitize::is_bidi_or_invisible_format as is_bidi_format_char;
 
 /// Return `true` for characters forbidden inside argv strings (NUL, newlines, Bidi, and
 /// non-tab control characters).
@@ -38,7 +38,7 @@ pub(super) fn is_forbidden_arg_char(c: char) -> bool {
 /// Whitespace collapsing intentionally runs **before** `is_control()` because ASCII `\t`, `\x0b`,
 /// and `\x0c` satisfy both predicates in Rust; stripping controls first would glue adjacent words
 /// together instead of normalizing them to a single space.
-pub(super) fn sanitize_overlay_title(raw: &str) -> String {
+pub(in crate::niri) fn sanitize_overlay_title(raw: &str) -> String {
     let mut out = String::new();
     let mut prev_ws = true;
     let mut count = 0_usize;
@@ -67,6 +67,22 @@ pub(super) fn sanitize_overlay_title(raw: &str) -> String {
         out.pop();
     }
     out
+}
+
+/// A quoted KDL name may contain spaces around modifiers. Keep those
+/// readable, but never let pasted prose, hidden characters or a command
+/// masquerade as a hotkey in search or a shortcut label.
+pub(in crate::niri) fn indexable_chord(raw: &str) -> bool {
+    raw.len() <= MAX_CHORD_LEN
+        && raw.split('+').count() <= MAX_CHORD_TOKENS
+        && raw.split('+').all(|part| {
+            let token = part.trim_matches(' ');
+            !token.is_empty()
+                && token.len() <= MAX_CHORD_TOKEN_LEN
+                && token
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        })
 }
 
 /// Strictly validate a Niri keybind chord (rejects whitespace, quotes, `{`, `}`, `;`, newlines,
@@ -118,10 +134,7 @@ pub fn validate_custom_keybind_chord(chord: &str) -> Result<String, SystemOpsErr
     Ok(chord.to_string())
 }
 
-fn push_bounded_arg(
-    args: &mut Vec<String>,
-    arg: String,
-) -> Result<(), SystemOpsError> {
+fn push_bounded_arg(args: &mut Vec<String>, arg: String) -> Result<(), SystemOpsError> {
     if arg.len() > MAX_COMMAND_ARG_BYTES {
         return Err(SystemOpsError::Validation(format!(
             "command argument exceeds maximum length of {MAX_COMMAND_ARG_BYTES} bytes"
@@ -138,20 +151,13 @@ fn push_bounded_arg(
 
 /// Split a shell-like command line string into argv tokens (`"..."` / `'...'` / `\` escaping).
 pub fn split_command_args(raw: &str) -> Result<Vec<String>, SystemOpsError> {
+    if raw.len() > MAX_COMMAND_RAW_BYTES || raw.chars().any(is_forbidden_arg_char) {
+        return Err(SystemOpsError::Validation("shortcut-command".into()));
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(SystemOpsError::Validation(
             "command must not be empty".into(),
-        ));
-    }
-    if trimmed.len() > MAX_COMMAND_RAW_BYTES {
-        return Err(SystemOpsError::Validation(format!(
-            "command exceeds maximum length of {MAX_COMMAND_RAW_BYTES} bytes"
-        )));
-    }
-    if trimmed.chars().any(is_forbidden_arg_char) {
-        return Err(SystemOpsError::Validation(
-            "command must not contain NUL, newlines, Bidi, or control characters".into(),
         ));
     }
 
@@ -255,7 +261,9 @@ pub(super) fn validate_custom_entry(entry: &CustomKeybindEntry) -> Result<(), Sy
                 entry.chord
             )));
         }
-        if arg.chars().any(is_forbidden_arg_char) {
+        // Outside quotes, Unicode separators split tokens. Within an
+        // argument they would create a second visual line in review.
+        if arg.contains(['\u{2028}', '\u{2029}']) || arg.chars().any(is_forbidden_arg_char) {
             return Err(SystemOpsError::Validation(
                 "keybind command arguments must not contain NUL, newlines, Bidi, or control characters"
                     .into(),

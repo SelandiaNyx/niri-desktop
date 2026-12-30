@@ -172,7 +172,8 @@ pub fn build_display_input_domain(
     lighting_page.append(&lum_card);
 
     // Sub-tab 3 ("layout"): "display-tiling" + "display-overview-gestures" + "display-named-workspaces"
-    let tile_card = build_niri_layout_card(runtime, initial, coord, loc);
+    let editors = crate::domains::niri_settings::Editors::default();
+    let tile_card = build_niri_layout_card(runtime, &editors, coord, loc);
     coord.register_card_in_subtab(
         "display-tiling",
         &pane.switch_to,
@@ -182,7 +183,7 @@ pub fn build_display_input_domain(
     );
     layout_page.append(&tile_card);
 
-    let ov_gest_card = build_overview_gestures_card(runtime, initial, coord, loc);
+    let ov_gest_card = build_overview_gestures_card(runtime, &editors, coord, loc);
     coord.register_card_in_subtab(
         "display-overview-gestures",
         &pane.switch_to,
@@ -213,7 +214,7 @@ pub fn build_display_input_domain(
     );
     input_page.append(&fcitx_card);
 
-    let in_card = build_input_settings_card(runtime, initial, coord, loc);
+    let in_card = build_input_settings_card(runtime, &editors, coord, loc);
     coord.register_card_in_subtab(
         "input-devices",
         &pane.switch_to,

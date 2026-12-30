@@ -4,6 +4,7 @@
 //! Both operations are worker-only and share the ordinary preference locks.
 
 mod journal;
+mod layout;
 mod prepare;
 #[cfg(test)]
 mod tests;
@@ -119,6 +120,9 @@ struct Change {
     before: Snapshot,
     next: String,
     tree: Option<Tree>,
+    // Layout originals are available in memory for exact compensation.
+    // Only reviewed, command-free inverses may cross the journal boundary.
+    layout_backup: Option<String>,
 }
 
 impl Change {
@@ -126,7 +130,10 @@ impl Change {
         proof::version(&self.key, Some(snapshot))
     }
 
-    fn original(&self) -> io::Result<&str> {
+    fn backup(&self) -> io::Result<&str> {
+        if self.scope == FactoryScope::Layout {
+            return self.layout_backup.as_deref().ok_or_else(invalid);
+        }
         std::str::from_utf8(&self.before.data).map_err(|_| ErrorKind::InvalidData.into())
     }
 }

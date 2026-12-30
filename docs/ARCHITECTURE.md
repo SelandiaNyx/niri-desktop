@@ -28,7 +28,7 @@
      - **Domain 6 (`PerformanceGaming`，5 分段子标签：性能与调度 / 监控与传感器 / 游戏与绑核 / 任务管理器 / 外设与电源)**：[性能偏好与系统电源档位](#31-偏好与电源档位) + 查看当前内核调度器并审阅 `sched_ext` 配置 + CPU 调速器/EPP/睿频控制；CPU+GPU 实时波形 + GPU PCIe/ReBAR/Vulkan/VA-API 硬件深度 + **零子进程网络 RX/TX 与物理盘 Read/Write + IOPS 双波形 (`io_monitor/`)** + 全系统 `hwmon` 温度与风扇 RPM 矩阵 + **可检索 PCIe/IOMMU/USB 设备树与一键复制零 PII 脱敏诊断报告 (`device_tree_ui/`)**；MangoHud 4 预设 + 多厂商核显/独显单应用路由、按拓扑选择启动核心与 **统一单应用启动配方 (`GameMode`/`MangoHud`/`Force Wayland`/`custom_env` 写入 `app_launch_profiles.json`)**；2s 实时 `/proc` 与 GPU 任务管理器（**Windows 风格混合智能应用分组树 `task_manager_tree/` + `niridesk-sys/process_tree/`：跨 cgroup scope/容器/`.desktop`/`PPid` 5 阶段并查集归并、内核 `smaps_rollup` 真实按比例内存 PSS 聚合、懒展开子进程树与角色识别、整组/单进程绑核/暂停/终止与平铺视图一键切换**，含零特权单进程 Disk I/O、有界 `/proc/<pid>/fd` 与 TCP/UDP 套接字检视）；无线外设电量中心 + [USB、充电与电源键设置](#27-电源与唤醒)。
      - **Domain 7 (`StorageServices`，4 分段子标签：磁盘与内存优化 / 内核引导与快照 / 系统服务与定时任务 / 实时系统日志)**：磁盘/NVMe/UDisks2 + **物理盘 SMART/NVMe 健康与只读 `/etc/fstab` 检验** + 可视化 ZRAM 隔离 drop-in (`/etc/systemd/zram-generator.conf.d/50-niridesk.conf`) 与 内存回收与定期整理的运行和开机状态 + 缓存清理；GRUB 生成菜单与可撤销的 `systemd-boot` 默认项 + Snapper 快照创建、差异预览、受管文件恢复与个人转储检查；User+System Polkit Systemd 管理 + **User+System `.timer` 定时任务管理与立即触发** + `systemd-analyze` 启动分析；`journalctl` 实时日志。
      - **Domain 8 (`PackagesSecurity`)**。五个子页分别管理商店、软件仓库与更新、已装软件与登录自启、防火墙与端口、容器与虚拟化。桌面应用的启动、硬件偏好、自启开关和所属包操作共用一个入口，Flatpak 沙箱权限和容器生命周期由各自的后端处理。软件变更的安全边界见第 7 节，应用、网络和容器的操作范围见第 14 节。
-     - **Domain 9 (`NotificationsKeybinds`，3 分段子标签：通知规则与历史 / 快捷键管理与矩阵 / 应用窗口规则)**：单应用通知正则/紧急度规则 CRUD、**SQLite 通知历史与实时测试通知发送**、可视化自定义 Niri 快捷键管理器（冲突检测后隔离写回 `conf/custom-binds.kdl`）、可搜索全局快捷键矩阵、**可视化 Niri 应用窗口规则构建器（校验后隔离写入 `conf/custom-window-rules.kdl`）**。
+     - **Domain 9 (`NotificationsKeybinds`，3 分段子标签：通知规则与历史 / 快捷键管理与矩阵 / 应用窗口规则)**：单应用通知正则/紧急度规则 CRUD、**SQLite 通知历史与实时测试通知发送**、可视化自定义 Niri 快捷键管理器（识别键名别名、审阅单条修改并支持原位撤销）、可搜索全局快捷键矩阵、**可视化 Niri 应用窗口规则构建器（校验后隔离写入 `conf/custom-window-rules.kdl`）**。
      - **Domain 10 (`ConfigsAudit`，4 分段子标签：内核与模块调优 / 全系统配置编辑 / 健康体检与 Pacnew / 备份与出厂重置)**：虚拟内存和透明大页分开管理当前值与启动策略，软件包选项和镜像分开审阅 + 零子进程 `/proc/modules` 浏览器与隔离 `modules-load.d`/`modprobe.d` 黑名单治理 + **隔离用户会话环境变量编辑器 (`~/.config/environment.d/61-niridesk-user-env.conf`)**；全 OS 三分类配置编辑器（全面纳管 Wave 1–6 隔离 drop-in，含 Polkit 编辑 `/etc`、统一 Diff、校验、备份与撤销）；深化 Layer 6/7 的 7 层健康体检 + Arch `.pacnew`/`.pacsave` 元数据统计、按需比较和受管增补；[KDL 本机快照](#39-niri-配置与本机快照)、两步出厂恢复、本地 `.bak` 归档浏览清理与 [跨机迁移](#36-跨机迁移)。
      - 后台异步探测统一经由 `DomainCoordinator::spawn_scoped` 执行代际防陈旧与弱引用自动取消；`Ctrl+K` 全局搜索、Omni-Ray `>` 与 `niridesk-ctl studio <tab> --card <id>` 统一通过 `register_card_in_subtab` 与单实例激活自动切换目标子标签后再滚动并高亮目标卡片。
    - **瞬时交互与状态浮层 (`Omni-Ray` / `Notifications` / `Toast` / `Micro-OSD` / `Power` / `Polkit`)**：
@@ -128,9 +128,9 @@ Stage 直接使用协议与文件库。Wayland 的剪贴板和空闲工作线程
    - **机器本地配置与模板隔离**：`niri/monitor.kdl`、`niri/conf/display-settings.kdl`、`niri/conf/render-guard.kdl` 与 `niri/conf/xe-vrr-matches.conf` 均已被 `.gitignore` 取消追踪，仅随仓库提交硬件无关模板（`monitor.kdl.example`、`conf/{display-settings,render-guard}.kdl.example`、`conf/xe-vrr-matches.conf.example`），新克隆无需本地硬件文件即可通过 `niri validate -c niri/config.kdl`。
    - `niri/config.kdl` 第 6 段将边缘覆盖彻底解耦为四份互不干扰的 `optional=true` 文件：
      - `conf/render-guard.kdl`：仅由 `tools/niri-render-guard.sh` 在会话前自动校验维护；
-     - `conf/custom-binds.kdl`：仅由 Studio Domain 9 (`system_identity/`) 经全树 `niri validate` 后维护；
+     - `conf/custom-binds.kdl` 由 Studio 的 `niri/shortcuts/` 通过单文件事务维护。快捷键索引在首帧后异步读取，搜索与速查矩阵共享去除命令参数的记录。保存和撤销均需先通过整树校验。扩大锁屏执行权限另行确认，默认取消。
      - `conf/custom-window-rules.kdl`：仅由 Studio Domain 9 (`window_rules/`) 经全树 `niri validate -c` 后维护；
-     - `conf/local.kdl`：纯净保留给用户手动个人覆盖。
+     - `conf/local.kdl` 保留个人手写覆盖。若旧版快捷键受管段仅在此处存在，继续在原位审阅与撤销，不迁移或同时写入两个文件。
    - 用户与系统级扩展均采用独立 drop-in、独立状态文件或受管区块隔离（`60-niridesk-proxy.conf`、`61-niridesk-user-env.conf`、`app_launch_profiles.json`、`~/.local/share/flatpak/overrides/`、`51-niridesk-usb-audio-guard.conf`、`51-niridesk-wine-audio.conf`、`52-niridesk-echo-cancel.conf`、`99-niridesk-thp-madvise.conf`、`/etc/systemd/zram-generator.conf.d/50-niridesk.conf`、`/etc/systemd/logind.conf.d/50-niridesk-power.conf`、`/etc/sysctl.d/99-niridesk-studio.conf`、`/etc/modules-load.d/99-niridesk-studio.conf`、`/etc/modprobe.d/99-niridesk-blacklist.conf` 与 `/etc/hosts` `# BEGIN NIRIDESK HOSTS` 区间），配合 `arch_maintenance/` 的 `.pacnew`/`.pacsave` 审阅、增补以及  `arch_mirrors_bundle/` 的便携 `.tar.gz` 迁移包白名单/防 Tar-Slip 校验，任意边缘配置缺失或损坏均 **100% 仅影响自身极小功能域**。完整故障隔离矩阵见 [FILE_MAP.md](FILE_MAP.md#5-分布式故障隔离与爆炸半径矩阵rule-32-证明表)。
 
 ## 7. Studio 会话与软件变更
@@ -147,10 +147,11 @@ Stage 直接使用协议与文件库。Wayland 的剪贴板和空闲工作线程
 
 1. 显示页在后台读取全部输出和配置版本，只有具备有效模式、变换和逻辑坐标的活动输出可编辑。完整标识按厂商、型号、序列号匹配，序列号缺失时使用 `Unknown`。同型号无法区分或标识不可用时退回接口名。用户可主动固定接口。[Niri 输出匹配规则](https://github.com/niri-wm/niri/blob/v26.04/niri-config/src/output.rs#L177-L218)。
 2. 同一份 Studio 可执行文件在独立进程组启动短时看护。父子通过同用户的匿名 Unix 套接字交互，预览请求只含设备观察值、结构化目标和配置版本。配置目录由看护自行解析，限定要修改的文件。整树校验通过、拓扑仍匹配，才按差异发送操作。
-3. 每个动作先登记逆操作。只有收到明确的应用回执并连续两次读到预期状态才显示确认框。保存须在看护的 10 秒期限内明确同意。超时、关闭、退出或通道中断均尝试逆序还原。设备被替换后跳过该接口并报告未完成的恢复。
+3. 每个动作先登记逆操作。只有收到明确的应用回执并连续两次读到预期状态才显示确认框。保存须在看护的 10 秒期限内明确同意。超时、关闭、退出或通道中断均尝试逆序还原。设备或模式清单被替换后跳过该接口并报告未完成的恢复。
 4. 确认后重新验证文件与当前布局，先写私有撤销记录，再原子发布配置。若文件内容发生变化，须先消费事件流中的历史状态，再等新加载成功，最后复查真实输出和文件。加载事件不带来源路径，无法单独作为成功凭据。[Niri 事件定义](https://github.com/niri-wm/niri/blob/v26.04/niri-ipc/src/lib.rs#L1619-L1626)。
 5. 文件改写保留手动字段、其他屏幕与注释。首个匹配规则会覆盖整段兜底配置，因此首次接管会复制入口或其直接引用的 `monitor.kdl` 中对应的输出声明，再修改目标字段。手工兜底文件始终只读，修改它会使旧预览和撤销失效。保存失败时仅在版本一致的条件下还原文件以及上一份撤销记录。撤销也要走同一预览，第一次创建的文件撤销后恢复为不存在。主动拔线、合成器退出或看护本身被终止时无法承诺恢复，重新检测后以实际状态为准。
 6. 显示撤销记录按安装目录的设备与 inode 分开保存。重建入口链接、替换父目录或文件后拒绝沿用旧版次。回放必须先从旧内容和受限字段重建本次结果，再逐字节核对，校验和只用于发现损坏。保留缺少这些证据的旧记录。
+7. 试用状态核实后，取消或超时时先读取完整布局，每项逆操作前再读一次。只恢复仍属于本次试用的属性，保留可以识别的外部调整。缩放引发的自动排布交由 Niri 处理，不向相邻屏幕补发位置指令。恢复后的组合布局须连续两次匹配。稳定试用前的部分写入、发布中断或读回不符须单独处理。Niri 只报告当下的可变刷新状态，无法据此识别按需刷新策略的每一次外部改变。
 
 ## 9. 进程控制与授权
 
@@ -401,6 +402,8 @@ USB 余量、PulseAudio 缓冲下限与回声消除各自持有版本化文件�
 ## 39 Niri 配置与本机快照
 
 - 以 `config.kdl` 为入口，安装目录可以是当前用户的一层链接。核对入口与实际目录的身份，拒绝子链接、跨挂载引用和越界路径。受管编辑要求当前引用图中有对应叶文件或预留的可选文件。原文编辑器仍可用于修复未启用的文件。写入与读回都会检查安装入口和相关文件的版本。显示看护、受管编辑、主题文件和快照恢复共用对应的目录锁，避免在显示确认期间触发另一笔配置写入。
+- 结构化修改和原文编辑共用审阅、暂存校验、备份和单文件撤销。布局、概览、手势、动效及输入只修改当前卡片的字段。快捷键与窗口规则一次只变更一条。恢复默认布局仅修改可明确定位的已有字段，历史记录中的逆向片段必须能重新生成整份当前文件。
+- 原文编辑同时锁定修改前后的引用文件。脱离入口的文件也要单独通过校验。涉及引用、启动命令、可执行动作和锁屏执行权限时，保存与撤销均提示额外影响。有效输出规则的更改须走[显示器试用](#8-显示预览与撤销)。
 - 手动备份按需收集本机配置目录下的 KDL 原文，包括未引用的文件。忽略内部链接并报告数量。单文件上限 512 KiB，总量上限 8 MiB，最多 128 份。序列化后单份记录上限 20 MiB。私有目录与文件权限分别为 `0700` 和 `0600`。手动备份可能含凭据、启动参数和硬件信息，不适合分享。旧目录式备份只展示文件清单。
 - 恢复时从当前有效引用中识别可选项。仅展示和放行可逐字定位的视觉、布局、动效及输入参数。其他内容须原样保留。启动命令、环境、引用变化和无法证明安全的片段均不展示原文。生成主题和屏幕输出由各自的专用控件处理。确认只携带当前审阅中的选择，不能指定其他路径。
 - 恢复多份文件之前依次构造每一步完成后的完整配置，逐步运行 Niri 校验。持锁前后复核记录、目录和当前全部引用。写入前保存旧值或原本不存在的状态，逐文件原子发布并记录读回结果。中断时保留已核实的进度，不自动重试。撤销须再次审阅，目标已被替换或尚未核实的步骤不可自动覆盖。不会主动请求重新加载，Niri 的文件监听仍可能立即应用变更。

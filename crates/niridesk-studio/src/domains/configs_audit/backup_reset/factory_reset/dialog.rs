@@ -60,8 +60,8 @@ pub(super) fn render(
         tr(l, "没有可更改的项目。", "No eligible changes.").to_owned()
     } else {
         tr(l,
-            "仅保存下面标为将更改的项目。平铺可能自动刷新。其他偏好将在下次会话加载。重置前会备份原文。",
-            "Only items marked Will change will be saved. Tiling may refresh automatically. Other preferences load next session. Originals are backed up before reset.",
+            "仅保存下方标为将更改的项目。平铺可能自动刷新，其他偏好将在下次会话加载。重置前会备份，平铺仅记录改动的字段。",
+            "Only items marked Will change will be saved. Tiling may refresh automatically. Other preferences load next session. The pre-reset backup keeps only changed fields for tiling.",
         ).to_owned()
     };
     if interrupted {

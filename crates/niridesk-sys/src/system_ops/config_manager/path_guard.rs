@@ -97,16 +97,13 @@ impl Location {
     }
 
     /// Nested writes can trigger Niri's root watcher. Coordinate with a
-    /// display trial even if the target is a different leaf. For config.kdl
-    /// itself the destination lock already covers this exact directory.
-    pub fn niri_parent(&self) -> io::Result<Option<Directory>> {
+    /// display trial even if the target is a different leaf. A config.kdl
+    /// edit reuses this same lock for the destination directory.
+    pub fn niri_root(&self) -> io::Result<Option<Directory>> {
         let Some(root) = self.niri.as_ref() else {
             return Ok(None);
         };
         root.verify()?;
-        if self.path.parent() == Some(root.root()) {
-            return Ok(None);
-        }
         Directory::open(root.root(), self.owner).map(Some)
     }
 

@@ -1,22 +1,19 @@
 //! Single-language localizers for Niri keybind categories/chords/actions, `/proc` process
 //! labels, and systemd unit names/descriptions.
 
-use niridesk_design::{UiLocale as DesignLocale, contains_cjk, validate_single_language_copy};
+use niridesk_design::{UiLocale as DesignLocale, contains_cjk, tr, validate_single_language_copy};
 use niridesk_ipc::UiLocale;
 use niridesk_sys::NiriKeybind;
 use niridesk_sys::text_sanitize::{is_bidi_or_invisible_format, sanitize_single_line};
 
-/// Match standalone ASCII word `"ai"` (on pre-lowercased input) without matching substrings
-/// such as `"air"`, `"main"`, or `"wait"`.
-fn has_ai_word(lower: &str) -> bool {
-    lower
-        .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
-        .any(|tok| tok == "ai")
-}
-
 /// Localize a Niri keybind category slug (`apps`, `windows`, `workspaces`, `media-system`, `layout`, `shell`).
 pub fn localize_keybind_category(cat: &str, locale: UiLocale) -> String {
     let lower = cat.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "custom" => return tr(locale, "自定义", "Custom").to_owned(),
+        "recent-windows" => return tr(locale, "最近使用的窗口", "Recent windows").to_owned(),
+        _ => {}
+    }
     match locale {
         UiLocale::ZhCn => match lower.as_str() {
             "apps" | "app" | "applications" => "应用与面板".to_string(),
@@ -90,126 +87,241 @@ pub fn localize_keychord_badge(chord: &str, locale: UiLocale) -> String {
 
 /// Produce a clean human-readable description for a `NiriKeybind` strictly in `locale`.
 pub fn localize_keybind_title(kb: &NiriKeybind, locale: UiLocale) -> String {
-    match locale {
-        UiLocale::ZhCn => {
-            if let Some(ref t) = kb.title
-                && !t.trim().is_empty()
-                && validate_single_language_copy(DesignLocale::ZhCn, t.trim()).is_ok()
-            {
-                return t.trim().to_string();
-            }
-            humanize_niri_action_zh(&kb.action)
-        }
-        UiLocale::EnUs => {
-            if let Some(ref t) = kb.title
-                && !t.trim().is_empty()
-                && !contains_cjk(t)
-                && validate_single_language_copy(DesignLocale::EnUs, t.trim()).is_ok()
-            {
-                return t.trim().to_string();
-            }
-            humanize_niri_action_en(&kb.action)
-        }
-    }
-}
-
-fn humanize_niri_action_zh(action: &str) -> String {
-    let a = action.trim();
-    let lower = a.to_ascii_lowercase();
-    if lower.contains("close-window") {
-        "关闭当前聚焦窗口".to_string()
-    } else if lower.contains("fullscreen-window") {
-        "切换窗口全屏状态".to_string()
-    } else if lower.contains("maximize-column") {
-        "最大化当前平铺列".to_string()
-    } else if lower.contains("center-column") {
-        "居中对齐当前列".to_string()
-    } else if lower.contains("toggle-window-floating") {
-        "切换窗口悬浮与平铺模式".to_string()
-    } else if lower.contains("toggle-overview") {
-        "展开或收起全局工作区概览".to_string()
-    } else if lower.contains("switch-preset-column-width") {
-        "循环切换预设列宽比例".to_string()
-    } else if lower.contains("focus-column-left") || lower.contains("focus-window-or-workspace-up")
+    if let Some(t) = kb.title.as_deref().map(str::trim)
+        && !t.is_empty()
+        && (locale.is_zh() || !contains_cjk(t))
+        && validate_single_language_copy(locale, t).is_ok()
     {
-        "移动窗口或平铺列焦点".to_string()
-    } else if lower.contains("focus-column-right") || lower.contains("focus-window") {
-        "切换相邻平铺列或窗口焦点".to_string()
-    } else if lower.contains("move-column") || lower.contains("move-window") {
-        "移动当前窗口或平铺列位置".to_string()
-    } else if lower.contains("focus-workspace") {
-        "切换至目标工作区".to_string()
-    } else if lower.contains("screenshot-window") {
-        "截取当前聚焦窗口".to_string()
-    } else if lower.contains("screenshot-screen") {
-        "截取当前显示器全屏画面".to_string()
-    } else if lower.contains("screenshot") {
-        "启动交互式区域截图".to_string()
-    } else if lower.contains("alacritty") {
-        "启动 Alacritty 终端".to_string()
-    } else if lower.contains("clipboard") {
-        "呼出剪贴板历史面板".to_string()
-    } else if lower.contains("launcher") || lower.contains("omniray") {
-        "呼出 Omni-Ray 启动器".to_string()
-    } else if lower.contains("studio") || lower.contains("settings") {
-        "打开 Studio 系统设置中心".to_string()
-    } else if lower.contains("notifications") {
-        "打开通知与日历抽屉".to_string()
-    } else if has_ai_word(&lower) {
-        "呼出 AI 智能助手侧栏".to_string()
-    } else if lower.contains("ocr") {
-        "执行离线屏幕区域识字 OCR".to_string()
-    } else if lower.contains("record") {
-        "开始或停止硬件加速录屏".to_string()
-    } else if lower.contains("lock") {
-        "立即锁定当前桌面会话".to_string()
-    } else if lower.contains("power") || lower.contains("quit") {
-        "会话电源与退出操作".to_string()
-    } else if lower.contains("volume") || lower.contains("mute") {
-        "调节 PipeWire 音频音量或静音".to_string()
-    } else if lower.contains("brightness") {
-        "调节显示器背光亮度".to_string()
-    } else if lower.contains("set-column-width") || lower.contains("set-window-height") {
-        "微调当前列宽或窗口高度".to_string()
-    } else {
-        "执行 Niri 合成器快捷动作".to_string()
+        return t.to_owned();
     }
-}
-
-fn humanize_niri_action_en(action: &str) -> String {
-    let a = action.trim();
-    if !contains_cjk(a) && !a.is_empty() {
-        let lower = a.to_ascii_lowercase();
-        if lower.contains("alacritty") {
-            return "Launch Alacritty Terminal".to_string();
+    // Only a closed, argument-free desktop action vocabulary is translated.
+    // Never fall back to the command line of a legacy index entry.
+    let action = kb.action_name();
+    match action {
+        "spawn" | "spawn-sh" => tr(locale, "运行命令", "Run a command"),
+        "desktop-launch-terminal" => tr(locale, "打开终端", "Open terminal"),
+        "desktop-launch-files" => tr(locale, "打开文件管理器", "Open file manager"),
+        "desktop-launch-browser" => tr(locale, "打开浏览器", "Open browser"),
+        "desktop-launch-editor" => tr(locale, "打开代码编辑器", "Open code editor"),
+        "desktop-launcher" => tr(locale, "呼出 Omni-Ray 启动器", "Toggle Omni-Ray Launcher"),
+        "desktop-windows" => tr(locale, "切换窗口", "Switch windows"),
+        "desktop-commands" => tr(locale, "打开命令面板", "Open command palette"),
+        "desktop-theme-toggle" => tr(locale, "切换深浅色主题", "Switch light and dark themes"),
+        "desktop-night-light-toggle" => tr(locale, "切换夜览", "Toggle night light"),
+        "desktop-studio" => tr(
+            locale,
+            "打开 Studio 系统设置中心",
+            "Open NiriDesk Studio Settings",
+        ),
+        "desktop-ai" => tr(locale, "呼出 AI 智能助手侧栏", "Toggle AI Assistant Drawer"),
+        "desktop-quick" => tr(locale, "打开快捷控制面板", "Open quick controls"),
+        "desktop-notifications" => tr(
+            locale,
+            "打开通知与日历抽屉",
+            "Toggle Notifications & Calendar",
+        ),
+        "desktop-clipboard" => tr(locale, "呼出剪贴板历史面板", "Toggle Clipboard History"),
+        "desktop-clipboard-clear" => tr(locale, "清空剪贴板历史", "Clear clipboard history"),
+        "desktop-wallpaper" => tr(locale, "切换壁纸", "Switch wallpaper"),
+        "desktop-shortcuts" => tr(locale, "查看快捷键", "Show shortcuts"),
+        "desktop-color-pick" => tr(locale, "拾取颜色", "Pick a color"),
+        "desktop-ocr" => tr(
+            locale,
+            "执行离线屏幕区域识字 OCR",
+            "Capture Region Screen OCR",
+        ),
+        "desktop-record" => tr(
+            locale,
+            "开始或停止硬件加速录屏",
+            "Toggle Hardware Screen Recording",
+        ),
+        "desktop-perf-cycle" => tr(locale, "切换性能档位", "Switch performance profile"),
+        "desktop-perf-toggle-auto" => tr(
+            locale,
+            "切换自动性能调节",
+            "Toggle automatic performance tuning",
+        ),
+        "desktop-reload" => tr(locale, "重新载入桌面", "Reload desktop"),
+        "desktop-bar-toggle" => tr(locale, "切换状态栏", "Toggle the bar"),
+        "desktop-dnd" => tr(locale, "切换勿扰模式", "Toggle Do Not Disturb"),
+        "desktop-notifications-clear" => tr(locale, "清空通知", "Clear notifications"),
+        "desktop-idle-toggle" => tr(locale, "切换防休眠", "Toggle idle inhibition"),
+        "desktop-lock" => tr(locale, "立即锁定当前桌面会话", "Lock Desktop Session"),
+        "desktop-power" => tr(locale, "打开电源菜单", "Open power menu"),
+        "desktop-volume-up" => tr(locale, "提高音量", "Raise volume"),
+        "desktop-volume-down" => tr(locale, "降低音量", "Lower volume"),
+        "desktop-volume-mute" => tr(locale, "切换静音", "Toggle mute"),
+        "desktop-volume-mic" => tr(locale, "切换麦克风静音", "Toggle microphone mute"),
+        "desktop-brightness-up" => tr(locale, "提高亮度", "Raise brightness"),
+        "desktop-brightness-down" => tr(locale, "降低亮度", "Lower brightness"),
+        "desktop-media-play-pause" => tr(locale, "播放或暂停", "Play or pause"),
+        "desktop-media-next" => tr(locale, "下一首", "Next track"),
+        "desktop-media-previous" => tr(locale, "上一首", "Previous track"),
+        "desktop-media-stop" => tr(locale, "停止播放", "Stop playback"),
+        "desktop-island" => tr(locale, "切换动态岛", "Toggle island"),
+        "center-column" => tr(locale, "居中对齐当前列", "Center the current column"),
+        "center-visible-columns" => tr(locale, "居中对齐可见列", "Center visible columns"),
+        "clear-dynamic-cast-target" => tr(locale, "清除共享目标", "Clear the screencast target"),
+        "close-window" => tr(locale, "关闭当前聚焦窗口", "Close the focused window"),
+        "consume-or-expel-window-left" => tr(
+            locale,
+            "移入左侧列或移出到左侧",
+            "Move the window into or out of the column on the left",
+        ),
+        "consume-or-expel-window-right" => tr(
+            locale,
+            "移入右侧列或移出到右侧",
+            "Move the window into or out of the column on the right",
+        ),
+        "consume-window-into-column" => tr(
+            locale,
+            "将相邻窗口并入当前列",
+            "Add the neighboring window to this column",
+        ),
+        "expand-column-to-available-width" => tr(
+            locale,
+            "将当前列扩展到可用宽度",
+            "Expand the column to the available width",
+        ),
+        "expel-window-from-column" => tr(
+            locale,
+            "将窗口移出当前列",
+            "Move the window out of this column",
+        ),
+        "focus-column-first" => tr(locale, "切换到第一列", "Focus the first column"),
+        "focus-column-last" => tr(locale, "切换到最后一列", "Focus the last column"),
+        "focus-column-left" => tr(locale, "切换到左侧列", "Focus the column on the left"),
+        "focus-column-right" => tr(locale, "切换到右侧列", "Focus the column on the right"),
+        "focus-window-up" => tr(locale, "切换到上方窗口", "Focus the window above"),
+        "focus-window-down" => tr(locale, "切换到下方窗口", "Focus the window below"),
+        "focus-workspace" => tr(locale, "切换至目标工作区", "Switch to a workspace"),
+        "focus-workspace-down" => tr(locale, "切换到下方工作区", "Switch to the workspace below"),
+        "focus-workspace-previous" => tr(
+            locale,
+            "切换到上次使用的工作区",
+            "Switch to the previous workspace",
+        ),
+        "focus-workspace-up" => tr(locale, "切换到上方工作区", "Switch to the workspace above"),
+        "fullscreen-window" => tr(locale, "切换窗口全屏状态", "Toggle full screen"),
+        "maximize-column" => tr(locale, "最大化当前平铺列", "Maximize the current column"),
+        "maximize-window-to-edges" => tr(
+            locale,
+            "将窗口扩展到屏幕边缘",
+            "Maximize the window to the screen edges",
+        ),
+        "move-column-left" => tr(locale, "将当前列左移", "Move the current column left"),
+        "move-column-right" => tr(locale, "将当前列右移", "Move the current column right"),
+        "move-column-to-first" => tr(
+            locale,
+            "将当前列移到最左侧",
+            "Move the column to the first position",
+        ),
+        "move-column-to-last" => tr(
+            locale,
+            "将当前列移到最右侧",
+            "Move the column to the last position",
+        ),
+        "move-column-to-workspace-down" => tr(
+            locale,
+            "将当前列移到下方工作区",
+            "Move the column to the workspace below",
+        ),
+        "move-column-to-workspace-up" => tr(
+            locale,
+            "将当前列移到上方工作区",
+            "Move the column to the workspace above",
+        ),
+        "move-window-down" => tr(locale, "将窗口下移", "Move the window down"),
+        "move-window-up" => tr(locale, "将窗口上移", "Move the window up"),
+        "move-window-to-workspace" => tr(
+            locale,
+            "将窗口移到目标工作区",
+            "Move the window to a workspace",
+        ),
+        "move-window-to-workspace-down" => tr(
+            locale,
+            "将窗口移到下方工作区",
+            "Move the window to the workspace below",
+        ),
+        "move-window-to-workspace-up" => tr(
+            locale,
+            "将窗口移到上方工作区",
+            "Move the window to the workspace above",
+        ),
+        "next-window" => tr(locale, "切换到下一个窗口", "Switch to the next window"),
+        "previous-window" => tr(locale, "切换到上一个窗口", "Switch to the previous window"),
+        "power-on-monitors" => tr(locale, "唤醒显示器", "Wake the displays"),
+        "quit" => tr(locale, "退出桌面会话", "End the desktop session"),
+        "reset-window-height" => tr(locale, "还原窗口高度", "Reset window height"),
+        "screenshot" => tr(locale, "启动交互式区域截图", "Capture a region"),
+        "screenshot-screen" => tr(locale, "截取当前显示器全屏画面", "Capture this display"),
+        "screenshot-window" => tr(locale, "截取当前聚焦窗口", "Capture the focused window"),
+        "set-column-width" => tr(locale, "调整当前列宽", "Adjust column width"),
+        "set-dynamic-cast-monitor" => tr(locale, "将显示器设为共享目标", "Share a display"),
+        "set-dynamic-cast-window" => tr(locale, "将窗口设为共享目标", "Share a window"),
+        "set-window-height" => tr(locale, "调整当前窗口高度", "Adjust window height"),
+        "show-hotkey-overlay" => tr(locale, "查看快捷键", "Show shortcuts"),
+        "switch-focus-between-floating-and-tiling" => tr(
+            locale,
+            "在悬浮与平铺窗口间切换焦点",
+            "Switch focus between floating and tiled windows",
+        ),
+        "switch-preset-column-width" => {
+            tr(locale, "循环切换预设列宽比例", "Cycle preset column widths")
         }
-        if lower.contains("clipboard") {
-            return "Toggle Clipboard History".to_string();
+        "switch-preset-column-width-back" => tr(
+            locale,
+            "切换到上一个预设列宽",
+            "Use the previous preset column width",
+        ),
+        "switch-preset-window-height" => tr(
+            locale,
+            "循环切换预设窗口高度",
+            "Cycle preset window heights",
+        ),
+        "toggle-column-tabbed-display" => {
+            tr(locale, "切换列的标签页显示", "Toggle tabs for the column")
         }
-        if lower.contains("launcher") || lower.contains("omniray") {
-            return "Toggle Omni-Ray Launcher".to_string();
+        "toggle-keyboard-shortcuts-inhibit" => {
+            tr(locale, "切换快捷键拦截", "Toggle shortcut inhibition")
         }
-        if lower.contains("studio") || lower.contains("settings") {
-            return "Open NiriDesk Studio Settings".to_string();
-        }
-        if lower.contains("notifications") {
-            return "Toggle Notifications & Calendar".to_string();
-        }
-        if has_ai_word(&lower) {
-            return "Toggle AI Assistant Drawer".to_string();
-        }
-        if lower.contains("ocr") {
-            return "Capture Region Screen OCR".to_string();
-        }
-        if lower.contains("record") {
-            return "Toggle Hardware Screen Recording".to_string();
-        }
-        if lower.contains("lock") {
-            return "Lock Desktop Session".to_string();
-        }
-        return a.to_string();
+        "toggle-overview" => tr(
+            locale,
+            "展开或收起全局工作区概览",
+            "Toggle the workspace overview",
+        ),
+        "toggle-window-floating" => tr(locale, "切换窗口悬浮与平铺模式", "Toggle window floating"),
+        "focus-monitor-left" => tr(locale, "切换到左侧显示器", "Focus the display to the left"),
+        "move-window-to-monitor-left" => tr(
+            locale,
+            "将窗口移到左侧显示器",
+            "Move the window to the display to the left",
+        ),
+        "focus-monitor-right" => tr(locale, "切换到右侧显示器", "Focus the display to the right"),
+        "move-window-to-monitor-right" => tr(
+            locale,
+            "将窗口移到右侧显示器",
+            "Move the window to the display to the right",
+        ),
+        "focus-monitor-up" => tr(locale, "切换到上方显示器", "Focus the display above"),
+        "move-window-to-monitor-up" => tr(
+            locale,
+            "将窗口移到上方显示器",
+            "Move the window to the display above",
+        ),
+        "focus-monitor-down" => tr(locale, "切换到下方显示器", "Focus the display below"),
+        "move-window-to-monitor-down" => tr(
+            locale,
+            "将窗口移到下方显示器",
+            "Move the window to the display below",
+        ),
+        _ => tr(
+            locale,
+            "执行 Niri 合成器快捷动作",
+            "Trigger Compositor Shortcut Action",
+        ),
     }
-    "Trigger Compositor Shortcut Action".to_string()
+    .to_owned()
 }
 
 /// Format a `/proc` process name strictly passing single-language checks in both locales.

@@ -28,19 +28,20 @@ use niridesk_ipc::UiLocale;
 
 use super::AppearanceSyncHooks;
 use crate::domains::{DomainCoordinator, build_group_label, build_section_card};
-use crate::runtime::{StudioInitialData, StudioRuntime};
+use crate::domains::{
+    build_list,
+    niri_settings::{Editors, Form, Group, Key},
+};
+use crate::runtime::StudioRuntime;
 
 use self::helpers::{format_layout_summary, frosted_badge_label, is_frosted_opacity};
 use self::layout_rows::{build_effects_list, build_rail_geometry_list};
-use self::wiring::{
-    register_shell_layout_updater, wire_effects_switches, wire_niri_animations_switch,
-};
+use self::wiring::{register_shell_layout_updater, wire_effects_switches};
 
 /// Build Card `"appearance-shell-layout"` for 4-way rail dock, language, corner profile,
 /// animations, and frosted backdrop blur controls.
 pub(super) fn build_shell_layout_card(
     runtime: &StudioRuntime,
-    initial: &StudioInitialData,
     coord: &DomainCoordinator,
     hooks: &AppearanceSyncHooks,
     loc: UiLocale,
@@ -79,8 +80,9 @@ pub(super) fn build_shell_layout_card(
         "显示与动效",
         "Visuals & Motion",
     )));
-    let effects = build_effects_list(&init_cfg, initial, runtime.read_only_mode, loc);
+    let effects = build_effects_list(&init_cfg, loc);
     body.append(&effects.effects_list);
+    body.append(&Editors::default().build(runtime, coord, loc, Group::Motion, motion));
 
     let status_lbl = gtk4::Label::new(Some(&format_layout_summary(&init_cfg)));
     status_lbl.add_css_class("nd-caption");
@@ -91,7 +93,6 @@ pub(super) fn build_shell_layout_card(
 
     let updating_switches = Rc::new(Cell::new(false));
     wire_effects_switches(runtime, coord, hooks, &effects, &updating_switches);
-    wire_niri_animations_switch(runtime, coord, &effects.niri_anim_switch, &status_lbl, loc);
     register_shell_layout_updater(
         hooks,
         &layout,
@@ -102,4 +103,20 @@ pub(super) fn build_shell_layout_card(
     );
 
     card
+}
+
+/// Compositor motion belongs to the desktop file. It cannot implicitly
+/// switch Studio's reduced motion preference or a sibling layout setting.
+pub(in crate::domains) fn motion(host: &gtk4::Box, form: &Form) {
+    let list = build_list();
+    form.toggle(
+        &list,
+        Key::Motion,
+        Some(tr(
+            form.loc,
+            "控制桌面窗口移动、缩放与切换动画",
+            "Control desktop window and workspace transitions",
+        )),
+    );
+    host.append(&list);
 }

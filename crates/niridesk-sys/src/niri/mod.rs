@@ -3,8 +3,8 @@
 //! Dynamically resolves `niri.*.sock` in `$XDG_RUNTIME_DIR` and `$XDG_CONFIG_HOME/niri/config.kdl`,
 //! maintains `NiriLiveState` via auto-reconnecting `NiriEvent` streams, parses/searches `NiriKeybind`
 //! trees, renders `DisplayOutputConfig`, and manages transactional `NiriSnapshotManager` rollbacks.
-//! Does NOT own `/etc` OS tunables (`system_ops`/`kernel_tunables`) or custom keybind files (`system_identity.rs`).
-//! Safety invariant: `atomic_write_kdl_validated` validates configs via `niri validate` before swapping.
+//! Does NOT own `/etc` OS tunables (`system_ops`/`kernel_tunables`).
+//! Raw KDL writes and undo use the editor's reviewed document and pinned include graph.
 
 use std::env;
 use std::ffi::OsStr;
@@ -25,7 +25,9 @@ mod kdl_keybinds;
 mod kdl_snapshot;
 pub(crate) mod managed_leaf;
 mod models;
+pub mod raw_editor;
 pub(crate) mod reviewed_leaf;
+pub mod shortcuts;
 mod socket_io;
 mod socket_rpc;
 pub mod workspace_session;
@@ -39,10 +41,9 @@ pub use edid_selector::{
 };
 pub use event_stream::{NiriEvent, NiriLiveState, WorkspaceColumnPips, parse_niri_event};
 pub use kdl_keybinds::{parse_niri_keybinds, search_keybinds};
-pub(crate) use kdl_snapshot::validate_kdl_document;
 pub use kdl_snapshot::{
     KdlBackup, KdlBackupDraft, KdlBackupIndex, KdlFileReview, KdlFileStatus, KdlRestoreReview,
-    NiriSnapshotManager, atomic_write_kdl_validated, render_display_settings_kdl,
+    NiriSnapshotManager, render_display_settings_kdl,
     validate_niri_config,
 };
 pub use models::{

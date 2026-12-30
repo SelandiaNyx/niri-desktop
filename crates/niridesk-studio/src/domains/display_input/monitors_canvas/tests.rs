@@ -413,6 +413,7 @@ fn preview_messages_are_localized_and_recovery_failures_are_distinct() {
             Rejected,
             Unverified,
             RecoveryIncomplete,
+            ExternalLayout,
             GuardLost,
         ] {
             let msg = super::preview::message(loc, Err(reason));

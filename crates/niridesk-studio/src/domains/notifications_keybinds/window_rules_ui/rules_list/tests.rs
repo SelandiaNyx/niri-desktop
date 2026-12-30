@@ -1,4 +1,4 @@
-//! Unit tests for `window_rules_ui::rules_list` Bidi display sanitization, error formatting,
+//! Unit tests for `window_rules_ui::rules_list` Bidi display sanitization,
 //! ratio clamping, and pure badge-pipeline safety.
 
 use niridesk_design::validate_single_language_copy;
@@ -15,7 +15,7 @@ use super::actions::{
     DEFAULT_EDIT_OPACITY_RATIO, DEFAULT_EDIT_WIDTH_RATIO, resolve_ratio_editor_state,
 };
 use super::weak_editor::{
-    MAX_RULE_ERROR_DISPLAY_CHARS, clamp_rule_ratio, clamp_rule_ratio_f32, format_error_with_detail,
+    clamp_rule_ratio, clamp_rule_ratio_f32,
     resolve_rule_display_title, sanitize_rule_display_text,
 };
 use crate::domains::sanitize::is_bidi_or_invisible_format;
@@ -76,19 +76,6 @@ fn rule_display_text_sanitizes_bidi_and_control_chars() {
         "Browser"
     );
 
-    // Error detail formatter strips controls/Bidi and omits empty parentheses.
-    assert_eq!(
-        format_error_with_detail("Reload failed", " \u{202E}\n\tbad\x07token\u{200B} "),
-        "Reload failed (badtoken)"
-    );
-    assert_eq!(
-        format_error_with_detail("Reload failed", "bad\x0btoken"),
-        "Reload failed (bad token)"
-    );
-    assert_eq!(
-        format_error_with_detail("Reload failed", "\u{200B}\u{FEFF}\x00"),
-        "Reload failed"
-    );
 }
 
 #[test]
@@ -224,7 +211,7 @@ fn sanitize_rule_display_text_is_idempotent_across_production_caps() {
         "a\u{00A0}\u{2000}\u{2009}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}b",
     ];
     for sample in samples {
-        for cap in [0, 1, 5, 16, 48, 96, 128, MAX_RULE_ERROR_DISPLAY_CHARS] {
+        for cap in [0, 1, 5, 16, 48, 96, 128, 200] {
             let once = sanitize_rule_display_text(sample, cap);
             let twice = sanitize_rule_display_text(&once, cap);
             assert_eq!(once, twice, "not idempotent for cap={cap}: {sample:?}");
@@ -270,79 +257,6 @@ fn resolve_rule_display_title_covers_all_fallback_and_cap_branches() {
         .collect();
     assert_eq!(resolve_rule_display_title(&all_noise, "^fallback$", 96), "^fallback$");
     assert_eq!(resolve_rule_display_title(&all_noise, &all_noise, 96), "");
-}
-
-#[test]
-fn format_error_with_detail_truncates_and_sanitizes_at_exact_cap() {
-    assert_eq!(MAX_RULE_ERROR_DISPLAY_CHARS, 200);
-
-    // Overlong ASCII detail is capped at exactly 200 scalar chars and appends `'…'`.
-    let long_ascii = "e".repeat(260);
-    let formatted = format_error_with_detail("Save failed", &long_ascii);
-    assert_eq!(formatted, format!("Save failed ({}…)", "e".repeat(199)));
-
-    // Exact 200-char detail is preserved verbatim; over-cap with trailing space trims before `'…'`.
-    let exact_ascii = "x".repeat(200);
-    assert_eq!(
-        format_error_with_detail("Save failed", &exact_ascii),
-        format!("Save failed ({exact_ascii})")
-    );
-    let mut boundary_ws = "a".repeat(199);
-    boundary_ws.push_str(" trailing");
-    assert_eq!(
-        format_error_with_detail("Save failed", &boundary_ws),
-        format!("Save failed ({}…)", "a".repeat(199))
-    );
-
-    // Multi-byte UTF-8 detail truncates safely at 200 Unicode scalars with `'…'` and keeps purity.
-    let long_cjk = "错".repeat(250);
-    let zh_fmt = format_error_with_detail("保存失败", &long_cjk);
-    assert_eq!(zh_fmt, format!("保存失败 ({}…)", "错".repeat(199)));
-    assert_eq!(validate_single_language_copy(UiLocale::ZhCn, &zh_fmt), Ok(()));
-    let long_emoji = "⚠".repeat(220);
-    assert_eq!(
-        format_error_with_detail("Save failed", &long_emoji),
-        format!("Save failed ({}…)", "⚠".repeat(199))
-    );
-
-    // Empty / whitespace / all-17-Bidi / all-65-control / all-18-Unicode-WS omit parentheses.
-    let all_noise: String = ALL_17_BIDI_CHARS
-        .into_iter()
-        .chain(all_65_c0_del_c1_controls())
-        .chain(ALL_18_NON_CONTROL_UNICODE_WS)
-        .collect();
-    for empty_detail in [
-        "",
-        "   \r\n\t  ",
-        "\u{202E}\u{200B}\u{FEFF}\x00\x07\x7F",
-        all_noise.as_str(),
-    ] {
-        assert_eq!(format_error_with_detail("Save failed", empty_detail), "Save failed");
-    }
-
-    // CRLF and tabs collapse to single spaces inside parentheses.
-    assert_eq!(
-        format_error_with_detail("Save failed", "line1\r\n\tline2\x0c\u{0085}line3"),
-        "Save failed (line1 line2 line3)"
-    );
-    // Empty `base` with non-empty `detail` omits any leading space.
-    assert_eq!(format_error_with_detail("", "\u{200B}"), "");
-    assert_eq!(format_error_with_detail("", "bad"), "bad");
-    // Localized base + detail obey single-language purity in both locales.
-    assert_eq!(
-        validate_single_language_copy(
-            UiLocale::ZhCn,
-            &format_error_with_detail("重载失败", "权限\u{202E}\n不足\x07")
-        ),
-        Ok(())
-    );
-    assert_eq!(
-        validate_single_language_copy(
-            UiLocale::EnUs,
-            &format_error_with_detail("Reload failed", "permission\u{202E}\n\tdenied\x07")
-        ),
-        Ok(())
-    );
 }
 
 #[test]

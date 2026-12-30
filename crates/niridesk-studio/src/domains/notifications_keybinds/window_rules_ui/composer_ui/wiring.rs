@@ -110,7 +110,7 @@ pub(super) fn build_and_wire_live_validation(
             st.set_text(tr(
                 loc,
                 "窗口正则语法无效，请检查括号、方括号或重复限定符。",
-                "Invalid regex syntax; check brackets, parentheses, or quantifiers.",
+                "Check brackets, parentheses and quantifiers in the regular expression.",
             ));
             btn.set_sensitive(false);
         } else {

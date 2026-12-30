@@ -19,6 +19,7 @@ pub(crate) fn capture(
     let relative = Path::new(match id {
         "niri.workspaces" => crate::workspaces_config::NAMED_WORKSPACES_REL_PATH,
         "niri.custom_binds" => "conf/custom-binds.kdl",
+        "niri.custom_window_rules" => crate::window_rules::CUSTOM_WINDOW_RULES_REL_PATH,
         "niri.input" => "conf/input.kdl",
         "niri.desktop_settings" => "conf/desktop-settings.kdl",
         "niri.local" => "conf/local.kdl",

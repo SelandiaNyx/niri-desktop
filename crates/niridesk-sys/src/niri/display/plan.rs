@@ -142,6 +142,7 @@ impl Plan {
             && self.outputs.iter().all(|(name, old)| {
                 now.get(name).is_some_and(|new| {
                     same_device(old, new)
+                        && old.modes == new.modes
                         && old.current_mode.is_some() == new.current_mode.is_some()
                 })
             })

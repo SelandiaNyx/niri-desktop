@@ -1,13 +1,12 @@
-//! Niri `conf/input.kdl` parser, validator, renderer, and atomic validated writer.
+//! Read and render legacy input documents. Disk edits belong to the reviewed editor.
 //!
 //! - **What this file owns**: [`InputSettingsKdl`] schema, serde defaults, and submodule facade
 //!   re-exporting range validation (`validate.rs`), quote-aware KDL parsing/loading (`parse.rs`),
-//!   and validated rendering/atomic saving (`render.rs`).
+//!   and validated rendering (render.rs).
 //! - **Explicitly does NOT own**: `conf/desktop-settings.kdl` (`desktop_kdl.rs`), monitor output
 //!   geometry (`conf/display-settings.kdl`), or surgical cursor-only patching
 //!   (`theme_publication::FileReview`).
-//! - **Safety invariant**: Every write runs `atomic_write_kdl_validated` (`niri validate -c`),
-//!   and omitted cursor fields fall back to safe defaults (`Adwaita`, `24`, `3000 ms`).
+//! - **Safety invariant**: Display defaults never stand in for a verified file.
 
 mod parse;
 mod render;

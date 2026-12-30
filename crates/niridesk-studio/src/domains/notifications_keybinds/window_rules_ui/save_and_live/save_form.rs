@@ -209,7 +209,7 @@ pub(super) fn build_validated_candidate(
                 tr(
                     loc,
                     "窗口规则参数校验失败，请检查工作区名称或输入是否包含非法换行。",
-                    "Window rule validation failed; check workspace name or remove control characters.",
+                    "Check the workspace name and remove any control characters.",
                 ),
             );
             None

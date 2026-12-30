@@ -4,7 +4,7 @@
 
 use super::super::super::ConfigsAuditHooks;
 use super::super::helpers::format_count_badge;
-use super::super::session::Editor;
+use super::super::session::{Editor, Phase};
 use crate::domains::{score_search_match, set_pill_active};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -96,6 +96,53 @@ fn pin_active(
 }
 
 impl Editor {
+    /// A card jump can race the first catalog scan. Queue only the latest
+    /// request while opening. Never discard a draft or interrupt a review.
+    pub(in super::super) fn open_pending_entry(self: &Rc<Self>) -> bool {
+        let Some(id) = self.pending_entry.take() else {
+            return false;
+        };
+        if self.dirty() || !self.gate.idle() || self.runtime.read_only_mode {
+            self.open_notice(
+                tr(
+                    self.loc,
+                    "请先处理当前编辑，原文已保留。",
+                    "Finish your current edit first. Your text was kept.",
+                ),
+                false,
+            );
+            return true;
+        }
+        let Some(category) = self
+            .catalog
+            .borrow()
+            .iter()
+            .find(|e| e.id == id)
+            .map(|e| e.category)
+        else {
+            self.open_notice(
+                tr(
+                    self.loc,
+                    "当前配置列表中没有此文件。",
+                    "This file is missing from the current catalog.",
+                ),
+                true,
+            );
+            return true;
+        };
+        // Keep a user's search query intact. after_install pins this exact
+        // file to the dropdown even if the query excludes it.
+        self.category.set(category);
+        for (cat, button) in &self.ui.categories {
+            if let Some(button) = button.upgrade() {
+                set_pill_active(&button, *cat == category);
+            }
+        }
+        self.filter_pending.set(false);
+        self.request_open(id);
+        true
+    }
+
     pub(super) fn restore_selection(&self) {
         if let Some(dd) = self.ui.file.upgrade() {
             let id = self
@@ -196,6 +243,16 @@ impl Editor {
     }
 
     pub(in super::super) fn wire_navigation(self: &Rc<Self>, hooks: &ConfigsAuditHooks) {
+        let weak = Rc::downgrade(self);
+        self.coord.open_config_hook.replace(Some(Rc::new(move |id| {
+            let Some(editor) = weak.upgrade().filter(|e| e.gate.phase() != Phase::Closed) else {
+                return;
+            };
+            editor.pending_entry.replace(Some(id.to_owned()));
+            if editor.gate.phase() != Phase::Opening {
+                editor.open_pending_entry();
+            }
+        })));
         if let Some(view) = self.ui.view.upgrade() {
             let weak = Rc::downgrade(self);
             view.buffer().connect_changed(move |_| {

@@ -1,21 +1,12 @@
-//! Headless unit tests for `display_input::niri_overview_gestures` finite-guarded clamping helpers.
-//!
-//! - **What this file owns**: Pure Rust assertions verifying `clamp_overview_zoom`,
-//!   `clamp_dnd_trigger_px`, and `prepare_overview_gestures_pair` against `NaN` variants, `±Inf`,
-//!   `-0.0`, subnormals, extreme floats, halfway rounding boundaries, epsilon neighbors, fixed
-//!   points, monotonicity, idempotence, fallback clamping/ignoring, `OverviewSettingsKdl` range
-//!   alignment for `0.25..=1.0`, and pre-write dual-file validation without requiring GTK
-//!   initialization, D-Bus, or a compositor.
-//! - **Explicitly does NOT touch**: Never spawns GTK widgets, never writes KDL files, and never
-//!   invokes `NiriClient`.
+//! Pure slider boundaries and color entry safety. The reviewed file and
+//! transaction checks run in the backend against synthetic Niri trees.
 
+use crate::domains::niri_settings::{Key, Value};
 use niridesk_design::{tr, validate_single_language_copy};
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{
-    DesktopSettingsKdl, GesturesSettingsKdl, InputSettingsKdl, OverviewSettingsKdl,
-};
+use niridesk_sys::OverviewSettingsKdl;
 
-use super::{clamp_dnd_trigger_px, clamp_overview_zoom, prepare_overview_gestures_pair};
+use super::{clamp_dnd_trigger_px, clamp_overview_zoom};
 
 /// Canonical 17 Unicode Bidi override/isolate/mark and invisible format scalars (ascending).
 const ALL_17_BIDI_CHARS: [char; 17] = [
@@ -53,7 +44,10 @@ fn clamp_overview_zoom_handles_non_finite_values() {
     ] {
         let out = clamp_overview_zoom(bad);
         assert!(out.is_finite());
-        assert!((out - 0.5).abs() < 1e-12, "expected 0.5 for {bad:?}, got {out}");
+        assert!(
+            (out - 0.5).abs() < 1e-12,
+            "expected 0.5 for {bad:?}, got {out}"
+        );
     }
 }
 
@@ -75,10 +69,20 @@ fn clamp_overview_zoom_clamps_bounds_and_extremes() {
 fn clamp_overview_zoom_handles_negative_zero_subnormals_and_epsilons() {
     let min_subnormal = f64::from_bits(1);
     let neg_subnormal = f64::from_bits(0x8000_0000_0000_0001);
-    for small in [-0.0, 0.0, min_subnormal, neg_subnormal, f64::MIN_POSITIVE, -f64::MIN_POSITIVE] {
+    for small in [
+        -0.0,
+        0.0,
+        min_subnormal,
+        neg_subnormal,
+        f64::MIN_POSITIVE,
+        -f64::MIN_POSITIVE,
+    ] {
         let out = clamp_overview_zoom(small);
         assert!(out.is_finite() && out.is_sign_positive());
-        assert!((out - 0.25).abs() < 1e-12, "expected 0.25 for {small:?}, got {out}");
+        assert!(
+            (out - 0.25).abs() < 1e-12,
+            "expected 0.25 for {small:?}, got {out}"
+        );
     }
 
     assert!((clamp_overview_zoom(0.25 - f64::EPSILON) - 0.25).abs() < 1e-12);
@@ -125,7 +129,10 @@ fn clamp_overview_zoom_is_bounded_grid_aligned_monotonic_and_idempotent() {
         let raw = f64::from(i) / 1000.0;
         let out = clamp_overview_zoom(raw);
         assert!(out.is_finite());
-        assert!((0.25..=1.0).contains(&out), "out of bounds for {raw}: {out}");
+        assert!(
+            (0.25..=1.0).contains(&out),
+            "out of bounds for {raw}: {out}"
+        );
 
         // Must lie on the 0.01 grid.
         let scaled = out * 100.0;
@@ -173,7 +180,10 @@ fn clamp_overview_zoom_matches_schema_range() {
             zoom: Some(z),
             ..OverviewSettingsKdl::default()
         };
-        assert!(ov.validate_ranges().is_ok(), "schema rejected {z} (from {raw})");
+        assert!(
+            ov.validate_ranges().is_ok(),
+            "schema rejected {z} (from {raw})"
+        );
     }
 
     // Confirm raw schema lower bound remains 0.25 while clamping lifts 0.1 up to 0.25.
@@ -183,58 +193,6 @@ fn clamp_overview_zoom_matches_schema_range() {
         ..OverviewSettingsKdl::default()
     };
     assert!(ov_low.validate_ranges().is_err());
-}
-
-#[test]
-fn prepare_overview_gestures_pair_validates_both_before_write() {
-    let orig_desk = DesktopSettingsKdl {
-        gaps: 12,
-        ..DesktopSettingsKdl::default()
-    };
-    let orig_input = InputSettingsKdl {
-        repeat_rate: 45,
-        ..InputSettingsKdl::default()
-    };
-
-    let valid_ov = OverviewSettingsKdl {
-        zoom: Some(0.5),
-        backdrop_color: Some("#1e1e2e".to_string()),
-        workspace_shadow_enabled: Some(true),
-    };
-    let valid_gest = GesturesSettingsKdl {
-        hot_corners_top_left: true,
-        dnd_edge_view_scroll_trigger_width: 40,
-        ..GesturesSettingsKdl::default()
-    };
-
-    let (desk, input) =
-        prepare_overview_gestures_pair(&orig_desk, &orig_input, valid_ov.clone(), valid_gest.clone())
-            .expect("valid pair must succeed");
-    assert_eq!(desk.gaps, 12);
-    assert_eq!(desk.overview, valid_ov);
-    assert_eq!(input.repeat_rate, 45);
-    assert_eq!(input.gestures, valid_gest);
-
-    // Invalid overview zoom rejects the pair.
-    let bad_ov = OverviewSettingsKdl {
-        zoom: Some(0.1),
-        ..OverviewSettingsKdl::default()
-    };
-    assert!(prepare_overview_gestures_pair(&orig_desk, &orig_input, bad_ov, valid_gest.clone()).is_err());
-
-    // Invalid overview color rejects the pair.
-    let bad_color_ov = OverviewSettingsKdl {
-        backdrop_color: Some("not-a-color".to_string()),
-        ..OverviewSettingsKdl::default()
-    };
-    assert!(prepare_overview_gestures_pair(&orig_desk, &orig_input, bad_color_ov, valid_gest).is_err());
-
-    // Invalid gesture range rejects the pair even when overview is valid.
-    let bad_gest = GesturesSettingsKdl {
-        dnd_edge_view_scroll_trigger_width: 0,
-        ..GesturesSettingsKdl::default()
-    };
-    assert!(prepare_overview_gestures_pair(&orig_desk, &orig_input, valid_ov, bad_gest).is_err());
 }
 
 #[test]
@@ -291,14 +249,26 @@ fn clamp_dnd_trigger_px_clamps_and_rounds_within_bounds() {
 fn clamp_dnd_trigger_px_handles_subnormals() {
     let min_subnormal = f64::from_bits(1);
     let neg_subnormal = f64::from_bits(0x8000_0000_0000_0001);
-    for tiny in [min_subnormal, neg_subnormal, f64::MIN_POSITIVE, -f64::MIN_POSITIVE] {
+    for tiny in [
+        min_subnormal,
+        neg_subnormal,
+        f64::MIN_POSITIVE,
+        -f64::MIN_POSITIVE,
+    ] {
         assert_eq!(clamp_dnd_trigger_px(tiny, 30), 1);
     }
 }
 
 #[test]
 fn clamp_dnd_trigger_px_ignores_fallback_for_all_finite_inputs() {
-    for (raw, expected) in [(-10.0, 1), (0.0, 1), (42.4, 42), (42.5, 43), (500.0, 500), (900.0, 500)] {
+    for (raw, expected) in [
+        (-10.0, 1),
+        (0.0, 1),
+        (42.4, 42),
+        (42.5, 43),
+        (500.0, 500),
+        (900.0, 500),
+    ] {
         for fb in [0_u32, 1, 30, 250, 500, 999, u32::MAX] {
             assert_eq!(
                 clamp_dnd_trigger_px(raw, fb),
@@ -323,7 +293,10 @@ fn clamp_dnd_trigger_px_is_bounded_monotonic_and_idempotent() {
         let raw = f64::from(i) / 10.0;
         let out = clamp_dnd_trigger_px(raw, 30);
         assert!((1..=500).contains(&out), "out of bounds for {raw}: {out}");
-        assert!(out >= prev, "monotonicity violated at {raw}: {out} < {prev}");
+        assert!(
+            out >= prev,
+            "monotonicity violated at {raw}: {out} < {prev}"
+        );
         prev = out;
         assert_eq!(
             clamp_dnd_trigger_px(f64::from(out), 999),
@@ -334,204 +307,97 @@ fn clamp_dnd_trigger_px_is_bounded_monotonic_and_idempotent() {
 }
 
 #[test]
-fn prepare_overview_gestures_pair_backdrop_color_hex_and_empty_boundaries() {
-    let orig_desk = DesktopSettingsKdl {
-        gaps: 16,
-        ..DesktopSettingsKdl::default()
-    };
-    let orig_input = InputSettingsKdl {
-        repeat_rate: 50,
-        ..InputSettingsKdl::default()
-    };
-    let desk_before = orig_desk.clone();
-    let input_before = orig_input.clone();
-
-    for ok_color in [
-        None,
-        Some(""),
-        Some("   "),
-        Some("#1e1e2e"),
-        Some("#1E1E2E"),
-        Some("#1e1e2eff"),
-        Some("#00000000"),
-        Some("#FFFFFFFF"),
-        Some("  #1e1e2e  "),
-    ] {
-        let ov = OverviewSettingsKdl {
-            backdrop_color: ok_color.map(str::to_string),
-            ..OverviewSettingsKdl::default()
-        };
-        let (desk, input) = prepare_overview_gestures_pair(
-            &orig_desk,
-            &orig_input,
-            ov.clone(),
-            GesturesSettingsKdl::default(),
-        )
-        .unwrap_or_else(|e| panic!("expected valid backdrop_color {ok_color:?}, got {e}"));
-        assert_eq!(desk.gaps, 16);
-        assert_eq!(input.repeat_rate, 50);
-        assert_eq!(desk.overview, ov);
-    }
-
-    for bad_color in [
-        "#",
-        "#123",
-        "#1234",
-        "#12345",
-        "#1234567",
-        "#123456789",
-        "1e1e2e",
-        "#1e1e2g",
-        "red",
-        "##1e1e2e",
-        "#1e 1e2e",
-    ] {
-        let ov = OverviewSettingsKdl {
-            backdrop_color: Some(bad_color.to_string()),
-            ..OverviewSettingsKdl::default()
-        };
-        assert!(
-            prepare_overview_gestures_pair(
-                &orig_desk,
-                &orig_input,
-                ov,
-                GesturesSettingsKdl::default(),
-            )
-            .is_err(),
-            "expected invalid backdrop_color {bad_color:?} to be rejected"
-        );
-    }
-
-    // Inputs remain unmodified across both Ok and Err paths.
-    assert_eq!(orig_desk, desk_before);
-    assert_eq!(orig_input, input_before);
-}
-
-#[test]
-fn prepare_overview_gestures_pair_backdrop_color_bidi_controls_and_unicode_ws() {
+fn backdrop_color_bidi_controls_and_unicode_ws() {
     let controls = all_65_controls();
     assert_eq!(ALL_17_BIDI_CHARS.len(), 17);
     assert_eq!(NON_CONTROL_UNICODE_WS_18.len(), 18);
     assert_eq!(controls.len(), 65);
-    assert!(NON_CONTROL_UNICODE_WS_18.iter().all(|c| c.is_whitespace() && !c.is_control()));
+    assert!(
+        NON_CONTROL_UNICODE_WS_18
+            .iter()
+            .all(|c| c.is_whitespace() && !c.is_control())
+    );
 
-    let orig_desk = DesktopSettingsKdl::default();
-    let orig_input = InputSettingsKdl::default();
     let check = |color: String| {
-        prepare_overview_gestures_pair(
-            &orig_desk,
-            &orig_input,
-            OverviewSettingsKdl {
-                backdrop_color: Some(color),
-                ..OverviewSettingsKdl::default()
-            },
-            GesturesSettingsKdl::default(),
-        )
+        Key::Backdrop
+            .accepts(&Value::Choice(color))
+            .then_some(())
+            .ok_or(())
     };
 
     for ch in ALL_17_BIDI_CHARS {
-        assert!(check(ch.to_string()).is_err(), "bidi U+{:04X} alone", ch as u32);
-        assert!(check(format!("{ch}#1e1e2e")).is_err(), "bidi U+{:04X} prefix", ch as u32);
-        assert!(check(format!("#1e1{ch}e2e")).is_err(), "bidi U+{:04X} infix", ch as u32);
-        assert!(check(format!("#1e1e2e{ch}")).is_err(), "bidi U+{:04X} suffix", ch as u32);
-    }
-
-    for ch in controls {
-        assert!(check(ch.to_string()).is_err(), "ctrl U+{:04X} alone", ch as u32);
-        assert!(check(format!("{ch}#1e1e2e")).is_err(), "ctrl U+{:04X} prefix", ch as u32);
-        assert!(check(format!("#1e1{ch}e2e")).is_err(), "ctrl U+{:04X} infix", ch as u32);
-        assert!(check(format!("#1e1e2e{ch}")).is_err(), "ctrl U+{:04X} suffix", ch as u32);
-    }
-
-    for ch in NON_CONTROL_UNICODE_WS_18 {
-        assert!(check(ch.to_string()).is_err(), "unicode-ws U+{:04X} alone", ch as u32);
-        assert!(check(format!("{ch}#1e1e2e")).is_err(), "unicode-ws U+{:04X} prefix", ch as u32);
-        assert!(check(format!("#1e1{ch}e2e")).is_err(), "unicode-ws U+{:04X} infix", ch as u32);
-        assert!(check(format!("#1e1e2e{ch}")).is_err(), "unicode-ws U+{:04X} suffix", ch as u32);
-        assert!(check(format!("{ch}#1e1e2e{ch}")).is_err(), "unicode-ws U+{:04X} wrap", ch as u32);
-    }
-}
-
-#[test]
-fn prepare_overview_gestures_pair_zoom_and_gesture_exact_boundaries() {
-    let orig_desk = DesktopSettingsKdl::default();
-    let orig_input = InputSettingsKdl::default();
-
-    for z in [0.25, 0.5, 1.0] {
-        let ov = OverviewSettingsKdl {
-            zoom: Some(z),
-            ..OverviewSettingsKdl::default()
-        };
-        assert!(prepare_overview_gestures_pair(&orig_desk, &orig_input, ov, GesturesSettingsKdl::default()).is_ok());
-    }
-    for bad_z in [
-        0.25 - f64::EPSILON,
-        1.0 + f64::EPSILON,
-        0.0,
-        -0.25,
-        f64::NAN,
-        f64::INFINITY,
-        f64::NEG_INFINITY,
-    ] {
-        let ov = OverviewSettingsKdl {
-            zoom: Some(bad_z),
-            ..OverviewSettingsKdl::default()
-        };
         assert!(
-            prepare_overview_gestures_pair(&orig_desk, &orig_input, ov, GesturesSettingsKdl::default()).is_err(),
-            "zoom {bad_z:?} should be rejected"
+            check(ch.to_string()).is_err(),
+            "bidi U+{:04X} alone",
+            ch as u32
+        );
+        assert!(
+            check(format!("{ch}#1e1e2e")).is_err(),
+            "bidi U+{:04X} prefix",
+            ch as u32
+        );
+        assert!(
+            check(format!("#1e1{ch}e2e")).is_err(),
+            "bidi U+{:04X} infix",
+            ch as u32
+        );
+        assert!(
+            check(format!("#1e1e2e{ch}")).is_err(),
+            "bidi U+{:04X} suffix",
+            ch as u32
         );
     }
 
-    let check_gest = |mutate: fn(&mut GesturesSettingsKdl)| {
-        let mut g = GesturesSettingsKdl::default();
-        mutate(&mut g);
-        prepare_overview_gestures_pair(&orig_desk, &orig_input, OverviewSettingsKdl::default(), g)
-    };
-    assert!(check_gest(|g| g.dnd_edge_view_scroll_trigger_width = 0).is_err());
-    assert!(check_gest(|g| g.dnd_edge_view_scroll_trigger_width = 1).is_ok());
-    assert!(check_gest(|g| g.dnd_edge_view_scroll_trigger_width = 500).is_ok());
-    assert!(check_gest(|g| g.dnd_edge_view_scroll_trigger_width = 501).is_err());
-    assert!(check_gest(|g| g.dnd_edge_view_scroll_trigger_width = u32::MAX).is_err());
+    for ch in controls {
+        assert!(
+            check(ch.to_string()).is_err(),
+            "ctrl U+{:04X} alone",
+            ch as u32
+        );
+        assert!(
+            check(format!("{ch}#1e1e2e")).is_err(),
+            "ctrl U+{:04X} prefix",
+            ch as u32
+        );
+        assert!(
+            check(format!("#1e1{ch}e2e")).is_err(),
+            "ctrl U+{:04X} infix",
+            ch as u32
+        );
+        assert!(
+            check(format!("#1e1e2e{ch}")).is_err(),
+            "ctrl U+{:04X} suffix",
+            ch as u32
+        );
+    }
 
-    assert!(check_gest(|g| g.dnd_edge_workspace_switch_trigger_height = 0).is_err());
-    assert!(check_gest(|g| g.dnd_edge_workspace_switch_trigger_height = 1).is_ok());
-    assert!(check_gest(|g| g.dnd_edge_workspace_switch_trigger_height = 500).is_ok());
-    assert!(check_gest(|g| g.dnd_edge_workspace_switch_trigger_height = 501).is_err());
-    assert!(check_gest(|g| g.dnd_edge_workspace_switch_trigger_height = u32::MAX).is_err());
-
-    assert!(check_gest(|g| g.dnd_edge_view_scroll_delay_ms = 0).is_ok());
-    assert!(check_gest(|g| g.dnd_edge_view_scroll_delay_ms = 5000).is_ok());
-    assert!(check_gest(|g| g.dnd_edge_view_scroll_delay_ms = 5001).is_err());
-    assert!(check_gest(|g| g.dnd_edge_view_scroll_delay_ms = u32::MAX).is_err());
-
-    assert!(check_gest(|g| g.dnd_edge_workspace_switch_delay_ms = 0).is_ok());
-    assert!(check_gest(|g| g.dnd_edge_workspace_switch_delay_ms = 5000).is_ok());
-    assert!(check_gest(|g| g.dnd_edge_workspace_switch_delay_ms = 5001).is_err());
-    assert!(check_gest(|g| g.dnd_edge_workspace_switch_delay_ms = u32::MAX).is_err());
-
-    assert!(check_gest(|g| g.dnd_edge_view_scroll_max_speed = 0).is_err());
-    assert!(check_gest(|g| g.dnd_edge_view_scroll_max_speed = 1).is_ok());
-    assert!(check_gest(|g| g.dnd_edge_view_scroll_max_speed = 10_000).is_ok());
-    assert!(check_gest(|g| g.dnd_edge_view_scroll_max_speed = 10_001).is_err());
-    assert!(check_gest(|g| g.dnd_edge_view_scroll_max_speed = u32::MAX).is_err());
-
-    assert!(check_gest(|g| g.dnd_edge_workspace_switch_max_speed = 0).is_err());
-    assert!(check_gest(|g| g.dnd_edge_workspace_switch_max_speed = 1).is_ok());
-    assert!(check_gest(|g| g.dnd_edge_workspace_switch_max_speed = 10_000).is_ok());
-    assert!(check_gest(|g| g.dnd_edge_workspace_switch_max_speed = 10_001).is_err());
-    assert!(check_gest(|g| g.dnd_edge_workspace_switch_max_speed = u32::MAX).is_err());
-
-    // Both invalid simultaneously still rejects cleanly.
-    let bad_ov = OverviewSettingsKdl {
-        zoom: Some(2.0),
-        ..OverviewSettingsKdl::default()
-    };
-    let bad_gest = GesturesSettingsKdl {
-        dnd_edge_view_scroll_max_speed: 0,
-        ..GesturesSettingsKdl::default()
-    };
-    assert!(prepare_overview_gestures_pair(&orig_desk, &orig_input, bad_ov, bad_gest).is_err());
+    for ch in NON_CONTROL_UNICODE_WS_18 {
+        assert!(
+            check(ch.to_string()).is_err(),
+            "unicode-ws U+{:04X} alone",
+            ch as u32
+        );
+        assert!(
+            check(format!("{ch}#1e1e2e")).is_err(),
+            "unicode-ws U+{:04X} prefix",
+            ch as u32
+        );
+        assert!(
+            check(format!("#1e1{ch}e2e")).is_err(),
+            "unicode-ws U+{:04X} infix",
+            ch as u32
+        );
+        assert!(
+            check(format!("#1e1e2e{ch}")).is_err(),
+            "unicode-ws U+{:04X} suffix",
+            ch as u32
+        );
+        assert!(
+            check(format!("{ch}#1e1e2e{ch}")).is_err(),
+            "unicode-ws U+{:04X} wrap",
+            ch as u32
+        );
+    }
 }
 
 #[test]
@@ -563,11 +429,11 @@ fn overview_gestures_static_ui_copy_is_pure_single_language() {
             tr(loc, "总览视图与边缘手势", "Overview & Edge Gestures"),
             tr(
                 loc,
-                "配置工作区总览缩放、背景色与阴影，以及四角热角和拖拽边缘滚动手势；保存前自动执行语法校验。",
-                "Configure workspace overview zoom, backdrop color, and shadows plus hot corners and drag edge gestures with pre-save validation.",
+                "总览与手势分别保存。预览使用当前桌面设置。",
+                "Save overview and gestures separately. Preview uses current desktop settings.",
             ),
             tr(loc, "预览总览", "Toggle Overview"),
-            tr(loc, "保存总览与手势", "Save Settings"),
+            tr(loc, "检查更改", "Review"),
             tr(loc, "总览缩放比例", "Overview Zoom"),
             tr(loc, "总览背景色", "Overview Backdrop Color"),
             tr(loc, "总览工作区阴影", "Overview Workspace Shadow"),
@@ -581,10 +447,14 @@ fn overview_gestures_static_ui_copy_is_pure_single_language() {
             tr(loc, "右下", "BR"),
             tr(loc, "拖拽窗口至左右边缘自动滚动", "DnD Edge View Scroll"),
             tr(loc, "触发宽度（像素）", "Trigger width (px)"),
-            tr(loc, "拖拽窗口至上下边缘切换工作区", "DnD Edge Workspace Switch"),
+            tr(
+                loc,
+                "拖拽窗口至上下边缘切换工作区",
+                "DnD Edge Workspace Switch",
+            ),
             tr(loc, "触发高度（像素）", "Trigger height (px)"),
             tr(loc, "高级拖拽边缘手势参数", "Advanced Drag Edge Gestures"),
-            tr(loc, "已校验并生效", "Validated & Applied"),
+            tr(loc, "已保存", "Saved"),
             tr(loc, "保存失败", "Save Failed"),
         ];
         for copy in labels {
@@ -593,7 +463,9 @@ fn overview_gestures_static_ui_copy_is_pure_single_language() {
                 Ok(()),
                 "invalid copy ({loc:?}): {copy:?}"
             );
-            assert!(!copy.chars().any(|c| c.is_control() || ALL_17_BIDI_CHARS.contains(&c) || NON_CONTROL_UNICODE_WS_18.contains(&c)));
+            assert!(!copy.chars().any(|c| c.is_control()
+                || ALL_17_BIDI_CHARS.contains(&c)
+                || NON_CONTROL_UNICODE_WS_18.contains(&c)));
         }
     }
 }

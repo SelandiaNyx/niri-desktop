@@ -33,7 +33,7 @@ impl Record {
             parent: change.parent,
             key: change.key.clone(),
             version: change.version(&change.before),
-            original: change.original()?.to_owned(),
+            original: change.backup()?.to_owned(),
         })
     }
 }

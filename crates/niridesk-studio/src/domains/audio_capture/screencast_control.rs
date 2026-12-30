@@ -9,7 +9,7 @@ use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::{StudioTab, UiLocale};
 use niridesk_sys::niri::cast_review::{CastIssue, CastPlan, CastReview, ChoiceKind};
-use niridesk_sys::{NiriCast, NiriCastKind, NiriCastTarget, load_custom_window_rules};
+use niridesk_sys::{NiriCast, NiriCastKind, NiriCastTarget, window_rules::Snapshot};
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -157,36 +157,32 @@ impl Session {
     }
 
     fn rule_count(self: &Rc<Self>, generation: u64) {
-        let path = self.runtime.niri_root_config.clone();
+        let manager = self.runtime.config_mgr.clone();
         let state = Rc::clone(self);
         self.coord.spawn_scoped(
             &self.runtime,
             async move {
-                tokio::task::spawn_blocking(move || {
-                    let dir = path.parent().filter(|dir| dir.is_absolute())?;
-                    let n = load_custom_window_rules(dir)
-                        .into_iter()
+                // Counts describe the verified Studio block. Manual rules,
+                // later overrides and actual window matching remain unknown.
+                Snapshot::open(&manager).await.ok().map(|source| {
+                    source
+                        .rows()
+                        .iter()
                         .filter(|rule| rule.enabled && rule.block_out_from_screencast)
-                        .count();
-                    // The legacy parser also returns an empty list on read and
-                    // parse failures. Never infer zero effective protections.
-                    (n > 0).then_some(n)
+                        .count()
                 })
-                .await
-                .ok()
-                .flatten()
             },
             move |n| {
                 if generation == state.generation.get()
                     && let Some(label) = state.rules.upgrade()
                 {
                     let title = match (state.loc, n) {
-                        (UiLocale::ZhCn, Some(n)) => format!("读到 {n} 条已启用的防投屏规则"),
-                        (UiLocale::EnUs, Some(n)) => format!("Read {n} enabled sharing rule(s)"),
+                        (UiLocale::ZhCn, Some(n)) => format!("自定义遮蔽规则已启用 {n} 条"),
+                        (UiLocale::EnUs, Some(n)) => format!("{n} custom capture rule(s) enabled"),
                         (loc, None) => tr(
                             loc,
-                            "未读到已启用的防投屏规则",
-                            "No enabled sharing rules found",
+                            "无法核实自定义遮蔽规则",
+                            "Custom capture rules unavailable",
                         )
                         .to_owned(),
                     };

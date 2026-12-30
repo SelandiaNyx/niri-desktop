@@ -2,6 +2,7 @@
 //! One catalog ID, one verified leaf, one history. No fallback to another
 //! file, guessed active graph, or second journal. Use on workers only.
 
+use crate::niri::{NiriClient, managed_leaf};
 use crate::system_ops::{ConfigDocument, ConfigFilesManager, SystemOpsError};
 use std::{
     io::{self, ErrorKind},
@@ -29,9 +30,6 @@ impl Leaf {
     }
 }
 
-fn stale() -> SystemOpsError {
-    io::Error::from(ErrorKind::AlreadyExists).into()
-}
 fn protected() -> SystemOpsError {
     io::Error::from(ErrorKind::PermissionDenied).into()
 }
@@ -40,7 +38,6 @@ fn protected() -> SystemOpsError {
 pub(crate) struct Document {
     manager: ConfigFilesManager,
     original: ConfigDocument,
-    leaf: Leaf,
     source: Option<PathBuf>,
 }
 
@@ -60,7 +57,6 @@ impl Document {
         Ok(Self {
             manager: manager.clone(),
             original: doc,
-            leaf,
             source,
         })
     }
@@ -75,8 +71,8 @@ impl Document {
     }
     pub fn proposed(self, proposal: Option<String>) -> Edit {
         Edit {
+            change: managed_leaf::Edit::new(&self.original, proposal),
             doc: self,
-            proposal,
         }
     }
 }
@@ -85,36 +81,25 @@ impl Document {
 /// set. None means "use this document's exact receipt", never "delete".
 pub(crate) struct Edit {
     pub doc: Document,
-    proposal: Option<String>,
+    change: managed_leaf::Edit,
 }
 
 impl Edit {
     pub async fn validate(&self) -> Result<(), SystemOpsError> {
-        let Document {
-            manager, original, ..
-        } = &self.doc;
-        match &self.proposal {
-            Some(text) => manager.validate_document(original, text).await,
-            None => manager.validate_undo_document(original).await,
-        }
+        self.change.validate(&self.doc.manager).await
     }
-    pub async fn apply(self) -> Result<Document, SystemOpsError> {
-        let Document {
-            manager,
-            original,
-            leaf,
-            ..
-        } = self.doc;
-        let after = match self.proposal {
-            Some(text) => manager.save_document(&original, &text).await?,
-            None => manager.undo_document(&original).await?,
-        };
-        // The transaction validated the include graph under its lock.
-        // A later change before projection must not acquire our undo badge.
-        let readback = Document::open(&manager, leaf)?;
-        if !after.same_revision(&readback.original) {
-            return Err(stale());
-        }
-        Ok(readback)
+    pub async fn apply(self) -> Result<(), SystemOpsError> {
+        self.apply_observing(None).await.map(drop)
+    }
+    pub async fn apply_observing(
+        self,
+        client: Option<&NiriClient>,
+    ) -> Result<bool, SystemOpsError> {
+        // The event stream is passive. A timeout cannot reinstate old
+        // settings or turn a successful disk write into a second save.
+        self.change
+            .apply(&self.doc.manager, client)
+            .await
+            .map(|(_, observed)| observed)
     }
 }

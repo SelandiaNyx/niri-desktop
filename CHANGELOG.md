@@ -5,6 +5,12 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Studio desktop controls
+
+- Review a single shortcut, window rule or group of desktop preferences before writing it. Preserve handwritten KDL and keep executable arguments out of the search index. Ask separately before extending lock-screen access.
+- Validate both sides of raw include changes and restrict layout reset and recovery to verifiable fields. Route output changes through the timed display preview.
+- During cancellation preserve other controllers’ observed changes, including edits to a neighbouring display. Report incomplete recovery if the layout cannot be verified.
+
 ### Desktop stress tests
 
 - Bind every stress client to an ephemeral Shell and its private notification and tray owners before warm-up. Reuse the verified Wayland connection and require explicit permission for virtual input.

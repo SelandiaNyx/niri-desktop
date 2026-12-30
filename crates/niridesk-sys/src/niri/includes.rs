@@ -20,10 +20,10 @@ use std::{
 };
 
 const MAX_BYTES: usize = 512 * 1024;
-const MAX_ALL: usize = 8 * 1024 * 1024;
-const MAX_FILES: usize = 128;
-const MAX_DEPTH: usize = 16;
-const CONFIG: &str = "config.kdl";
+pub(super) const MAX_ALL: usize = 8 * 1024 * 1024;
+pub(super) const MAX_FILES: usize = 128;
+pub(super) const MAX_DEPTH: usize = 16;
+pub(super) const CONFIG: &str = "config.kdl";
 
 fn invalid() -> io::Error {
     ErrorKind::InvalidData.into()
@@ -87,6 +87,29 @@ pub(super) fn relative(raw: &str) -> io::Result<&Path> {
         return Err(invalid());
     }
     Ok(path)
+}
+
+/// Resolve paths relative to the referring file. Reject unknown or repeated
+/// properties so optionality cannot be read differently by the two parsers.
+pub(super) fn reference(parent: &Path, node: &kdl::KdlNode) -> io::Result<(PathBuf, bool)> {
+    if node.get(1).is_some() || node.children().is_some() {
+        return Err(invalid());
+    }
+    let name = node
+        .get(0)
+        .and_then(|e| e.value().as_string())
+        .ok_or_else(invalid)?;
+    let optional = match node.get("optional") {
+        Some(e) => e.value().as_bool().ok_or_else(invalid)?,
+        None => false,
+    };
+    if node.entries().len() != 1 + usize::from(node.get("optional").is_some()) {
+        return Err(invalid());
+    }
+    Ok((
+        parent.parent().ok_or_else(invalid)?.join(relative(name)?),
+        optional,
+    ))
 }
 
 /// Verify one bound member without requiring a complete graph, including
@@ -154,6 +177,18 @@ pub(super) fn read(root: &Path, rel: &Path) -> io::Result<Option<Snapshot>> {
 pub(crate) struct Tree {
     root: Anchor,
     members: BTreeMap<PathBuf, Option<Snapshot>>,
+    // The display trial deliberately does not create conf/ until the user
+    // chooses Keep. Other publishers retain their existing directory rules.
+    sparse: bool,
+}
+
+fn member(root: &Path, path: &Path, missing_parent: bool) -> io::Result<Option<Snapshot>> {
+    match read(root, path) {
+        // ENOENT alone denotes a vacant slot. A symlink, redirected
+        // mount, permission error or non-directory is still a refusal.
+        Err(e) if missing_parent && e.kind() == ErrorKind::NotFound => Ok(None),
+        result => result,
+    }
 }
 
 impl Tree {
@@ -172,6 +207,23 @@ impl Tree {
         target: &Path,
         expected: Option<&Snapshot>,
     ) -> io::Result<Self> {
+        Self::collect(config, target, expected, false)
+    }
+
+    pub(super) fn for_display(
+        config: &Path,
+        target: &Path,
+        expected: Option<&Snapshot>,
+    ) -> io::Result<Self> {
+        Self::collect(config, target, expected, true)
+    }
+
+    fn collect(
+        config: &Path,
+        target: &Path,
+        expected: Option<&Snapshot>,
+        sparse: bool,
+    ) -> io::Result<Self> {
         let root = Anchor::open(config)?;
         let mut members = BTreeMap::new();
         let mut queue = vec![(PathBuf::from(CONFIG), false, 0_usize)];
@@ -180,28 +232,17 @@ impl Tree {
             if depth > MAX_DEPTH || members.len() >= MAX_FILES || members.contains_key(&rel) {
                 return Err(invalid());
             }
-            let source = read(&root.canonical, &rel)?;
+            let source = member(&root.canonical, &rel, sparse && optional)?;
             if let Some(snapshot) = source.as_ref() {
                 budget = budget
                     .checked_sub(snapshot.data.len())
                     .ok_or_else(invalid)?;
                 let doc = parse(std::str::from_utf8(&snapshot.data).map_err(|_| invalid())?)?;
                 for node in doc.nodes().iter().filter(|n| n.name().value() == "include") {
-                    if queue.len() >= MAX_FILES
-                        || node.get(1).is_some()
-                        || node.children().is_some()
-                    {
+                    if queue.len() >= MAX_FILES {
                         return Err(invalid());
                     }
-                    let name = node
-                        .get(0)
-                        .and_then(|e| e.value().as_string())
-                        .ok_or_else(invalid)?;
-                    let optional = match node.get("optional") {
-                        Some(e) => e.value().as_bool().ok_or_else(invalid)?,
-                        None => false,
-                    };
-                    let path = rel.parent().ok_or_else(invalid)?.join(relative(name)?);
+                    let (path, optional) = reference(&rel, node)?;
                     queue.push((path, optional, depth + 1));
                 }
             } else if !optional {
@@ -213,7 +254,11 @@ impl Tree {
             return Err(invalid());
         }
         root.check()?;
-        Ok(Self { root, members })
+        Ok(Self {
+            root,
+            members,
+            sparse,
+        })
     }
 
     pub(crate) fn canonical(&self) -> &Path {
@@ -249,6 +294,18 @@ impl Tree {
         &self.members
     }
 
+    /// Creating the first conf/ directory or exchanging a root entry can
+    /// advance a real directory's ctime. Only account for that one clock.
+    /// In particular, never adopt a new root inode or a replacement link.
+    pub(super) fn after_root_entry_change(&mut self) -> io::Result<()> {
+        if self.root.source == self.root.canonical {
+            let now = Anchor::open(&self.root.source.join(CONFIG))?;
+            self.root.link.2 = now.link.2;
+            self.root.link.3 = now.link.3;
+        }
+        self.root.check()
+    }
+
     /// An exchange of a root-level file and the subsequent unlink of its
     /// scratch sibling both advance the parent ctime. Only this reviewed
     /// multi-file publisher may refresh that clock, never a link identity,
@@ -259,10 +316,8 @@ impl Tree {
         installed: Option<&Snapshot>,
     ) -> io::Result<Self> {
         let mut next = self.clone();
-        if next.root.source == next.root.canonical && path.parent() == Some(Path::new("")) {
-            let now = Anchor::open(&next.root.source.join(CONFIG))?;
-            next.root.link.2 = now.link.2;
-            next.root.link.3 = now.link.3;
+        if path.parent() == Some(Path::new("")) {
+            next.after_root_entry_change()?;
         }
         *next.members.get_mut(path).ok_or_else(invalid)? = installed.cloned();
         next.verify(None)?;
@@ -285,7 +340,14 @@ impl Tree {
                 Some((target, image)) if target == path => image,
                 _ => old.as_ref(),
             };
-            if read(&self.root.canonical, path)?.as_ref() != expected {
+            if member(
+                &self.root.canonical,
+                path,
+                self.sparse && expected.is_none(),
+            )?
+            .as_ref()
+                != expected
+            {
                 return Err(stale());
             }
         }

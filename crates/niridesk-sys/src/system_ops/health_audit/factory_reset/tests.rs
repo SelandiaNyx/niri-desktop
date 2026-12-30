@@ -1,6 +1,8 @@
 //! Private fixtures for reset and restart recovery. Never read real state.
 //! Rendering and validation run against synthetic KDL under the test root.
 
+mod layout;
+
 use super::{transaction, *};
 use crate::{
     DesktopSettingsKdl, PowerTimer, PowerTimersDocument,
@@ -202,8 +204,15 @@ async fn factory_reset_layout_requires_verified_tree_and_never_resets_commands()
     assert_eq!(updated, original.replace("gaps 28", "gaps 16"));
     x.undo().await.apply(Default::default()).await.unwrap();
     assert_eq!(x.read(Layout), original);
-    x.write(Layout, &(original.clone() + "// hand edit\n"));
-    assert_eq!(x.reset().await.items()[4].status, FactoryStatus::Protected);
+    let with_comment = original.clone() + "// hand edit\n";
+    x.write(Layout, &with_comment);
+    let reset = x.reset().await;
+    assert_eq!(reset.items()[4].status, FactoryStatus::Change);
+    reset.apply(Default::default()).await.unwrap();
+    assert_eq!(x.read(Layout), with_comment.replace("gaps 28", "gaps 16"));
+    assert!(!fs::read_to_string(x.log()).unwrap().contains("hand edit"));
+    x.undo().await.apply(Default::default()).await.unwrap();
+    assert_eq!(x.read(Layout), with_comment);
     x.write(Layout, &original);
     fs::write(x.profile.join("conf/manual.kdl"), "bogus-unknown-node 33\n").unwrap();
     assert_eq!(x.reset().await.items()[4].status, FactoryStatus::Unverified);
@@ -399,7 +408,11 @@ async fn factory_reset_forged_receipt_cannot_change_extensions_or_add_startup_co
     assert_eq!(entries.len(), 2);
     entries[0]["original"] = serde_json::json!(POWER.replace("42.00", "0"));
     let old = entries[1]["original"].as_str().unwrap().to_owned();
-    entries[1]["original"] = serde_json::json!(old.replace("private-startup-command", "malformed"));
+    assert!(!old.contains("private-startup-command"));
+    let (prefix, body) = old.split_once('\n').unwrap();
+    let mut body: serde_json::Value = serde_json::from_str(body).unwrap();
+    body["Generated"]["startup_commands"] = serde_json::json!([["malformed"]]);
+    entries[1]["original"] = serde_json::json!(format!("{prefix}\n{body}"));
     fs::write(x.log(), serde_json::to_vec(&log).unwrap()).unwrap();
     let review = x.undo().await;
     assert_eq!(review.count(), 0);

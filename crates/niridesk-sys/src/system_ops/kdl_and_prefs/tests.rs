@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 use crate::system_ops::command_in_path;
+use crate::niri::validate_niri_config;
 
 /// Canonical 17 Unicode Bidi / zero-width / BOM invisible format characters.
 const ALL_17_BIDI: [char; 17] = [
@@ -100,14 +101,7 @@ async fn input_and_desktop_kdl_configurators_roundtrip_and_pass_real_niri_valida
     fs::write(&desktop_path, desktop_cfg.render_kdl().unwrap()).unwrap();
 
     if command_in_path("niri") {
-        input_cfg
-            .save_validated(&root_cfg, &input_path)
-            .await
-            .expect("input.kdl passes niri validate");
-        desktop_cfg
-            .save_validated(&root_cfg, &desktop_path)
-            .await
-            .expect("desktop-settings.kdl passes niri validate");
+        validate_niri_config(&root_cfg).await.expect("both rendered includes pass niri validate");
     }
 
     let reparsed_in = InputSettingsKdl::load_from(&input_path).unwrap();
@@ -217,11 +211,12 @@ async fn input_kdl_preserves_tap_button_map_hide_after_inactive_and_warp_mouse()
     if command_in_path("niri") {
         let tmp_dir = TempDir::new("input-val");
         let tmp_kdl = tmp_dir.path().join("input.kdl");
-        bare.save_validated(&tmp_kdl, &tmp_kdl)
+        fs::write(&tmp_kdl, bare.render_kdl().unwrap()).unwrap();
+        validate_niri_config(&tmp_kdl)
             .await
             .expect("bare warp-mouse-to-focus + tap-button-map must pass niri validate");
-        custom
-            .save_validated(&tmp_kdl, &tmp_kdl)
+        fs::write(&tmp_kdl, custom.render_kdl().unwrap()).unwrap();
+        validate_niri_config(&tmp_kdl)
             .await
             .expect("mode=\"center-xy\" must pass niri validate");
     }
@@ -352,12 +347,12 @@ async fn gestures_and_overview_kdl_roundtrip_and_pass_niri_validate() {
         let tmp_dir = TempDir::new("gestures-ov");
         let in_path = tmp_dir.path().join("input.kdl");
         let desk_path = tmp_dir.path().join("desktop-settings.kdl");
-        custom_in
-            .save_validated(&in_path, &in_path)
+        fs::write(&in_path, custom_in.render_kdl().unwrap()).unwrap();
+        validate_niri_config(&in_path)
             .await
             .expect("gestures input.kdl must pass niri validate");
-        custom_desk
-            .save_validated(&desk_path, &desk_path)
+        fs::write(&desk_path, custom_desk.render_kdl().unwrap()).unwrap();
+        validate_niri_config(&desk_path)
             .await
             .expect("overview desktop-settings.kdl must pass niri validate");
     }

@@ -1,4 +1,4 @@
-//! Category labels, gating predicates, undo error classifier, live reload runner,
+//! Category labels, gating predicates, undo classifier and non-Niri app reloads,
 //! and discard confirmation helper for `configs_audit::config_editor`.
 
 use std::cell::RefCell;
@@ -12,7 +12,7 @@ use libadwaita::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::polkit::{PkexecError, run_command_output_bounded_async};
-use niridesk_sys::{ConfigCategory, NiriAction, SystemOpsError};
+use niridesk_sys::{ConfigCategory, SystemOpsError};
 
 const FCITX_RELOAD_TIMEOUT: Duration = Duration::from_secs(3);
 const FCITX_MAX_OUTPUT_BYTES: usize = 64 * 1024;
@@ -160,26 +160,11 @@ fn find_command_in_path(bin: &str) -> Option<PathBuf> {
     None
 }
 
-pub(super) async fn try_live_reload(
-    is_niri: bool,
+pub(super) async fn try_app_reload(
     is_fcitx: bool,
     is_shell_state: bool,
-    niri_client: Option<niridesk_sys::NiriClient>,
     sock_bg: PathBuf,
 ) -> LiveReloadOutcome {
-    if is_niri {
-        let Some(client) = niri_client else {
-            return LiveReloadOutcome::Failed("niri IPC client unavailable".into());
-        };
-        return match client
-            .action(NiriAction::LoadConfigFile { path: None })
-            .await
-        {
-            Ok(()) => LiveReloadOutcome::Succeeded,
-            Err(err) => LiveReloadOutcome::Failed(err.to_string()),
-        };
-    }
-
     if is_fcitx {
         let Ok(Some(bin)) =
             tokio::task::spawn_blocking(|| find_command_in_path("fcitx5-remote")).await

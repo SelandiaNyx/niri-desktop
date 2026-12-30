@@ -6,14 +6,13 @@
 use std::env;
 use std::fs;
 use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::system_ops::SystemOpsError;
 
-use super::keybinds_codec::is_bidi_format_char;
+use crate::text_sanitize::is_bidi_or_invisible_format as is_bidi_format_char;
 
 use super::timedated::{self, Activation};
 const IDENTITY_FILE_MAX_BYTES: usize = 64 * 1024;
@@ -64,21 +63,6 @@ pub struct SystemIdentityInfo {
     pub system_locale: String,
 }
 
-pub(super) fn command_in_path(bin: &str) -> bool {
-    if bin.is_empty() || bin == "." || bin == ".." || bin.contains('/') || bin.contains('\0') {
-        return false;
-    }
-    let Some(path_var) = env::var_os("PATH") else {
-        return false;
-    };
-    env::split_paths(&path_var).any(|dir| {
-        if dir.as_os_str().is_empty() || !dir.is_absolute() {
-            return false;
-        }
-        let p = dir.join(bin);
-        fs::metadata(&p).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
-    })
-}
 
 fn unquote_os_release_value(raw: &str) -> String {
     let trimmed = raw.trim();

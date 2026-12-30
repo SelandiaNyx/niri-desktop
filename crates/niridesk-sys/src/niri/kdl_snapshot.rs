@@ -1,16 +1,13 @@
-//! Shared display rendering and staging, plus the private snapshot module.
+//! Shared display rendering and validation, plus the private snapshot module.
 //! Display trials retain their own compositor acknowledgement and rollback.
 //! Backup recovery uses a pinned installation and reviewed graph, never the
 //! generic single-file writer or a forced Niri reload.
 
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 
 use super::models::DisplayOutputConfig;
 use super::{NiriError, is_bidi_or_format_char};
 use crate::cmd_env::{SessionEnvScope, sanitized_tokio_command};
-use crate::system_ops::create_unique_stage_dir;
 
 mod archive;
 mod capture;
@@ -127,138 +124,4 @@ pub async fn validate_niri_config(config_path: impl AsRef<Path>) -> Result<(), N
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let detail = if !stderr.is_empty() { stderr } else { stdout };
     Err(NiriError::ValidationFailed(detail))
-}
-
-fn copy_kdl_tree_nosymlink(src_root: &Path, dst_root: &Path) -> std::io::Result<()> {
-    crate::system_ops::copy_kdl_tree(src_root, dst_root)
-}
-
-/// Validate a proposed replacement or removal in a disposable tree without
-/// publishing it. Callers can keep a directory lock and recheck the target
-/// after validation and before the atomic rename.
-pub(crate) async fn validate_kdl_change(
-    root: PathBuf,
-    target_for_stage: PathBuf,
-    content: Option<&str>,
-) -> Result<(), NiriError> {
-    validate_staged_change(root, target_for_stage, content, false).await
-}
-
-/// Catalog entries are complete top-level KDL documents. A customized
-/// config.kdl may omit the selected fragment entirely, so validating only
-/// the include tree could silently accept a malformed dormant fragment.
-pub(crate) async fn validate_kdl_document(
-    root: PathBuf,
-    target: PathBuf,
-    content: Option<&str>,
-) -> Result<(), NiriError> {
-    validate_staged_change(root, target, content, true).await
-}
-
-async fn validate_staged_change(
-    root: PathBuf,
-    target_for_stage: PathBuf,
-    content: Option<&str>,
-    whole_document: bool,
-) -> Result<(), NiriError> {
-    let content_bytes = content.map(|s| s.as_bytes().to_vec());
-    let (stage_guard, check_target, fragment) =
-        tokio::task::spawn_blocking(move || -> Result<_, NiriError> {
-            let stage = create_unique_stage_dir("niridesk-niri-kdl-stage")?;
-            let staged_root_dir = stage.0.clone();
-
-            let (staged_target, check_target) = if root.is_file()
-                && let Some(root_dir) = root.parent()
-                && let Ok(rel_target) = target_for_stage.strip_prefix(root_dir)
-            {
-                if rel_target
-                    .components()
-                    .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
-                {
-                    return Err(NiriError::Io(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        format!(
-                            "refusing unsafe staged KDL path: {}",
-                            target_for_stage.display()
-                        ),
-                    )));
-                }
-                copy_kdl_tree_nosymlink(root_dir, &staged_root_dir)?;
-                let st = staged_root_dir.join(rel_target);
-                let root_name = root
-                    .file_name()
-                    .unwrap_or_else(|| std::ffi::OsStr::new("config.kdl"));
-                (st, staged_root_dir.join(root_name))
-            } else {
-                if content_bytes.is_none() || target_for_stage != root {
-                    return Err(NiriError::ValidationFailed(
-                        "cannot validate target outside a complete Niri configuration".into(),
-                    ));
-                }
-                let fname = target_for_stage
-                    .file_name()
-                    .unwrap_or_else(|| std::ffi::OsStr::new("staged.kdl"));
-                let st = staged_root_dir.join(fname);
-                (st.clone(), st)
-            };
-
-            if let Some(bytes) = content_bytes {
-                crate::fs_safe::atomic_write_bytes_strict(&staged_target, &bytes, 0o600, true)?;
-            } else {
-                // Undo of a first-time edit restores absence, not an empty file.
-                // A mandatory include must fail validation before removing it live.
-                match fs::remove_file(&staged_target) {
-                    Ok(()) => {}
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(err) => return Err(err.into()),
-                }
-            }
-            Ok((stage, check_target, staged_target))
-        })
-        .await
-        .map_err(|e| NiriError::Io(std::io::Error::other(e.to_string())))??;
-
-    if whole_document && content.is_some() && fragment != check_target {
-        validate_niri_config(&fragment).await?;
-    }
-    let validation_res = validate_niri_config(&check_target).await;
-    drop(stage_guard);
-    validation_res
-}
-
-/// Stage `new_content` into a `0o700` temporary tree, validate the full `root_config` via
-/// `niri validate -c` BEFORE touching the live `target_file`, and only then commit atomically.
-pub async fn atomic_write_kdl_validated(
-    root_config: impl AsRef<Path>,
-    target_file: impl AsRef<Path>,
-    new_content: &str,
-) -> Result<(), NiriError> {
-    let root = root_config.as_ref().to_path_buf();
-    let target = target_file.as_ref().to_path_buf();
-    validate_kdl_change(root, target.clone(), Some(new_content)).await?;
-    let final_bytes = new_content.as_bytes().to_vec();
-    tokio::task::spawn_blocking(move || -> Result<(), NiriError> {
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        atomic_write_bytes(&target, &final_bytes)?;
-        Ok(())
-    })
-    .await
-    .map_err(|e| NiriError::Io(std::io::Error::other(e.to_string())))??;
-
-    Ok(())
-}
-
-pub(super) fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    // Preserve Stow/chezmoi dotfile symlinks by writing atomically to the canonical target
-    // and retaining the existing file's POSIX permission mode when present.
-    let effective_target = match fs::symlink_metadata(target) {
-        Ok(meta) if meta.file_type().is_symlink() => fs::canonicalize(target)?,
-        _ => target.to_path_buf(),
-    };
-    let mode = fs::metadata(&effective_target)
-        .map(|m| m.permissions().mode() & 0o777)
-        .unwrap_or(0o644);
-    crate::fs_safe::atomic_write_bytes_strict(&effective_target, bytes, mode, false)
 }

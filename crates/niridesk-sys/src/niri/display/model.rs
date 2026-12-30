@@ -100,6 +100,8 @@ pub enum DisplayError {
     /// Never present a normal cancellation message if recovery was partial.
     RecoveryIncomplete,
     GuardLost,
+    /// A different controller changed a verified trial before it was saved.
+    ExternalLayout,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

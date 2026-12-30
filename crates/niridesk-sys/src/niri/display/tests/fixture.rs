@@ -37,15 +37,20 @@ pub(super) struct Peer {
     pub outputs: Outputs,
     pub calls: Vec<(String, f64)>,
     pub ignore: Option<usize>,
+    pub lose_next_snapshot: bool,
     pub next_reload_failure: bool,
     pub next_reload_disconnect: bool,
     pub lost_reply: Option<usize>,
+    pub drag_after: Option<usize>,
     pub reset_on_publish: Option<(PathBuf, Option<&'static str>)>,
 }
 
 impl Peer {
     fn reply(&mut self, request: Value) -> Option<Value> {
         if request == "Outputs" {
+            if std::mem::take(&mut self.lose_next_snapshot) {
+                return None;
+            }
             if self
                 .reset_on_publish
                 .as_ref()
@@ -79,6 +84,15 @@ impl Peer {
                 .as_mut()
                 .unwrap()
                 .scale = scale;
+        }
+        if index == self.drag_after {
+            self.outputs
+                .get_mut("out-b")
+                .unwrap()
+                .logical
+                .as_mut()
+                .unwrap()
+                .x = 2740;
         }
         if index == self.lost_reply {
             return None;

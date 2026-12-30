@@ -30,6 +30,13 @@ impl StudioRuntime {
         Ok(Self::prepare(read_only_mode)?.hydrate().attach())
     }
 
+    pub fn build_hydration_future(
+        &self,
+        baseline: StudioInitialData,
+    ) -> impl Future<Output = StudioInitialData> + Send + 'static {
+        self.services.hydrate(baseline, self.read_only_mode)
+    }
+
     /// Resolve the focused/active primary output before falling back to alphabetical `first()`.
     pub fn resolve_primary_output<'a>(
         outputs: &'a [NiriOutput],
@@ -43,7 +50,7 @@ impl PreparedStudio {
     /// A deterministic export needs all data before its first frame. The blocking
     /// wait here is confined to a worker or a synchronous diagnostic process.
     pub(crate) fn hydrate(mut self) -> Self {
-        let future = self.services.build_hydration_future(self.initial);
+        let future = self.services.hydrate(self.initial, self.read_only_mode);
         self.initial = self.services.tokio_rt.block_on(future);
         if let Some(scale) = primary_niri_output(
             &self.initial.niri_outputs,
@@ -61,9 +68,10 @@ impl PreparedStudio {
 impl StudioServices {
     /// Build a `Send + 'static` future that probes all async D-Bus, IPC, PipeWire, `/proc`,
     /// Steam Workshop `431960`, systemd, and 7-Layer Health Audit backends concurrently off the UI thread.
-    pub fn build_hydration_future(
+    fn hydrate(
         &self,
         baseline: StudioInitialData,
+        preview: bool,
     ) -> impl Future<Output = StudioInitialData> + Send + 'static {
         let socket_path = self.socket_path.clone();
         let niri = self.niri.clone();
@@ -73,7 +81,20 @@ impl StudioServices {
         let niri_root = self.niri_root_config.clone();
 
         async move {
-            hydrate_all_domains_async(
+            // Parse the bounded graph in parallel with ordinary hydration.
+            // Exports and preview windows must never index personal shortcuts.
+            let shortcuts = async {
+                if preview {
+                    return Vec::new();
+                }
+                let config = niri_root.clone();
+                tokio::task::spawn_blocking(move || niridesk_sys::parse_niri_keybinds(config))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default()
+            };
+            let domains = hydrate_all_domains_async(
                 baseline,
                 &socket_path,
                 niri.as_ref(),
@@ -81,8 +102,10 @@ impl StudioServices {
                 &hw_monitor,
                 &proc_sampler,
                 &niri_root,
-            )
-            .await
+            );
+            let (mut data, keybinds) = tokio::join!(domains, shortcuts);
+            data.keybinds = keybinds;
+            data
         }
     }
 }

@@ -1,23 +1,16 @@
 //! Pure, display-free helpers for `shell_layout`.
 //!
 //! - **What this file owns**: Opacity/frosted threshold evaluation, preset-aware opacity override
-//!   resolution, `conf/desktop-settings.kdl` path derivation, and single-language `zh_CN`/`en_US`
+//!   resolution and single-language `zh_CN`/`en_US`
 //!   status/badge/tooltip formatters.
 //! - **Does NOT own**: GTK4 widget creation, `DomainCoordinator` dispatch, or filesystem I/O.
 //! - **Safety boundaries**: Pure deterministic functions with zero side effects and zero panicking
 //!   unwraps; safe to exercise directly under headless unit tests.
 
-use std::fmt;
-use std::path::{Path, PathBuf};
-
 use niridesk_design::tr;
 use niridesk_ipc::{RailStyle, UiLocale};
 
-use crate::domains::sanitize::sanitize_single_line;
 use crate::runtime::ActiveThemeConfig;
-
-/// Maximum normalized diagnostic error characters emitted by `niri_anim_error_message`.
-const MAX_ERROR_DISPLAY_CHARS: usize = 240;
 
 /// Opacity cutoff below which surfaces count as translucent frosted glass.
 const FROSTED_OPACITY_THRESHOLD: f32 = 0.99;
@@ -60,18 +53,6 @@ pub(super) fn resolve_frosted_opacity_override(preset_id: &str, frosted: bool) -
     } else {
         Some(1.0)
     }
-}
-
-/// Resolve the sibling `conf/desktop-settings.kdl` path relative to the active Niri root config.
-pub(super) fn desktop_settings_path(niri_root_config: &Path) -> PathBuf {
-    let base = niri_root_config.parent().unwrap_or_else(|| {
-        if niri_root_config.is_absolute() {
-            Path::new("/")
-        } else {
-            Path::new(".")
-        }
-    });
-    base.join("conf/desktop-settings.kdl")
 }
 
 /// Return the localized tooltip describing each [`RailStyle`] option.
@@ -134,34 +115,5 @@ pub(super) fn format_layout_summary(cfg: &ActiveThemeConfig) -> String {
                 "Standard"
             }
         ),
-    }
-}
-
-/// Return the localized success message after toggling Niri compositor animations.
-pub(super) fn niri_anim_result_message(loc: UiLocale, enabled: bool) -> &'static str {
-    if enabled {
-        tr(
-            loc,
-            "已开启 Niri 合成器窗口与工作区动画。",
-            "Enabled Niri compositor window and workspace animations.",
-        )
-    } else {
-        tr(
-            loc,
-            "已关闭 Niri 合成器窗口与工作区动画。",
-            "Disabled Niri compositor window and workspace animations.",
-        )
-    }
-}
-
-/// Format the localized error message when updating `conf/desktop-settings.kdl` fails.
-///
-/// Strips control and Unicode Bidi/invisible format characters and bounds output length so
-/// callers cannot accidentally render spoofed or multi-line diagnostics.
-pub(super) fn niri_anim_error_message(loc: UiLocale, err: &dyn fmt::Display) -> String {
-    let clean = sanitize_single_line(&err.to_string(), MAX_ERROR_DISPLAY_CHARS);
-    match loc {
-        UiLocale::ZhCn => format!("更新 Niri 动画配置失败：{clean}"),
-        UiLocale::EnUs => format!("Failed updating Niri animations: {clean}"),
     }
 }

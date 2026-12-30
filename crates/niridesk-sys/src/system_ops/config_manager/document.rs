@@ -12,7 +12,11 @@ use crate::fs_safe::{
     transaction::{Directory, Snapshot},
 };
 use crate::net_advanced::environment_file::{Kind, Snapshot as Environment};
-use crate::niri::{includes::Tree, reviewed_leaf};
+use crate::niri::{
+    includes::Tree,
+    raw_editor::{Graph, Plan},
+    reviewed_leaf,
+};
 use niridesk_config::{
     SystemTarget, bluez,
     history::{self, Receipt},
@@ -29,12 +33,13 @@ use super::{
 /// No public constructor, path setter, Debug or serde. UI callbacks may
 /// clone this handle without copying configuration text or exposing secrets.
 #[derive(Clone)]
-pub struct ConfigDocument(pub(super) Arc<Baseline>);
+pub struct ConfigDocument(pub(super) Arc<Baseline>, pub(super) Option<Arc<Plan>>);
 
 pub(super) struct Baseline {
     pub entry: ConfigCatalogEntry,
     pub location: Location,
     pub niri: Option<(Tree, PathBuf)>,
+    pub peers: Option<Graph>,
     pub backups_root: PathBuf,
     pub image: Option<Snapshot>,
     pub environment: Option<Environment>,
@@ -51,6 +56,11 @@ pub(super) struct Baseline {
 }
 
 impl ConfigDocument {
+    /// A raw proposal may introduce new includes. This private pin is
+    /// immutable and never changes the identity of the original document.
+    pub(crate) fn pin_raw(&self, proposal: Arc<Plan>) -> Self {
+        Self(self.0.clone(), Some(proposal))
+    }
     pub(crate) fn mirror_source(&self) -> Result<&PackageSource, MirrorIssue> {
         match &self.0.package_source {
             Some(Ok(source))
@@ -110,6 +120,7 @@ impl ConfigDocument {
         if old.entry != now.entry
             || old.location != now.location
             || old.niri != now.niri
+            || old.peers != now.peers
             || old.backups_root != now.backups_root
             || old.version != now.version
             || old.scope != now.scope
@@ -260,6 +271,19 @@ impl ConfigFilesManager {
             Err(err) if err.kind() == ErrorKind::AlreadyExists => return Err(changed()),
             Err(_) => None,
         };
+        // Include roots, non-leaves and dormant modules do not confer
+        // structured-edit authority. Retain their peer revisions for the
+        // raw editor without making a damaged file impossible to inspect.
+        let peers = if entry.category == super::ConfigCategory::NiriModules && niri.is_none() {
+            Graph::before(
+                &self.niri_dir.join("config.kdl"),
+                &entry.path,
+                entry.exists.then_some(text.as_str()),
+            )
+            .ok()
+        } else {
+            None
+        };
         location.verify_installation().map_err(|_| changed())?;
         let key = location.key(&entry.id);
         let scope = location
@@ -387,23 +411,27 @@ impl ConfigFilesManager {
                     })
             })
         };
-        Ok(ConfigDocument(Arc::new(Baseline {
-            entry,
-            location,
-            niri,
-            backups_root: self.backups_root.clone(),
-            image,
-            environment,
-            package_source,
-            bluetooth,
-            login,
-            regional,
-            scx,
-            undo,
-            scope,
-            version,
-            key,
-            text,
-        })))
+        Ok(ConfigDocument(
+            Arc::new(Baseline {
+                entry,
+                location,
+                niri,
+                peers,
+                backups_root: self.backups_root.clone(),
+                image,
+                environment,
+                package_source,
+                bluetooth,
+                login,
+                regional,
+                scx,
+                undo,
+                scope,
+                version,
+                key,
+                text,
+            }),
+            None,
+        ))
     }
 }

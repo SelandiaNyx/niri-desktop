@@ -5,7 +5,7 @@
 use super::super::diff_validate::{conflict_message, is_conflict};
 use super::super::helpers::{
     LiveReloadOutcome, UndoErrorKind, classify_undo_error, format_save_success_message,
-    format_undo_success_message, try_live_reload,
+    format_undo_success_message, try_app_reload,
 };
 use super::super::session::{Editor, Phase};
 use super::{Change, ConfigMutationTargets, Review};
@@ -17,8 +17,13 @@ use std::rc::Rc;
 struct Receipt {
     saved: ConfigDocument,
     backups: Vec<ConfigBackupMeta>,
-    reload: LiveReloadOutcome,
+    reload: Applied,
     tunables: bool,
+}
+
+enum Applied {
+    Niri { included: bool, observed: bool },
+    Other(LiveReloadOutcome),
 }
 
 fn matches_review(target: Option<Option<&str>>, actual: Option<&str>) -> bool {
@@ -83,9 +88,12 @@ fn receipt_message(
 }
 
 impl Editor {
-    pub(super) fn commit(self: &Rc<Self>, review: Review) {
+    pub(super) fn commit(self: &Rc<Self>, review: Review, acknowledged: bool) {
         let Review {
-            document, change, ..
+            document,
+            change,
+            niri: reviewed,
+            ..
         } = review;
         if self.gate.phase() != Phase::Confirming || !self.allows(&document, &change) {
             self.finish();
@@ -109,9 +117,23 @@ impl Editor {
             false,
         );
         let write = async move {
-            let saved = match &change {
-                Change::Save(draft) => manager.save_document(&document, draft).await?,
-                Change::Undo => manager.undo_document(&document).await?,
+            // A KDL review owns its passive monitor. Never reload the
+            // current compositor, shell or input method from this branch.
+            let (saved, report) = match (targets.is_niri, reviewed) {
+                (true, Some(review)) => {
+                    let included = review.included();
+                    let (saved, observed) =
+                        review.apply(&manager, niri.as_ref(), acknowledged).await?;
+                    (saved, Some(Applied::Niri { included, observed }))
+                }
+                (false, None) => {
+                    let saved = match &change {
+                        Change::Save(draft) => manager.save_document(&document, draft).await?,
+                        Change::Undo => manager.undo_document(&document).await?,
+                    };
+                    (saved, None)
+                }
+                _ => return Err(SystemOpsError::Validation("review scope changed".into())),
             };
             let actual = saved.exists().then(|| saved.text());
             if saved.entry().id != document.entry().id
@@ -122,14 +144,12 @@ impl Editor {
                     "config-readback-failed".into(),
                 ));
             }
-            let reload = try_live_reload(
-                targets.is_niri,
-                targets.is_fcitx,
-                targets.is_shell_state,
-                niri,
-                socket,
-            )
-            .await;
+            let reload = match report {
+                Some(status) => status,
+                None => Applied::Other(
+                    try_app_reload(targets.is_fcitx, targets.is_shell_state, socket).await,
+                ),
+            };
             let id = saved.entry().id.clone();
             let backups = tokio::task::spawn_blocking(move || manager.list_backups(&id))
                 .await
@@ -170,7 +190,41 @@ impl Editor {
                 admin: saved.entry().requires_polkit,
             },
         };
-        let (warn, message) = receipt_message(published, reload, self.loc);
+        let (warn, message) = match reload {
+            Applied::Other(reload) => receipt_message(published, reload, self.loc),
+            Applied::Niri { included, observed } => {
+                let text = match published {
+                    Published::Created => tr(
+                        self.loc,
+                        "已创建文件。撤销前会检查主配置能否在移除文件后继续使用。",
+                        "File created. Undo checks that the main configuration works without this file.",
+                    ),
+                    Published::Updated { .. } => tr(
+                        self.loc,
+                        "已保存文件并保留备份。",
+                        "File saved with a backup.",
+                    ),
+                    Published::Restored => {
+                        tr(self.loc, "已恢复上次备份。", "Previous backup restored.")
+                    }
+                    Published::Removed => tr(
+                        self.loc,
+                        "已撤销首次创建并删除文件。",
+                        "Creation undone and file removed.",
+                    ),
+                    Published::NoHistory => tr(
+                        self.loc,
+                        "文件已保存，当前无法撤销。",
+                        "File saved. Undo is unavailable.",
+                    ),
+                };
+                let detail = super::niri::receipt(self.loc, included, observed);
+                (
+                    published == Published::NoHistory || included && !observed,
+                    format!("{text}{detail}"),
+                )
+            }
+        };
         let id = saved.entry().id.clone();
         self.install(saved, backups);
         if let Some(hooks) = self.hooks.upgrade() {

@@ -116,7 +116,6 @@ pub fn build_appearance_domain(
     );
     subtabs::populate_layout_subtab(
         runtime,
-        initial,
         coord,
         &hooks,
         &init_cfg,

@@ -61,22 +61,19 @@ impl ConfigFilesManager {
             return Err(denied());
         }
         if matches!(entry.syntax, ConfigSyntaxKind::Kdl) {
+            if let Some(plan) = &doc.1 {
+                return plan.validate(content).await;
+            }
             if let Some((tree, leaf)) = doc.niri_leaf() {
+                crate::niri::raw_editor::guard_leaf(doc.text(), content)?;
                 return tree
                     .validate_slot(leaf, content.map(str::to_owned))
                     .await
                     .map_err(|_| SystemOpsError::Validation("Niri validation failed".into()));
             }
-            // Even removing a fragment can break a mandatory include.
-            // Never skip validation just because niri is unavailable.
-            crate::niri::validate_kdl_document(
-                self.niri_dir.join("config.kdl"),
-                entry.path.clone(),
-                content,
-            )
-            .await
-            .map_err(|_| SystemOpsError::Validation("Niri validation failed".into()))?;
-            return Ok(());
+            return crate::niri::raw_editor::Plan::capture(self, doc, content)?
+                .validate(content)
+                .await;
         }
         let Some(text) = content else { return Ok(()) };
         match entry.id.as_str() {

@@ -4,7 +4,7 @@
 //! - **What this file owns**:
 //!   - Thin facade exposing:
 //!     1. Card `"input-devices"` (`settings_card.rs` + `settings_sections.rs`): Structured
-//!        `InputSettingsKdl` editor (`conf/input.kdl`) validated via `niri validate -c`.
+//!        reviewed field editor (`conf/input.kdl`) validated via `niri validate -c`.
 //!     2. Card `"input-hardware-inspector"` (`hardware_card.rs`): Live `/proc/bus/input/devices`
 //!        hardware inspector via `niridesk_sys::probe_input_devices()`.
 //!     - `helpers.rs`: pure XKB option encoding/decoding and locale-pure badge/category helpers.
@@ -25,3 +25,5 @@ mod tests;
 
 pub(super) use self::hardware_card::build_connected_input_devices_card;
 pub(super) use self::settings_card::build_input_settings_card;
+#[cfg(test)]
+pub(in crate::domains) use self::settings_card::controls;

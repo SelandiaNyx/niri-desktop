@@ -52,6 +52,7 @@ pub(super) type PendingScrollSources = Rc<RefCell<HashMap<u64, glib::SourceId>>>
 pub(super) type PendingFlashSources = Rc<RefCell<HashMap<String, (u64, glib::SourceId)>>>;
 
 pub type StrHook = Rc<RefCell<Option<Rc<dyn Fn(&str)>>>>;
+type ShortcutIndexHook = Rc<RefCell<Option<Rc<dyn Fn(&[niridesk_sys::NiriKeybind])>>>>;
 pub type SimpleHook = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 pub(crate) type LanguageUndoHook = Rc<RefCell<Option<Rc<dyn Fn(niridesk_sys::LanguageDocument)>>>>;
 pub type LocaleHook = Rc<RefCell<Option<Rc<dyn Fn(UiLocale)>>>>;
@@ -78,6 +79,11 @@ pub struct DomainCoordinator {
     pub(super) building_tab: Rc<Cell<Option<StudioTab>>>,
     pub apply_preset_hook: StrHook,
     pub inspect_keybind_hook: StrHook,
+    /// The editor owns a weak callback. Callers supply an existing catalog
+    /// id only, never a path, raw content or an instruction to write.
+    pub(in crate::domains) open_config_hook: StrHook,
+    pub(crate) shortcut_index_hook: ShortcutIndexHook,
+    pub(crate) shortcut_editing: Rc<Cell<bool>>,
     pub locale_switch_hook: LocaleHook,
     pub(crate) language_selection_hook: LocaleHook,
     pub(crate) language_undo_hook: LanguageUndoHook,
@@ -122,6 +128,9 @@ impl DomainCoordinator {
             building_tab: Rc::new(Cell::new(None)),
             apply_preset_hook: Rc::new(RefCell::new(None)),
             inspect_keybind_hook: Rc::new(RefCell::new(None)),
+            open_config_hook: Rc::default(),
+            shortcut_index_hook: Rc::default(),
+            shortcut_editing: Rc::default(),
             locale_switch_hook: Rc::new(RefCell::new(None)),
             language_selection_hook: Rc::new(RefCell::new(None)),
             language_undo_hook: Rc::new(RefCell::new(None)),
@@ -249,6 +258,7 @@ impl DomainCoordinator {
     }
 
     pub fn clear_for_rebuild(&self) {
+        self.open_config_hook.borrow_mut().take();
         self.applications.replace(std::rc::Weak::new());
         self.generation.set(self.generation.get().wrapping_add(1));
         self.scroll_gen.set(self.scroll_gen.get().wrapping_add(1));
@@ -280,10 +290,19 @@ impl DomainCoordinator {
             *g = None;
         }
         self.editor_dirty.set(false);
+        self.shortcut_editing.set(false);
     }
 
     pub fn generation(&self) -> u64 {
         self.generation.get()
+    }
+
+    pub(in crate::domains) fn show_config(&self, id: &'static str) {
+        self.navigate_to(StudioTab::ConfigsAudit, "configs-editor");
+        let callback = self.open_config_hook.borrow().clone();
+        if let Some(open) = callback {
+            open(id);
+        }
     }
 
     /// Run a background future on the main loop only if the UI generation has not changed

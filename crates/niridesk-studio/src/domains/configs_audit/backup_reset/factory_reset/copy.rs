@@ -28,8 +28,8 @@ pub(super) fn status(value: FactoryStatus, l: UiLocale) -> &'static str {
         ),
         FactoryStatus::Protected => tr(
             l,
-            "含手动配置、未知格式或受保护，跳过",
-            "Custom, unsupported or protected file, skipped",
+            "无法安全修改或受保护，已跳过",
+            "Cannot safely change this file. Skipped.",
         ),
         FactoryStatus::Unverified => tr(
             l,

@@ -390,6 +390,11 @@ pub(super) fn message(loc: UiLocale, result: ResultOf<PreviewOutcome>) -> &'stat
             "显示效果与请求不符，未保留更改。",
             "The display did not match the request. Changes discarded.",
         ),
+        Err(ExternalLayout) => tr(
+            loc,
+            "试用期间有其他显示设置发生变化。已保留这些修改，请重新检测显示器。",
+            "Display settings changed during the preview. Those edits were kept. Detect displays again.",
+        ),
         Err(RecoveryIncomplete) => tr(
             loc,
             "未能确认全部还原，请重新检测显示器并检查布局。",

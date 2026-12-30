@@ -1,8 +1,6 @@
 //! KDL keybind/config parsing, atomic validation, snapshots, and EDID selector tests.
 
-use super::super::kdl_keybinds::{
-    extract_binds_from_kdl, extract_first_kdl_string, line_number_at, strip_kdl_comments,
-};
+use super::super::kdl_keybinds::{extract_binds_from_kdl, Lines};
 use super::super::*;
 use super::{mk_output, mk_temp_dir};
 use std::fs;
@@ -22,16 +20,22 @@ fn parses_packaged_keybindings_recursively_without_a_live_session() {
     }
     let binds = parse_niri_keybinds(&cfg).expect("parse packaged binds");
     assert!(binds.len() >= 30, "expected >= 30 keybinds across modular binds/*.kdl, got {}", binds.len());
-    assert!(binds.iter().any(|b| b.chord == "Mod+Space"));
+    assert!(binds.iter().any(|b| b.chord == "Mod+Space" && b.action_name() == "desktop-launcher"));
+    assert!(binds.iter().all(|b| b.action == b.action_name()));
+    assert!(search_keybinds(&binds, "XDG_CONFIG_HOME").is_empty());
     assert!(binds.iter().any(|b| b.chord == "Mod+I"));
     assert!(binds.iter().any(|b| b.category == "recent-windows" && b.chord == "Alt+Tab"));
     assert!(!search_keybinds(&binds, "启动器").is_empty());
 }
 
 #[tokio::test]
-async fn atomic_kdl_editor_validates_and_rolls_back_on_syntax_error() {
-    let tmp_dir = mk_temp_dir("kdl-validate");
-    let cfg_path = tmp_dir.join("display-settings.kdl");
+async fn display_kdl_staging_accepts_valid_and_rejects_invalid_without_publication() {
+    let tmp_dir = crate::fs_safe::sockets::SocketWorkspace::new().unwrap();
+    let cfg_path = tmp_dir.join("conf/display-settings.kdl");
+    let config = tmp_dir.join("config.kdl");
+    let leaf = Path::new("conf/display-settings.kdl");
+    fs::write(&config, "include optional=true \"conf/display-settings.kdl\"\n").unwrap();
+    let tree = includes::Tree::for_display(&config, leaf, None).unwrap();
     let valid_kdl = render_display_settings_kdl(&[DisplayOutputConfig {
         name: "DP-6".into(),
         enabled: true,
@@ -44,19 +48,22 @@ async fn atomic_kdl_editor_validates_and_rolls_back_on_syntax_error() {
         match_selector: None,
         identity_mode: OutputIdentityMode::AutoEdid,
     }]);
-    atomic_write_kdl_validated(&cfg_path, &cfg_path, &valid_kdl)
+    tree.validate_slot(leaf, Some(valid_kdl.clone()))
         .await
         .expect("valid display-settings.kdl passes niri validate -c");
+    assert!(!tmp_dir.join("conf").exists());
+    fs::create_dir(tmp_dir.join("conf")).unwrap();
+    fs::write(&cfg_path, &valid_kdl).unwrap();
+    let tree = includes::Tree::for_snapshot(&config).unwrap();
     let broken_kdl = "output \"DP-6\" { completely-invalid-niri-directive 99999\n";
-    let res = atomic_write_kdl_validated(&cfg_path, &cfg_path, broken_kdl).await;
+    let res = tree.validate_slot(leaf, Some(broken_kdl.into())).await;
     assert!(res.is_err(), "broken KDL must be rejected by niri validate");
     assert_eq!(fs::read_to_string(&cfg_path).unwrap(), valid_kdl);
-    let _ = fs::remove_dir_all(&tmp_dir);
 }
 
 #[tokio::test]
 async fn atomic_kdl_staged_validation_never_touches_live_file_and_snapshot_blocks_traversal() {
-    let tmp_dir = mk_temp_dir("kdl-stage-test");
+    let tmp_dir = crate::fs_safe::sockets::SocketWorkspace::new().unwrap();
     let niri_dir = tmp_dir.join("niri");
     let snaps_dir = tmp_dir.join("snaps");
     fs::create_dir_all(&niri_dir).unwrap();
@@ -64,7 +71,8 @@ async fn atomic_kdl_staged_validation_never_touches_live_file_and_snapshot_block
     fs::write(&target, "layout { gaps 12; }\n").unwrap();
 
     let broken = "layout { unknown-niri-directive 123\n";
-    let res = atomic_write_kdl_validated(&target, &target, broken).await;
+    let tree = includes::Tree::for_snapshot(&target).unwrap();
+    let res = tree.validate_slot(Path::new("config.kdl"), Some(broken.into())).await;
     assert!(res.is_err(), "broken KDL must fail staged validation");
     assert_eq!(fs::read_to_string(&target).unwrap(), "layout { gaps 12; }\n");
 
@@ -73,7 +81,6 @@ async fn atomic_kdl_staged_validation_never_touches_live_file_and_snapshot_block
     let mgr = NiriSnapshotManager::new(&niri_dir, &snaps_dir);
     assert!(mgr.inspect_snapshot("../outside").is_err());
     assert!(mgr.inspect_snapshot("foo/bar").is_err());
-    let _ = fs::remove_dir_all(&tmp_dir);
 }
 
 #[test]
@@ -100,9 +107,7 @@ fn fuzz_niri_keybinds_and_events_never_panics_over_650_inputs() {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
             json.push_str(json_tokens[(seed >> 32) as usize % json_tokens.len()]);
         }
-        let stripped = strip_kdl_comments(&kdl);
-        let mut out = Vec::new();
-        extract_binds_from_kdl(&stripped, Path::new("fuzz.kdl"), "fuzz", &mut out);
+        let _ = extract_binds_from_kdl(&kdl, Path::new("fuzz.kdl"));
         let _ = parse_niri_event(&json);
     }
 }
@@ -110,11 +115,13 @@ fn fuzz_niri_keybinds_and_events_never_panics_over_650_inputs() {
 #[test]
 fn utf8_kdl_line_numbers_and_malformed_niri_events_never_panic() {
     let s = "第一行\n第二行 \"猫猫\"";
+    let mut lines = Lines::new(s);
     for offset in 0..=s.len() + 4 {
-        assert!(line_number_at(s, offset) >= 1);
+        assert_eq!(lines.at(offset), if offset > "第一行".len() { 2 } else { 1 });
     }
-    assert_eq!(extract_first_kdl_string("中文 \"路径.kdl\"").as_deref(), Some("路径.kdl"));
-    assert_eq!(extract_first_kdl_string("未闭合 \"abc").as_deref(), None);
+    assert_eq!(lines.at(0), 1);
+    assert!(includes::parse("中文 \"路径.kdl\"").is_ok());
+    assert!(includes::parse("未闭合 \"abc").is_err());
     assert!(matches!(parse_niri_event("{}").unwrap(), NiriEvent::Unknown(_)));
     assert!(matches!(parse_niri_event("null").unwrap(), NiriEvent::Unknown(_)));
 }
@@ -210,6 +217,8 @@ fn keybinds_block_traversal_and_snapshot_skips_symlink_dir_loop() {
     fs::write(base.join("outside.kdl"), "binds { Mod+P { spawn \"pwned\"; } }\n").unwrap();
     let cfg = niri_dir.join("config.kdl");
     fs::write(&cfg, "include \"../outside.kdl\"\ninclude \"/etc/passwd\"\nbinds { Mod+A { spawn \"ok\"; } }\n").unwrap();
+    assert!(parse_niri_keybinds(&cfg).is_err());
+    fs::write(&cfg,"binds {\n    Mod+A { spawn \"ok\"; }\n}\n").unwrap();
     let binds = parse_niri_keybinds(&cfg).unwrap();
     assert_eq!(binds.len(), 1);
     assert_eq!(binds[0].chord, "Mod+A");
@@ -289,25 +298,24 @@ fn edid_selector_placeholder_matrix_collisions_and_partial_fields() {
 
 #[tokio::test]
 async fn kdl_comments_keybind_includes_render_modes_and_snapshot_guards() {
-    // 1. Comment stripping preserves strings, raw strings, escaped quotes, and nested block-comment newlines.
+    // 1. Active AST nodes preserve titles, escaped text, nested comments and lines.
     let raw_kdl = concat!(
         "binds {\n",
         "    /* outer /* inner\n",
         "       still commented */ end */\n",
         "    Mod+1 hotkey-overlay-title=\"a // b /* c */\" allow-when-locked=true repeat=false cooldown-ms=150 { spawn \"sh\" \"-c\" \"echo \\\"binds { Mod+X { quit; } }\\\"\"; }\n",
-        "    Mod+2 hotkey-overlay-title=null repeat=true { spawn #\"// keep\"#; }\n",
+        "    Mod+2 hotkey-overlay-title=null repeat=true { spawn r#\"// keep\"#; }\n",
         "}\n",
         "recent-windows {\n",
-        "    binds { Alt+Tab { next-window; } }\n",
+        "    binds { Alt+Tab { next-window; }; }\n",
         "}\n",
     );
-    let stripped = strip_kdl_comments(raw_kdl);
-    assert_eq!(stripped.lines().count(), raw_kdl.lines().count());
-    assert!(stripped.contains("a // b /* c */") && stripped.contains("#\"// keep\"#"));
-    let mut extracted = Vec::new();
-    extract_binds_from_kdl(&stripped, Path::new("k.kdl"), "main", &mut extracted);
+    let extracted = extract_binds_from_kdl(raw_kdl, Path::new("k.kdl")).unwrap();
     assert_eq!(extracted.len(), 3);
     assert_eq!(extracted[0].chord, "Mod+1");
+    assert_eq!(extracted[0].line, 4);
+    assert_eq!(extracted[0].action, "spawn");
+    assert!(search_keybinds(&extracted,"echo").is_empty());
     assert_eq!(extracted[0].title.as_deref(), Some("a // b /* c */"));
     assert!(extracted[0].allow_when_locked);
     assert_eq!(extracted[0].repeat, Some(false));
@@ -318,20 +326,24 @@ async fn kdl_comments_keybind_includes_render_modes_and_snapshot_guards() {
     assert_eq!(extracted[2].category, "recent-windows");
     assert_eq!(extracted[2].chord, "Alt+Tab");
 
-    // 2. Recursive include: optional missing allowed, mandatory missing errors, cycle terminates cleanly, Bidi skipped.
+    // 2. Unsafe or cyclic includes invalidate the inventory instead of silently
+    // reporting an incomplete set of shortcuts as available.
     let base = mk_temp_dir("kdl-inc");
-    let a_path = base.join("a.kdl");
+    let a_path = base.join("config.kdl");
     let b_path = base.join("b.kdl");
-    fs::write(&a_path, "include optional=true \"nope.kdl\"\ninclude \"sub\u{202E}.kdl\"\ninclude \"b.kdl\"\nbinds { Mod+A { spawn \"a\"; } }\n").unwrap();
-    fs::write(&b_path, "include \"a.kdl\"\nbinds { Mod+B { spawn \"b\"; } }\n").unwrap();
+    fs::write(&a_path, "include optional=true \"sub\u{202E}.kdl\"\n").unwrap();
+    assert!(parse_niri_keybinds(&a_path).is_err());
+    fs::write(&a_path, "include optional=true \"nope.kdl\"\ninclude \"b.kdl\"\nbinds { Mod+A { spawn \"a\"; }; }\n").unwrap();
+    fs::write(&b_path, "include \"config.kdl\"\nbinds { Mod+B { spawn \"b\"; }; }\n").unwrap();
+    assert!(parse_niri_keybinds(&a_path).is_err());
+    fs::write(&b_path, "binds { Mod+B { spawn \"b\"; }; }\n").unwrap();
     let cyc = parse_niri_keybinds(&a_path).unwrap();
     assert_eq!(cyc.len(), 2);
     assert_eq!(search_keybinds(&cyc, "   ").len(), 2);
     assert_eq!(search_keybinds(&cyc, "RECENT").len(), 0);
-    assert_eq!(search_keybinds(&cyc, "SPAWN \"B\"").len(), 1);
-    let req_missing = base.join("req.kdl");
-    fs::write(&req_missing, "include \"missing-required.kdl\"\n").unwrap();
-    assert!(parse_niri_keybinds(&req_missing).is_err());
+    assert!(search_keybinds(&cyc, "SPAWN \"B\"").is_empty());
+    fs::write(&a_path, "include \"missing-required.kdl\"\n").unwrap();
+    assert!(parse_niri_keybinds(&a_path).is_err());
 
     // 3. render_display_settings_kdl disabled, VRR always-on vs on-demand, and blank selector fallback.
     let rendered = render_display_settings_kdl(&[

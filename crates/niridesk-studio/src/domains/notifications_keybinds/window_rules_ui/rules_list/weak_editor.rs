@@ -57,9 +57,6 @@ impl WeakRuleEditorHandles {
     }
 }
 
-/// Maximum displayed character count for backend error details shown in status labels and toasts.
-pub(super) const MAX_RULE_ERROR_DISPLAY_CHARS: usize = 200;
-
 /// Strip control and canonical 17 Bidi/zero-width/BOM formatting chars, collapse whitespace runs
 /// (including VT/FF/NEL) before `char::is_control()`, trim, and cap length with `'…'` for safe UI
 /// display without mutating raw regexes loaded into the Edit form.
@@ -79,19 +76,6 @@ pub(super) fn resolve_rule_display_title(
         clean_name
     } else {
         sanitize_rule_display_text(app_id_regex, max_chars)
-    }
-}
-
-/// Format a localized error prefix with sanitized backend error detail, omitting empty `()`
-/// and avoiding a leading space when `base` is empty.
-pub(super) fn format_error_with_detail(base: &str, detail: &str) -> String {
-    let clean = sanitize_rule_display_text(detail, MAX_RULE_ERROR_DISPLAY_CHARS);
-    if clean.is_empty() {
-        base.to_string()
-    } else if base.is_empty() {
-        clean
-    } else {
-        format!("{base} ({clean})")
     }
 }
 

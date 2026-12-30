@@ -69,11 +69,11 @@ use super::templates_helpers::{
             );
 
             for s in [
-                tr(loc, "Niri 应用窗口规则可视化构建", "Visual Niri Custom Window Rules"),
+                tr(loc, "应用窗口规则", "Application window rules"),
                 tr(
                     loc,
-                    "按应用标识与标题正则定制悬浮、最大化、全屏、透明度、列宽比例、目标工作区与防录屏隐私屏蔽，写入 custom-window-rules.kdl 前自动校验语法。",
-                    "Customize per-app floating, maximized, fullscreen, opacity, column width, workspace placement, and screencast privacy block-out in custom-window-rules.kdl with niri validate gating.",
+                    "按应用标识和可选的窗口标题设定布局与截图遮蔽。保存前可以核对修改内容。",
+                    "Set layout and capture rules by app ID and optional window title. Review each change before saving.",
                 ),
                 tr(loc, "新建或编辑应用窗口规则", "Create or Edit Application Window Rule"),
                 tr(loc, "规则名称（可选）", "Rule name (optional)"),
@@ -95,25 +95,20 @@ use super::templates_helpers::{
                 tr(loc, "默认悬浮", "Open Floating"),
                 tr(loc, "默认最大化", "Open Maximized"),
                 tr(loc, "默认全屏", "Open Fullscreen"),
-                tr(loc, "防录屏隐私屏蔽", "Block from Screencast"),
+                tr(loc, "遮蔽截图与录屏", "Hide from capture"),
                 tr(loc, "自定义透明度", "Custom Opacity"),
                 tr(loc, "默认列宽比例", "Column Width"),
-                tr(loc, "防录屏隐私", "Screencast Block"),
-                tr(loc, "校验并添加规则", "Validate & Add Rule"),
-                tr(loc, "校验并保存修改", "Validate & Save Changes"),
+                tr(loc, "遮蔽截图与录屏", "Hidden from capture"),
+                tr(loc, "检查新规则", "Review new rule"),
+                tr(loc, "检查更改", "Review changes"),
                 tr(loc, "取消编辑", "Cancel Edit"),
                 tr(loc, "编辑", "Edit"),
                 tr(loc, "删除", "Delete"),
-                tr(
-                    loc,
-                    "修改仅写入独立的 custom-window-rules.kdl，并通过 Niri 语法校验后热重载生效。",
-                    "Persisted exclusively in isolated custom-window-rules.kdl and hot-reloaded after niri validate passes.",
-                ),
-                tr(
-                    loc,
-                    "Niri 配置校验失败，已拦截写入并保留原有 custom-window-rules.kdl。",
-                    "Niri config validation failed; custom-window-rules.kdl left unchanged.",
-                ),
+                tr(loc, "刷新规则", "Refresh rules"),
+                tr(loc, "查看原文", "View source"),
+                tr(loc, "撤销", "Undo"),
+                tr(loc, "检查隐私影响", "Review privacy"),
+                tr(loc, "确认更改遮蔽", "Change protection"),
             ] {
                 assert_eq!(
                     validate_single_language_copy(loc, s),

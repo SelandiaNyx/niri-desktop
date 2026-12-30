@@ -22,6 +22,7 @@
 | 维度 | 当前确定性基线 |
 | :--- | :--- |
 | 配置恢复与外观 | [本机快照](docs/ARCHITECTURE.md#39-niri-配置与本机快照)按有效引用逐项审阅。[工作区与外观](docs/ARCHITECTURE.md#40-工作区名称与外观设置)独立撤销。隔离 Niri 已验证会话改名与陈旧撤销，独立 dconf 已验证九项设置，未写入日常会话。 |
+| 桌面编辑 | 逐项修改快捷键、窗口规则、布局与输入。原文涉及命令或引用时单独确认。隔离环境已验证[显示器试用与撤销](docs/ARCHITECTURE.md#8-显示预览与撤销)，包括试用时外部改缩放。原本缺失的可选文件还原后有缺失警告。实体多屏与按需刷新待实测。 |
 | 工作区规模 | Rust 2024，18 个 Crate，9 个桌面程序和 3 个系统助手。完整职责见[模块地图](docs/FILE_MAP.md)。 |
 | ABI 与链接边界 | `Niri >= 26.04`、`gtk4 >= 4.12`、`gtk4-layer-shell >= 1.0`、`libadwaita >= 1.5`（仅 `niridesk-studio`）；全部 12 个二进制 `0` `libddcutil`；`niridesk-stage` `0` GTK/GDK/Pixbuf/Cairo/Pango/MPV/tokio 链接；`niridesk-{lock,greeter,scheduler,admin,accounts}` `0` `libgtk-4`/`libgdk-4`/`libadwaita` 链接 |
 | 进程控制 | 界面持有采样身份。`niridesk-scheduler` 须由系统安装。未安装时提高优先级会明确提示。尚未在正式桌面执行真实授权或系统写入。 |

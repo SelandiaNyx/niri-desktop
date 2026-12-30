@@ -1,7 +1,8 @@
 //! Guard the Niri installation across the Studio form, child process, live
 //! preview, publication and compensation. One owned top-level installation
 //! link is allowed. The display trial holds the root lock until verification.
-//! All I/O is confined to the worker or the short-lived preview process.
+//! Stage only the active include graph bound to the form. Every peer stays
+//! pinned through publication. Recovery owns only the exact display fragment.
 
 mod history;
 mod transaction;
@@ -90,9 +91,8 @@ pub(super) struct Store {
     installation: String,
     root: File,
     directory: (u64, u64),
-    config: Snapshot,
+    graph: Tree,
     fallback: Fallback,
-    manual: Option<Snapshot>,
     conf: Option<File>,
     conf_id: Option<(u64, u64)>,
     target: Option<Snapshot>,
@@ -112,17 +112,6 @@ impl Store {
             None
         };
         let directory = directory(&root)?;
-        let config = read(&canonical, BASE)?.ok_or(Error::Configuration)?;
-        let fallback = Fallback::load(&root, &image(&config)?.text)?;
-        let manual = if let Some(expected) = &fallback.manual {
-            let raw = read(&canonical, MANUAL)?.ok_or(Error::Conflict)?;
-            if &image(&raw)? != expected {
-                return Err(Error::Conflict);
-            }
-            Some(raw)
-        } else {
-            None
-        };
         let conf = optional_dir(&anchored(&root).join("conf"))?;
         let conf_id = conf.as_ref().map(self::directory).transpose()?;
         let target = if conf.is_some() {
@@ -131,6 +120,16 @@ impl Store {
             None
         };
         let original = target.as_ref().map(image).transpose()?;
+        let graph = Tree::for_display(
+            &paths.niri.join(BASE),
+            Path::new(document::DISPLAY_FILE),
+            target.as_ref(),
+        )
+        .map_err(|_| Error::Configuration)?;
+        if graph.canonical() != canonical {
+            return Err(Error::Conflict);
+        }
+        let fallback = Fallback::load(&graph)?;
         // A damaged history must not hide the observed display topology.
         // Writers still refuse to touch it before issuing any live action.
         let history = History::read(&paths.state, directory);
@@ -140,9 +139,8 @@ impl Store {
             installation,
             root,
             directory,
-            config,
+            graph,
             fallback,
-            manual,
             conf,
             conf_id,
             target,
@@ -166,12 +164,10 @@ impl Store {
     pub fn revision(&self) -> [u8; 32] {
         let mut hash = Context::new(&SHA256);
         hash.update(self.installation.as_bytes());
-        for (name, file) in [
-            (BASE, Some(&self.config)),
-            (MANUAL, self.manual.as_ref()),
-            (FILE, self.target.as_ref()),
-        ] {
-            hash.update(proof::version(name, file).as_bytes());
+        // Include paths come only from verified KDL strings. Sorted paths
+        // bind vacant optional slots and any peer added since the form.
+        for (path, file) in self.graph.members() {
+            hash.update(proof::version(&path.to_string_lossy(), file.as_ref()).as_bytes());
         }
         if let Some((dev, ino)) = self.conf_id {
             hash.update(&dev.to_le_bytes());
@@ -215,12 +211,16 @@ impl Store {
         })
     }
 
-    pub fn root_path(&self) -> PathBuf {
-        anchored(&self.root).join(BASE)
-    }
-
-    pub fn target_path(&self) -> PathBuf {
-        anchored(&self.root).join(document::DISPLAY_FILE)
+    pub async fn validate(&self, desired: Option<&Image>) -> Checked<()> {
+        self.unchanged()?;
+        self.graph
+            .validate_slot(
+                Path::new(document::DISPLAY_FILE),
+                desired.map(|i| i.text.clone()),
+            )
+            .await
+            .map_err(|_| Error::Configuration)?;
+        self.unchanged()
     }
 
     pub fn unchanged(&self) -> Checked<()> {
@@ -250,15 +250,12 @@ impl Store {
 
     fn verify_files(&self, expected: Option<&Snapshot>) -> Checked<()> {
         self.verify_root()?;
-        if read(&self.canonical, BASE)?.as_ref() != Some(&self.config)
-            || !self.fallback.unchanged(&self.root)?
-            || self.manual.is_some() && read(&self.canonical, MANUAL)? != self.manual
-            || self.conf.is_some()
-                && read(&self.canonical, document::DISPLAY_FILE)?.as_ref() != expected
-            || self.conf.is_none() && expected.is_some()
-        {
+        if self.conf.is_none() && expected.is_some() {
             return Err(Error::Conflict);
         }
+        self.graph
+            .verify_slot(Some((Path::new(document::DISPLAY_FILE), expected)))
+            .map_err(|_| Error::Conflict)?;
         self.verify_root()
     }
 }

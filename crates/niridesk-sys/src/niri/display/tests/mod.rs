@@ -5,8 +5,10 @@ use super::model::*;
 use super::plan::{Outputs, Plan};
 use crate::niri::{NiriLogicalOutput, NiriOutput, NiriOutputMode};
 
+mod concurrent;
 mod editing;
 pub(super) mod fixture;
+mod graph;
 mod planning;
 mod recovery;
 mod session;

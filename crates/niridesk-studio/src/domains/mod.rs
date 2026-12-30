@@ -22,6 +22,7 @@ mod app_index;
 mod config_write_error;
 mod coordinator;
 mod disclosure_segmented;
+mod niri_settings;
 mod pam_evidence;
 pub(crate) mod process_actions;
 mod subtabs;

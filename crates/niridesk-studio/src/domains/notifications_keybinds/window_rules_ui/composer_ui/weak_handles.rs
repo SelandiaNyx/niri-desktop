@@ -87,7 +87,7 @@ pub(super) fn reset_composer_widgets(weak: &WeakComposerWidgets, loc: UiLocale) 
         "0.50",
     );
     if let Some(b_save) = weak.btn_save_rule.upgrade() {
-        b_save.set_label(tr(loc, "校验并添加规则", "Validate & Add Rule"));
+        b_save.set_label(tr(loc, "检查新规则", "Review new rule"));
     }
     if let Some(b_cancel) = weak.btn_cancel_edit.upgrade() {
         b_cancel.set_visible(false);
@@ -173,7 +173,7 @@ pub(super) fn apply_template_to_widgets(
     }
 
     if let Some(b_save) = weak.btn_save_rule.upgrade() {
-        b_save.set_label(tr(loc, "校验并添加规则", "Validate & Add Rule"));
+        b_save.set_label(tr(loc, "检查新规则", "Review new rule"));
     }
     if let Some(b_cancel) = weak.btn_cancel_edit.upgrade() {
         b_cancel.set_visible(false);

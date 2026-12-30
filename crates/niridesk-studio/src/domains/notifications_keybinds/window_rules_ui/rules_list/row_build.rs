@@ -1,53 +1,35 @@
 //! Individual saved custom window rule `.nd-row.compact` builder with Bidi-safe display labels
 //! and attribute badge `FlowBox`.
 
-use std::cell::RefCell;
-use std::path::Path;
-use std::rc::{Rc, Weak};
-
+use super::Editor;
 use gtk4::prelude::*;
 use niridesk_design::tr;
-use niridesk_ipc::UiLocale;
 use niridesk_sys::{
     CustomWindowRule, MAX_WINDOW_RULE_COLUMN_PROPORTION, MAX_WINDOW_RULE_OPACITY,
     MIN_WINDOW_RULE_COLUMN_PROPORTION, MIN_WINDOW_RULE_OPACITY,
 };
+use std::rc::Rc;
 
-use super::actions::{wire_delete_button, wire_edit_button, wire_toggle_switch};
+use super::actions::wire_buttons;
 use super::weak_editor::{
     WeakRuleEditorHandles, clamp_rule_ratio_f32, resolve_rule_display_title,
     sanitize_rule_display_text,
 };
 use crate::domains::notifications_keybinds::set_flow_children_unfocusable;
-use crate::domains::notifications_keybinds::window_rules_ui::composer_ui::RebuildFn;
 use crate::domains::notifications_keybinds::window_rules_ui::templates_helpers::{
     format_opacity_badge, format_width_badge, format_workspace_badge,
 };
-use crate::domains::{DomainCoordinator, configure_ellipsize, make_pill_button, set_pointer};
-use crate::runtime::StudioRuntime;
+use crate::domains::{configure_ellipsize, make_pill_button, set_pointer};
 
 const MAX_RULE_TITLE_DISPLAY_CHARS: usize = 96;
 const MAX_RULE_PATTERN_DISPLAY_CHARS: usize = 128;
 
-// Single internal call site (`rules_list::mod`); passes 15 distinct rule/editor/runtime/callback handles directly.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn build_rule_row(
     rule: &CustomWindowRule,
     editor: &WeakRuleEditorHandles,
-    rules_state: &Rc<RefCell<Vec<CustomWindowRule>>>,
-    editing_rule_id: &Rc<RefCell<Option<String>>>,
-    save_busy: &Rc<std::cell::Cell<bool>>,
-    niri_dir: &Path,
-    rebuild_slot_weak: &Weak<RefCell<Option<RebuildFn>>>,
-    reset_form_fn: &Rc<dyn Fn()>,
-    validate_live_weak: &Weak<dyn Fn()>,
-    rt_base: &StudioRuntime,
-    coord_base: &DomainCoordinator,
-    ro: bool,
-    is_busy: bool,
-    ro_tip: &'static str,
-    loc: UiLocale,
+    owner: &Rc<Editor>,
 ) -> gtk4::Box {
+    let loc = owner.loc();
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
     row.add_css_class("nd-row");
     row.add_css_class("compact");
@@ -66,12 +48,6 @@ pub(super) fn build_rule_row(
     };
     sw.update_property(&[gtk4::accessible::Property::Label(&sw_a11y)]);
     set_pointer(&sw);
-    if ro || is_busy {
-        sw.set_sensitive(false);
-        if ro {
-            sw.set_tooltip_text(Some(ro_tip));
-        }
-    }
 
     let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
     text_col.set_hexpand(true);
@@ -116,6 +92,7 @@ pub(super) fn build_rule_row(
         }
         if user_content {
             b.add_css_class("nd-user-content");
+            configure_ellipsize(&b, 18);
         }
         badges_row.insert(&b, -1);
     };
@@ -138,7 +115,7 @@ pub(super) fn build_rule_row(
     }
     if rule.block_out_from_screencast {
         add_badge(
-            tr(loc, "防录屏隐私", "Screencast Block"),
+            tr(loc, "遮蔽截图与录屏", "Hidden from capture"),
             Some("nd-badge-ok"),
             false,
         );
@@ -177,12 +154,6 @@ pub(super) fn build_rule_row(
         format!("Edit window rule {title_str}")
     };
     edit_btn.update_property(&[gtk4::accessible::Property::Label(&edit_a11y)]);
-    if ro || is_busy {
-        edit_btn.set_sensitive(false);
-        if ro {
-            edit_btn.set_tooltip_text(Some(ro_tip));
-        }
-    }
 
     let del_btn = gtk4::Button::with_label(tr(loc, "删除", "Delete"));
     del_btn.add_css_class("nd-action-danger");
@@ -194,43 +165,8 @@ pub(super) fn build_rule_row(
     };
     del_btn.update_property(&[gtk4::accessible::Property::Label(&del_a11y)]);
     set_pointer(&del_btn);
-    if ro || is_busy {
-        del_btn.set_sensitive(false);
-        if ro {
-            del_btn.set_tooltip_text(Some(ro_tip));
-        }
-    }
 
-    wire_edit_button(&edit_btn, rule, editor, editing_rule_id, ro, loc);
-    wire_toggle_switch(
-        &sw,
-        &rule.id,
-        rules_state,
-        rt_base,
-        coord_base,
-        &editor.status_lbl,
-        save_busy,
-        validate_live_weak,
-        rebuild_slot_weak,
-        niri_dir,
-        loc,
-    );
-    wire_delete_button(
-        &del_btn,
-        &rule.id,
-        &title_str,
-        editing_rule_id,
-        reset_form_fn,
-        rules_state,
-        rt_base,
-        coord_base,
-        &editor.status_lbl,
-        save_busy,
-        validate_live_weak,
-        rebuild_slot_weak,
-        niri_dir,
-        loc,
-    );
+    wire_buttons(&edit_btn, &del_btn, &sw, rule, editor, owner);
 
     row.append(&edit_btn);
     row.append(&del_btn);

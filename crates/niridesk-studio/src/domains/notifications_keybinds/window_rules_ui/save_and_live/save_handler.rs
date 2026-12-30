@@ -1,217 +1,366 @@
-//! Async initial custom window rules loader and Add/Save validated persistence wiring for
-//! `window_rules_ui::save_and_live`.
-//!
-//! - **Lifecycle invariant**: Every widget captured by `entry.connect_activate`,
-//!   `btn_save_rule.connect_clicked`, and `spawn_scoped` completion callbacks is downgraded to
-//!   `glib::WeakRef` so destroying the card never leaks via strong reference cycles.
-//! - **Safety boundary**: Enforces `read_only_mode`, `rules_loading`, and `save_busy` guards
-//!   before validating candidates and invoking `save_custom_window_rules_validated`.
+//! One editor per custom-window-rules card. Rows and draft saves use the same
+//! reviewed ConfigDocument and generation. No I/O on GTK, no forced reload,
+//! and no automatic retry after a stale approval or uncertain write.
 
-use std::cell::RefCell;
-use std::rc::{Rc, Weak};
+mod wiring;
+pub(in super::super) use wiring::wire_rules_load_and_save;
+#[cfg(test)]
+mod tests;
 
+use super::{
+    super::{composer_ui::RulesComposerUi, rules_list::Rows},
+    review,
+    save_form::{WeakSaveFormHandles, build_validated_candidate},
+};
+use crate::{domains::DomainCoordinator, runtime::StudioRuntime};
 use gtk4::prelude::*;
+use libadwaita::{AlertDialog, prelude::*};
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{
-    CustomWindowRule, NiriAction, load_custom_window_rules, save_custom_window_rules_validated,
+use niridesk_sys::window_rules::{Change, CustomWindowRule, Issue, Mutation, Snapshot};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
 };
 
-use super::super::composer_ui::{RebuildFn, RulesComposerUi};
-use super::sanitize::{format_save_error_message, upsert_window_rule};
-use super::save_form::{WeakSaveFormHandles, build_validated_candidate};
-use crate::domains::DomainCoordinator;
-use crate::runtime::StudioRuntime;
-
-fn invoke_rebuild(slot_weak: &Weak<RefCell<Option<RebuildFn>>>) {
-    // Clone callback and drop `RefCell` borrow before invoking so re-entrant teardown never panics.
-    let cb = slot_weak.upgrade().and_then(|slot| slot.borrow().clone());
-    if let Some(cb) = cb {
-        cb();
-    }
+#[derive(Clone, Copy)]
+struct Request {
+    ticket: u64,
+    draft: u64,
+    submit_form: bool,
 }
 
-/// Attach async initial rule loading, `Enter`-key submission, and validated Add/Save persistence.
-pub(in super::super) fn wire_rules_load_and_save(
-    ui: &RulesComposerUi,
-    runtime: &StudioRuntime,
-    coord: &DomainCoordinator,
+pub(in super::super) struct Editor {
+    runtime: StudioRuntime,
+    coord: DomainCoordinator,
     loc: UiLocale,
-) {
-    let rules_state = Rc::clone(&ui.rules_state);
-    let rules_loading = Rc::clone(&ui.rules_loading);
-    let editing_rule_id = Rc::clone(&ui.editing_rule_id);
-    let save_busy = Rc::clone(&ui.save_busy);
-    let niri_dir = ui.niri_dir.clone();
-    let rebuild_slot_weak = ui.rebuild_slot_weak.clone();
-    let reset_form_fn = Rc::clone(&ui.reset_form_fn);
-    let validate_live = Rc::clone(&ui.validate_live);
+    generation: u64,
+    ticket: Cell<u64>,
+    draft: Cell<u64>,
+    busy: Rc<Cell<bool>>,
+    loading: Rc<Cell<bool>>,
+    editing: Rc<RefCell<Option<String>>>,
+    /// The row that filled the form, independent of later refreshes. Never
+    /// silently rebase a draft onto a different rule with the same id.
+    original: RefCell<Option<CustomWindowRule>>,
+    reset: Rc<dyn Fn()>,
+    validate: Rc<dyn Fn()>,
+    form: WeakSaveFormHandles,
+    rows: Rows,
+    source: RefCell<Option<Arc<Snapshot>>>,
+    dialog: glib::WeakRef<AlertDialog>,
+    builder: glib::WeakRef<gtk4::Box>,
+    toolbar: glib::WeakRef<gtk4::Box>,
+    status: glib::WeakRef<gtk4::Label>,
+    undo: glib::WeakRef<gtk4::Button>,
+}
 
-    // Load custom window rules asynchronously off the GTK main thread.
-    {
-        let dir_init = niri_dir.clone();
-        let st_init = Rc::clone(&rules_state);
-        let loading_init = Rc::clone(&rules_loading);
-        let slot_init = rebuild_slot_weak.clone();
-        let val_init = Rc::clone(&validate_live);
-        coord.spawn_scoped(
-            runtime,
-            async move {
-                tokio::task::spawn_blocking(move || load_custom_window_rules(&dir_init))
-                    .await
-                    .unwrap_or_default()
-            },
-            move |loaded| {
-                loading_init.set(false);
-                *st_init.borrow_mut() = loaded;
-                val_init();
-                invoke_rebuild(&slot_init);
+impl Editor {
+    pub(in super::super) fn loc(&self) -> UiLocale {
+        self.loc
+    }
+
+    pub(in super::super) fn ticket(&self) -> u64 {
+        self.ticket.get()
+    }
+
+    fn active(&self) -> bool {
+        !self.runtime.read_only_mode
+            && self.generation == self.coord.generation()
+            && self.status.upgrade().is_some_and(|w| w.is_mapped())
+    }
+
+    pub(in super::super) fn ready(&self, ticket: u64) -> bool {
+        self.ticket() == ticket
+            && !self.busy.get()
+            && self.active()
+            && self.source.borrow().is_some()
+    }
+
+    pub(in super::super) fn edit(&self, rule: &CustomWindowRule) {
+        self.editing.replace(Some(rule.id.clone()));
+        self.original.replace(Some(rule.clone()));
+    }
+
+    fn matches_edit(&self, source: &Snapshot) -> bool {
+        let editing = self.editing.borrow();
+        let Some(id) = editing.as_ref() else {
+            return true;
+        };
+        let original = self.original.borrow();
+        original
+            .as_ref()
+            .is_some_and(|row| row.id == *id && source.rows().contains(row))
+    }
+
+    fn message(&self, message: &str, error: bool) {
+        if let Some(label) = self.status.upgrade() {
+            label.set_text(message);
+            if error {
+                label.add_css_class("error");
+            } else {
+                label.remove_css_class("error");
+            }
+        }
+    }
+
+    fn sensitive(&self, enabled: bool) {
+        self.busy.set(!enabled);
+        for weak in [&self.builder, &self.toolbar] {
+            if let Some(widget) = weak.upgrade() {
+                widget.set_sensitive(enabled);
+            }
+        }
+        self.rows.ready(enabled);
+        (self.validate)();
+    }
+
+    fn start(&self, text: &str) -> Option<u64> {
+        if self.busy.get() || !self.active() {
+            return None;
+        }
+        let ticket = self.ticket().wrapping_add(1);
+        self.ticket.set(ticket);
+        self.sensitive(false);
+        self.message(text, false);
+        Some(ticket)
+    }
+
+    fn finish(self: &Rc<Self>, message: &str, error: bool) {
+        // A cancelled switch request may have moved GTK's visual thumb.
+        // Restore it from the authoritative rows, retiring the old buttons.
+        let source = self.source.borrow().clone();
+        self.loading.set(source.is_none());
+        self.rows.render(self, source.as_deref());
+        if let Some(undo) = self.undo.upgrade() {
+            undo.set_visible(source.as_ref().is_some_and(|s| s.can_undo()));
+        }
+        self.sensitive(true);
+        self.message(message, error);
+    }
+
+    fn current(self: &Rc<Self>, ticket: u64) -> bool {
+        if ticket == self.ticket() && self.active() {
+            return true;
+        }
+        // Unmap retired this request, including a possibly completed save.
+        // If remapped during the job, perform only a fresh read.
+        self.sensitive(true);
+        if self.active() {
+            self.load();
+        }
+        false
+    }
+
+    fn load(self: &Rc<Self>) {
+        let Some(ticket) = self.start(tr(self.loc, "正在核对规则…", "Checking rules…"))
+        else {
+            return;
+        };
+        self.loading.set(true);
+        let manager = self.runtime.config_mgr.clone();
+        let editor = self.clone();
+        self.coord.spawn_scoped(&self.runtime,
+            async move { Snapshot::open(&manager).await },
+            move |result| {
+                if !editor.current(ticket) { return; }
+                let loc = editor.loc;
+                match result {
+                    Ok(source) => {
+                        let same = editor.matches_edit(&source);
+                        editor.source.replace(Some(Arc::new(source)));
+                        if same {
+                            editor.finish(tr(loc,
+                                "按文件顺序显示受管规则。其他手写规则也可能影响窗口。",
+                                "Managed rules appear in file order. Other rules may also affect windows."), false);
+                        } else {
+                            editor.stale_form();
+                        }
+                    }
+                    Err(issue) => {
+                        editor.source.take();
+                        editor.finish(review::issue(loc, issue), true);
+                    }
+                }
+            });
+    }
+
+    fn stale_form(self: &Rc<Self>) {
+        self.finish(tr(self.loc, "原规则已变化。草稿已保留，请重新选择规则或取消编辑。",
+            "The original rule changed. Your draft was kept. Select the rule again or cancel editing."), true);
+    }
+
+    fn submit(self: &Rc<Self>) {
+        if !self.ready(self.ticket()) {
+            return;
+        }
+        let Some(source) = self.source.borrow().clone() else {
+            return;
+        };
+        if !self.matches_edit(&source) {
+            self.stale_form();
+            return;
+        }
+        let Some(form) = self.form.upgrade() else {
+            return;
+        };
+        let editing = self.editing.borrow().clone();
+        let Some(row) = build_validated_candidate(
+            &form,
+            source.rows(),
+            editing.as_deref(),
+            &self.coord,
+            self.loc,
+        ) else {
+            return;
+        };
+        self.mutate(if editing.is_some() {
+            Mutation::Update(row)
+        } else {
+            Mutation::Add(row)
+        });
+    }
+
+    pub(in super::super) fn mutate(self: &Rc<Self>, mutation: Mutation) {
+        let Some(source) = self.source.borrow().clone() else {
+            return;
+        };
+        let Some(ticket) = self.start(tr(self.loc, "正在校验规则…", "Validating rule…"))
+        else {
+            return;
+        };
+        let request = Request {
+            ticket,
+            draft: self.draft.get(),
+            submit_form: matches!(mutation, Mutation::Add(_) | Mutation::Update(_)),
+        };
+        if !self.eligible(request) {
+            return;
+        }
+        let editor = self.clone();
+        self.coord.spawn_scoped(
+            &self.runtime,
+            async move { source.prepare(mutation).await },
+            move |result| {
+                if !editor.eligible(request) {
+                    return;
+                }
+                match result {
+                    Ok(change) => editor.confirm(request, change, false),
+                    Err(issue) => {
+                        if matches!(issue, Issue::Changed | Issue::Unverified | Issue::Protected) {
+                            editor.source.take();
+                        }
+                        editor.finish(review::issue(editor.loc, issue), issue != Issue::NoChange);
+                    }
+                }
             },
         );
     }
 
-    for entry in [
-        &ui.name_entry,
-        &ui.app_id_entry,
-        &ui.title_entry,
-        &ui.workspace_entry,
-    ] {
-        let btn_weak = ui.btn_save_rule.downgrade();
-        entry.connect_activate(move |_| {
-            if let Some(b) = btn_weak.upgrade()
-                && b.is_sensitive()
-            {
-                b.emit_clicked();
+    fn eligible(self: &Rc<Self>, request: Request) -> bool {
+        if !self.current(request.ticket) {
+            return false;
+        }
+        if self.coord.editor_dirty.get() {
+            self.finish(
+                tr(
+                    self.loc,
+                    "请先处理配置编辑器中尚未保存的更改。",
+                    "Finish the unsaved changes in the config editor first.",
+                ),
+                true,
+            );
+            return false;
+        }
+        if self.draft.get() != request.draft {
+            self.finish(
+                tr(
+                    self.loc,
+                    "草稿已变化，请重新检查。",
+                    "The draft changed. Review again.",
+                ),
+                true,
+            );
+            return false;
+        }
+        true
+    }
+
+    fn confirm(self: &Rc<Self>, request: Request, change: Change, privacy: bool) {
+        let Some(window) = self
+            .status
+            .upgrade()
+            .and_then(|w| w.root())
+            .and_then(|r| r.downcast::<gtk4::Window>().ok())
+        else {
+            self.finish(review::issue(self.loc, Issue::Unverified), true);
+            return;
+        };
+        let dialog = review::dialog(self.loc, &change, privacy);
+        self.dialog.set(Some(&dialog));
+        let editor = self.clone();
+        dialog.choose(Some(&window), gtk4::gio::Cancellable::NONE, move |choice| {
+            editor.dialog.set(None);
+            if !editor.eligible(request) {
+                return;
+            }
+            if choice != "apply" {
+                editor.finish(
+                    tr(
+                        editor.loc,
+                        "已取消，文件未更改。",
+                        "Cancelled. The file is unchanged.",
+                    ),
+                    false,
+                );
+            } else if change.reduces_privacy() && !privacy {
+                editor.confirm(request, change, true);
+            } else {
+                editor.commit(request, change, privacy);
             }
         });
     }
 
-    // Add / Save Rule handler holding only weak GTK handles.
-    let rt_s = runtime.clone();
-    let coord_s = coord.clone();
-    let weak_form = WeakSaveFormHandles::from_composer_ui(ui);
-    ui.btn_save_rule.connect_clicked(move |_| {
-        if rt_s.read_only_mode || rules_loading.get() || save_busy.get() {
-            return;
-        }
-        let Some(form) = weak_form.upgrade() else {
-            return;
-        };
-        let editing_existing_id = editing_rule_id.borrow().clone();
-        let validated = {
-            let guard = rules_state.borrow();
-            build_validated_candidate(
-                &form,
-                &guard,
-                editing_existing_id.as_deref(),
-                &coord_s,
-                loc,
-            )
-        };
-        let Some(validated) = validated else {
-            return;
-        };
-
-        let next_bg = {
-            let guard = rules_state.borrow();
-            upsert_window_rule(&guard, validated)
-        };
-
-        save_busy.set(true);
-        validate_live();
-        invoke_rebuild(&rebuild_slot_weak);
-        form.status_lbl.remove_css_class("error");
-        form.status_lbl.set_text(tr(
-            loc,
-            "正在执行 Niri 配置语法校验并写入 custom-window-rules.kdl…",
-            "Validating Niri configuration and writing custom-window-rules.kdl…",
-        ));
-
-        let dir_bg = niri_dir.clone();
-        let niri_client = rt_s.niri.clone();
-        let state_done = Rc::clone(&rules_state);
-        let busy_done = Rc::clone(&save_busy);
-        let val_done = Rc::clone(&validate_live);
-        let st_done = weak_form.status_lbl.clone();
-        let coord_done = coord_s.clone();
-        let rst_done = Rc::clone(&reset_form_fn);
-        let rows_done = rebuild_slot_weak.clone();
-        let was_edit = editing_existing_id.is_some();
-
-        coord_s.spawn_scoped(
-            &rt_s,
-            async move {
-                save_custom_window_rules_validated(&dir_bg, &next_bg)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let reload_err = if let Some(client) = niri_client {
-                    client
-                        .action(NiriAction::LoadConfigFile { path: None })
-                        .await
-                        .err()
-                        .map(|e| e.to_string())
-                } else {
-                    None
-                };
-                Ok::<(Vec<CustomWindowRule>, Option<String>), String>((next_bg, reload_err))
-            },
-            move |res| {
-                busy_done.set(false);
-                match res {
-                    Ok((saved, reload_err)) => {
-                        *state_done.borrow_mut() = saved;
-                        rst_done();
-                        val_done();
-                        if let Some(re) = reload_err {
-                            let base = tr(
-                                loc,
-                                "窗口规则已保存至 custom-window-rules.kdl，但 Niri 热重载失败",
-                                "Window rule saved to custom-window-rules.kdl, but Niri reload failed",
-                            );
-                            let msg = format_save_error_message(base, &re);
-                            if let Some(st) = st_done.upgrade() {
-                                st.add_css_class("error");
-                                st.set_text(&msg);
-                            }
-                            coord_done.toast(&msg);
-                        } else {
-                            let msg = if was_edit {
-                                tr(
-                                    loc,
-                                    "窗口规则修改已通过校验并保存至 custom-window-rules.kdl。",
-                                    "Window rule updated, validated, and saved to custom-window-rules.kdl.",
-                                )
-                            } else {
-                                tr(
-                                    loc,
-                                    "新窗口规则已通过校验并保存至 custom-window-rules.kdl。",
-                                    "Custom window rule validated and saved to custom-window-rules.kdl.",
-                                )
-                            };
-                            if let Some(st) = st_done.upgrade() {
-                                st.remove_css_class("error");
-                                st.set_text(msg);
-                            }
-                            coord_done.toast(msg);
-                        }
-                    }
-                    Err(err) => {
-                        val_done();
-                        let base = tr(
-                            loc,
-                            "Niri 配置校验失败，已拦截写入并保留原有 custom-window-rules.kdl。",
-                            "Niri config validation failed; custom-window-rules.kdl left unchanged.",
-                        );
-                        let msg = format_save_error_message(base, &err);
-                        if let Some(st) = st_done.upgrade() {
-                            st.add_css_class("error");
-                            st.set_text(&msg);
-                        }
-                        coord_done.toast(&msg);
-                    }
+    fn commit(self: &Rc<Self>, request: Request, change: Change, privacy: bool) {
+        self.message(
+            tr(
+                self.loc,
+                "正在保存并核对文件…",
+                "Saving and verifying the file…",
+            ),
+            false,
+        );
+        let client = self.runtime.niri.clone();
+        let editor = self.clone();
+        self.coord.spawn_scoped(
+            &self.runtime,
+            async move { change.apply(client.as_ref(), privacy).await },
+            move |result| {
+                editor.source.take();
+                if !editor.current(request.ticket) {
+                    return;
                 }
-                invoke_rebuild(&rows_done);
+                match result {
+                    Ok((source, observed)) => {
+                        if request.submit_form && editor.draft.get() == request.draft {
+                            (editor.reset)();
+                            editor.original.take();
+                        }
+                        let same = editor.matches_edit(&source);
+                        editor.source.replace(Some(Arc::new(source)));
+                        let summary = review::saved(editor.loc, observed);
+                        editor.coord.toast(summary);
+                        if same {
+                            editor.finish(summary, false);
+                        } else {
+                            editor.stale_form();
+                        }
+                    }
+                    Err(issue) => editor.finish(review::issue(editor.loc, issue), true),
+                }
             },
         );
-    });
+    }
 }

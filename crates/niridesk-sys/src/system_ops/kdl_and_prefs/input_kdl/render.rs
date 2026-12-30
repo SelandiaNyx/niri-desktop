@@ -1,14 +1,9 @@
-//! Niri 26.04 `conf/input.kdl` renderer and `niri validate -c` gated atomic writer.
+//! Render the legacy input schema as text. No path access or writes.
 //!
-//! - **What this file owns**: `InputSettingsKdl::render_kdl` and `InputSettingsKdl::save_validated`.
+//! - **What this file owns**: InputSettingsKdl::render_kdl.
 //! - **Explicitly does NOT own**: Parsing (`parse.rs`) or standalone range checks (`validate.rs`).
 //! - **Safety invariant**: Calls `self.validate_ranges()?` before rendering, escapes all string
-//!   values for KDL, emits the Studio-managed header comment, and commits every disk write via
-//!   `atomic_write_kdl_validated` (`niri validate -c`).
-
-use std::path::Path;
-
-use crate::niri::atomic_write_kdl_validated;
+//!   values for KDL. Studio always patches the reviewed original in leaf/.
 use crate::system_ops::SystemOpsError;
 
 use super::super::kdl_helpers::escape_kdl_str;
@@ -168,14 +163,4 @@ impl InputSettingsKdl {
         Ok(out)
     }
 
-    /// Atomically write `input.kdl` gated by `niri validate -c <root_config>`.
-    pub async fn save_validated(
-        &self,
-        root_config: &Path,
-        input_kdl_path: &Path,
-    ) -> Result<(), SystemOpsError> {
-        let rendered = self.render_kdl()?;
-        atomic_write_kdl_validated(root_config, input_kdl_path, &rendered).await?;
-        Ok(())
-    }
 }

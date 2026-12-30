@@ -3,12 +3,15 @@
 //! Only a confirmed change reaches commit and its scoped reload hooks.
 
 mod commit;
+mod niri;
 pub(super) mod review;
 #[cfg(test)]
 mod tests;
 
 use gtk4::prelude::*;
+use libadwaita::prelude::*;
 use niridesk_design::tr;
+use niridesk_sys::niri::raw_editor;
 use niridesk_sys::{ConfigCatalogEntry, ConfigCategory, ConfigDocument, SystemOpsError};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -61,10 +64,26 @@ struct Review {
     document: Arc<ConfigDocument>,
     change: Change,
     diff: String,
+    niri: Option<raw_editor::Review>,
 }
 
 impl Editor {
     pub(super) fn wire_changes(self: &Rc<Self>) {
+        if let Some(card) = self.ui.card.upgrade() {
+            let weak = Rc::downgrade(self);
+            card.connect_unmap(move |_| {
+                let Some(editor) = weak.upgrade() else { return };
+                // A remapped card must not resurrect an older approval.
+                // Once a confirmed write starts, let its receipt settle.
+                let dialog = editor.review_prompt.upgrade();
+                if editor.gate.phase() == Phase::Inspecting || dialog.is_some() {
+                    editor.finish();
+                    if let Some(dialog) = dialog {
+                        dialog.force_close();
+                    }
+                }
+            });
+        }
         if let Some(button) = self.ui.save.upgrade() {
             let weak = Rc::downgrade(self);
             button.connect_clicked(move |_| {
@@ -87,6 +106,7 @@ impl Editor {
 
     fn allows(&self, doc: &ConfigDocument, change: &Change) -> bool {
         !self.runtime.read_only_mode
+            && self.ui.card.upgrade().is_some_and(|card| card.is_mapped())
             && !doc.entry().read_only
             && !self.conflict.get()
             && match change {
@@ -109,6 +129,8 @@ impl Editor {
             false,
         );
         let document = doc.clone();
+        let niri_undo =
+            matches!(change, Change::Undo) && doc.entry().category == ConfigCategory::NiriModules;
         let mgr = self.runtime.config_mgr.clone();
         let weak = Rc::downgrade(self);
         // Validation may involve a syntax-specific checker. No authorization,
@@ -118,14 +140,21 @@ impl Editor {
             async move {
                 // Keep identity, permissions and undo checks in the manager.
                 // A text comparison misses a byte-identical replacement.
-                match &change {
-                    Change::Save(proposed) => {
-                        mgr.validate_document(&document, proposed).await?;
-                        if document.exists() && document.text() == proposed {
-                            return Ok::<_, SystemOpsError>(None);
-                        }
+                let niri = if document.entry().category == ConfigCategory::NiriModules {
+                    let proposed = match &change {
+                        Change::Save(draft) => Some(draft.clone()),
+                        Change::Undo => None,
+                    };
+                    Some(raw_editor::Review::prepare(&mgr, &document, proposed).await?)
+                } else {
+                    match &change {
+                        Change::Save(proposed) => mgr.validate_document(&document, proposed).await?,
+                        Change::Undo => mgr.validate_undo_document(&document).await?,
                     }
-                    Change::Undo => mgr.validate_undo_document(&document).await?,
+                    None
+                };
+                if matches!(&change, Change::Save(draft) if document.exists() && document.text() == draft) {
+                    return Ok::<_, SystemOpsError>(None);
                 }
                 tokio::task::spawn_blocking(move || {
                     let after = change
@@ -146,6 +175,7 @@ impl Editor {
                         document,
                         change,
                         diff,
+                        niri,
                     }))
                 })
                 .await
@@ -171,6 +201,21 @@ impl Editor {
                         ed.finish();
                     }
                     Err(err) => {
+                        if raw_editor::requires_display_trial(&err) {
+                            ed.offer_display_panel();
+                            return;
+                        }
+                        if niri_undo && matches!(err, SystemOpsError::Validation(_)) {
+                            let message = tr(
+                                loc,
+                                "旧版本未通过当前配置校验，文件未改动。可在历史备份中查看原文。",
+                                "The previous version did not pass validation. The file is unchanged. Check the backup history for the original text.",
+                            );
+                            ed.status(message, true);
+                            ed.coord.toast(message);
+                            ed.finish();
+                            return;
+                        }
                         ed.show_error(&err);
                         ed.finish();
                         if is_conflict(&err) {

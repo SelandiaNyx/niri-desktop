@@ -14,6 +14,7 @@ mod desktop_kdl;
 mod gestures_overview_kdl;
 mod input_kdl;
 mod kdl_helpers;
+pub mod leaf;
 mod prefs_and_tz;
 pub(crate) mod reviewed;
 

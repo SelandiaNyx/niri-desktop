@@ -138,7 +138,24 @@ pub(super) fn wire_studio_hooks(ctx: WireHooksCtx<'_>) -> WiredHooks {
         });
     }
 
-    // Hydrated async system data applier (invoked after `<60ms` fast window presentation)
+    // The card may have loaded or committed a new review before cold-start
+    // hydration returns. Keep its newer, argument-free catalog in the window.
+    // Weak captures avoid retaining either the window or its domain tree.
+    let shortcut_index_ready = Rc::new(Cell::new(false));
+    {
+        let current = shortcut_index_ready.clone();
+        let data = Rc::downgrade(data_state);
+        let catalog = Rc::downgrade(jump_catalog);
+        *coord.shortcut_index_hook.borrow_mut() = Some(Rc::new(move |rows| {
+            if let (Some(data), Some(catalog)) = (data.upgrade(), catalog.upgrade()) {
+                current.set(true);
+                data.borrow_mut().keybinds = rows.to_vec();
+                *catalog.borrow_mut() = build_jump_catalog(rows);
+            }
+        }));
+    }
+
+    // Hydrated async system data applier
     let apply_hydrated_fn: Rc<dyn Fn(StudioInitialData)> = {
         let rt_h = runtime.clone();
         let data_h = Rc::clone(data_state);
@@ -180,10 +197,14 @@ pub(super) fn wire_studio_hooks(ctx: WireHooksCtx<'_>) -> WiredHooks {
                     || w.is::<gtk4::Text>()
             });
             let preserve_active = coord_h.editor_dirty.get()
+                || coord_h.shortcut_editing.get()
                 || coord_h.active_revert_dialog.get()
                 || coord_h.active_oobe.get()
                 || focus_is_editing;
 
+            if shortcut_index_ready.get() {
+                hydrated.keybinds = data_h.borrow().keybinds.clone();
+            }
             *jump_cat_h.borrow_mut() = build_jump_catalog(&hydrated.keybinds);
             *data_h.borrow_mut() = hydrated;
 

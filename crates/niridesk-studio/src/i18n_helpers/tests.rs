@@ -435,7 +435,7 @@ fn keybind_category_and_keychord_cover_mappings_and_edge_cases() {
 fn keybind_title_covers_custom_titles_and_action_branches() {
     let custom_zh = make_keybind(Some("  关闭窗口  "), "close-window");
     assert_eq!(localize_keybind_title(&custom_zh, UiLocale::ZhCn), "关闭窗口");
-    assert_eq!(localize_keybind_title(&custom_zh, UiLocale::EnUs), "close-window");
+    assert_eq!(localize_keybind_title(&custom_zh, UiLocale::EnUs), "Close the focused window");
 
     let custom_en = make_keybind(Some("Close Focused"), "关闭窗口");
     assert_eq!(localize_keybind_title(&custom_en, UiLocale::EnUs), "Close Focused");
@@ -449,23 +449,23 @@ fn keybind_title_covers_custom_titles_and_action_branches() {
         ("toggle-window-floating", "切换窗口悬浮与平铺模式"),
         ("toggle-overview", "展开或收起全局工作区概览"),
         ("switch-preset-column-width", "循环切换预设列宽比例"),
-        ("focus-column-left", "移动窗口或平铺列焦点"),
-        ("focus-column-right", "切换相邻平铺列或窗口焦点"),
-        ("move-column-left", "移动当前窗口或平铺列位置"),
+        ("focus-column-left", "切换到左侧列"),
+        ("focus-column-right", "切换到右侧列"),
+        ("move-column-left", "将当前列左移"),
         ("focus-workspace 2", "切换至目标工作区"),
         ("screenshot-window", "截取当前聚焦窗口"),
         ("screenshot-screen", "截取当前显示器全屏画面"),
         ("screenshot", "启动交互式区域截图"),
-        ("spawn \"alacritty\"", "启动 Alacritty 终端"),
-        ("spawn \"clipboard\"", "呼出剪贴板历史面板"),
-        ("spawn \"omniray\"", "呼出 Omni-Ray 启动器"),
-        ("spawn \"studio\"", "打开 Studio 系统设置中心"),
-        ("spawn \"notifications\"", "打开通知与日历抽屉"),
-        ("spawn \"ai\"", "呼出 AI 智能助手侧栏"),
-        ("spawn \"ocr\"", "执行离线屏幕区域识字 OCR"),
-        ("spawn \"record\"", "开始或停止硬件加速录屏"),
-        ("spawn \"lock\"", "立即锁定当前桌面会话"),
-        ("adjust volume", "调节 PipeWire 音频音量或静音"),
+        ("desktop-launch-terminal", "打开终端"),
+        ("desktop-clipboard", "呼出剪贴板历史面板"),
+        ("desktop-launcher", "呼出 Omni-Ray 启动器"),
+        ("desktop-studio", "打开 Studio 系统设置中心"),
+        ("desktop-notifications", "打开通知与日历抽屉"),
+        ("desktop-ai", "呼出 AI 智能助手侧栏"),
+        ("desktop-ocr", "执行离线屏幕区域识字 OCR"),
+        ("desktop-record", "开始或停止硬件加速录屏"),
+        ("desktop-lock", "立即锁定当前桌面会话"),
+        ("desktop-volume-up", "提高音量"),
     ];
     for (act, expected) in actions_zh {
         let got = localize_keybind_title(&make_keybind(None, act), UiLocale::ZhCn);
@@ -473,17 +473,19 @@ fn keybind_title_covers_custom_titles_and_action_branches() {
         assert_eq!(validate_single_language_copy(DesignLocale::ZhCn, &got), Ok(()));
     }
 
-    assert_eq!(localize_keybind_title(&make_keybind(None, "adjust brightness"), UiLocale::ZhCn), "调节显示器背光亮度");
-    assert_eq!(localize_keybind_title(&make_keybind(None, "set-column-width +10%"), UiLocale::ZhCn), "微调当前列宽或窗口高度");
-    assert_eq!(localize_keybind_title(&make_keybind(None, "quit"), UiLocale::ZhCn), "会话电源与退出操作");
+    assert_eq!(localize_keybind_title(&make_keybind(None, "desktop-brightness-down"), UiLocale::ZhCn), "降低亮度");
+    assert_eq!(localize_keybind_title(&make_keybind(None, "set-column-width +10%"), UiLocale::ZhCn), "调整当前列宽");
+    assert_eq!(localize_keybind_title(&make_keybind(None, "quit"), UiLocale::ZhCn), "退出桌面会话");
     assert_eq!(localize_keybind_title(&make_keybind(None, "未知动作"), UiLocale::EnUs), "Trigger Compositor Shortcut Action");
-    assert_eq!(localize_keybind_title(&make_keybind(None, "spawn \"omniray\""), UiLocale::EnUs), "Toggle Omni-Ray Launcher");
+    assert_eq!(localize_keybind_title(&make_keybind(None, "desktop-launcher"), UiLocale::EnUs), "Toggle Omni-Ray Launcher");
 
-    // Standalone `"ai"` matches on word boundaries without false-positiving on `"air"`.
-    assert_eq!(localize_keybind_title(&make_keybind(None, "open air"), UiLocale::EnUs), "open air");
-    assert_eq!(localize_keybind_title(&make_keybind(None, "open air"), UiLocale::ZhCn), "执行 Niri 合成器快捷动作");
-    assert_eq!(localize_keybind_title(&make_keybind(None, "ai"), UiLocale::ZhCn), "呼出 AI 智能助手侧栏");
-    assert_eq!(localize_keybind_title(&make_keybind(None, "ai"), UiLocale::EnUs), "Toggle AI Assistant Drawer");
+    // No legacy command may turn into a title, even when its arguments
+    // mention a known desktop action or contain the user's search term.
+    for raw in ["spawn \"ai\" --token private", "spawn-sh \"desktop launcher; secret\""] {
+        let entry = make_keybind(None, raw);
+        assert_eq!(localize_keybind_title(&entry, UiLocale::EnUs), "Run a command");
+        assert_eq!(localize_keybind_title(&entry, UiLocale::ZhCn), "运行命令");
+    }
 }
 
 #[test]

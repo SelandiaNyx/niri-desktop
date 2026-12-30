@@ -141,7 +141,7 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
                 "{} {} {} {} keybind shortcut 快捷键",
                 kb.chord,
                 kb.category,
-                kb.action,
+                kb.action_name(),
                 kb.title.as_deref().unwrap_or("")
             ),
             tab: StudioTab::NotificationsKeybinds,

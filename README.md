@@ -90,7 +90,8 @@ NiriDesk/
 │   │       ├── kernel_tunables/  # 分开审阅、应用和撤销内存当前值与启动设置
 │   │       ├── net_control/      # 多网卡探测、分范围 DNS 预设、远程服务和门户状态
 │   │       ├── process_ctrl/     # /proc 深度检视、nice/pkexec niridesk-scheduler、SIGSTOP/SIGCONT 挂起恢复
-│   │       ├── system_identity/  # OS/内核/主机名/NTP 校时 + 独立 conf/custom-binds.kdl 视觉快捷键管理
+│   │       ├── system_identity/  # 系统、内核、主机名与网络校时
+│   │       ├── niri/shortcuts/   # 自定义快捷键的冲突检测、逐条审阅、保存与撤销
 │   │       ├── systemd_ctrl/     # User+System Polkit 单元启停/自启、systemctl cat、启动耗时分析
 │   │       ├── lib.rs            # 通过 fs_safe 重导出 niridesk-fs，供后端统一调用
 │   │       ├── polkit.rs         # 加固 Polkit (pkexec) 与有界子进程 I/O（env_clear 清空危险环境变量、超时杀除与 stdout/stderr 字节上限）
@@ -158,7 +159,7 @@ NiriDesk/
 
 ## 4. 快捷键速查
 
-`Super`（嵌套预览下为 `Alt`）驱动全套 `<0.5ms` `niridesk-ctl` IPC 动作；用户还可在 Studio 第 9 域可视化增删自定义快捷键（独立写入 `niri/conf/custom-binds.kdl`）：
+默认使用 `Super` 作为主修饰键，嵌套预览默认使用 `Alt`。在 Studio 的“通知与快捷键”中可按键位、标题或分类搜索，展开“管理自定义快捷键”即可新增、修改、删除或撤销。保存只更新配置。锁屏时执行命令需要单独确认。
 
 | 快捷键 | 功能说明 | 底层路由 (`niridesk-ctl`) |
 | :--- | :--- | :--- |
@@ -200,7 +201,7 @@ NiriDesk/
 6. **性能、游戏与进程 (`PerformanceGaming`，5 分段子标签：性能与调度 / 监控与传感器 / 游戏与绑核 / 任务管理器 / 外设与电源)**：性能偏好、当前电源档位与可撤销的自动游戏识别、**查看当前内核调度器并审阅 `sched_ext` 配置 + CPU 调速器/EPP/睿频控制**、多厂商 CPU + GPU 实时 Cairo 波形图（含 `amdgpu` `drm-engine-*`/`gpu_busy_percent`/`pp_dpm_sclk` 与有界 `nvidia-smi` 回退）+ GPU PCIe/ReBAR/Vulkan/VA-API 硬件深度 + **零子进程网络 RX/TX 与物理盘 Read/Write + IOPS 实时双波形（按子标签可见按需采样）** + 全系统 `hwmon` 温度与风扇 RPM 矩阵 + **可检索 PCIe/IOMMU/USB 硬件设备树与一键复制零 PII 脱敏 Markdown 诊断报告**、MangoHud 4 预设一键切换、**通用多厂商单应用核显/独显/APU 分流 (`gpu_app_prefs.json`)** + 动态 CPU 绑核+ **统一单应用启动配方（`GameMode` / `MangoHud` / `Force Wayland` / `custom_env` 写回 `app_launch_profiles.json`）**。与软件页共用「控制」面板，可核对运行窗口、切换、请求关闭、将已保存的核心设置用于所选进程、管理登录启动和逐项撤销。2s 实时刷新任务管理器（`/proc` 详情、`nice`、`SIGSTOP`/`SIGCONT` 与 **零特权单进程 Disk I/O、有界 `/proc/<pid>/fd` 分类及 TCP/UDP 套接字检视**）、无线外设电量中心（按需查询单个设备）+ [USB 休眠及唤醒、充电上限、电源键与合盖](docs/ARCHITECTURE.md#27-电源与唤醒)（详见 [docs/GPU_MONITORING.md](docs/GPU_MONITORING.md)）。
 7. **存储、服务与日志 (`StorageServices`，4 分段子标签：磁盘与内存优化 / 内核引导与快照 / 系统服务与定时任务 / 实时系统日志)**：磁盘挂载与 NVMe 温度、UDisks2 移动存储挂载/弹出、**物理块设备 SMART/NVMe 健康与只读 `/etc/fstab` 检验**、**可视化 ZRAM 隔离 drop-in (`/etc/systemd/zram-generator.conf.d/50-niridesk.conf`) 与 [内存回收和定期整理的当前与开机状态](docs/ARCHITECTURE.md#13-服务和定时任务)**、缓存与回收站清理、GRUB 菜单与[可撤销的 systemd-boot 默认项](docs/ARCHITECTURE.md#25-默认启动项与蓝牙实验接口)、[快照差异与受管文件恢复](docs/ARCHITECTURE.md#21-快照与崩溃转储)、个人崩溃转储逐条清理、用户与系统服务的搜索、启停、自启撤销及定时任务触发、`systemd-analyze` 启动耗时分析及按需加载的日志检视器。也可从单个应用的“服务”页[核对关联服务](docs/ARCHITECTURE.md#13-服务和定时任务)并查看定义。
 8. **软件、容器与安全**。查看来源、依赖、运行状态、所属服务和定时任务，调整应用的显卡、处理器和登录自启。同名的独立登录规则可以单独检查。按安装位置管理 Flatpak，按影响范围确认防火墙规则。[容器服务](docs/ARCHITECTURE.md#34-防火墙与容器服务)单独控制运行与开机启动，实例清单在确认后加载。安卓桌面启动器无需唤醒会话即可搜索。
-9. **通知与快捷键 (`NotificationsKeybinds`，3 分段子标签：通知规则与历史 / 快捷键管理与矩阵 / 应用窗口规则)**：单应用通知正则/紧急度过滤规则增删改查、快捷勿扰/清空控制、**SQLite 通知历史 (`shell.db`) 与实时测试通知发送**、可视化自定义 Niri 快捷键管理器（冲突检测后隔离写入 `niri/conf/custom-binds.kdl`）、可搜索全局快捷键矩阵，以及 **可视化 Niri 应用窗口规则构建器（校验后隔离写入 `niri/conf/custom-window-rules.kdl`）**。
+9. **通知与快捷键 (`NotificationsKeybinds`，3 分段子标签：通知规则与历史 / 快捷键管理与矩阵 / 应用窗口规则)**：单应用通知正则/紧急度过滤规则增删改查、快捷勿扰/清空控制、**SQLite 通知历史 (`shell.db`) 与实时测试通知发送**、可视化自定义 Niri 快捷键管理器（保留手写设置，锁屏权限单独确认）、可搜索全局快捷键矩阵，以及 **可视化 Niri 应用窗口规则构建器（校验后隔离写入 `niri/conf/custom-window-rules.kdl`）**。
 10. **配置管理与体检**。可查看配置差异、修改内核模块开机策略和用户会话环境、检查系统健康、预览备份及[分组迁移配置](docs/ARCHITECTURE.md#36-跨机迁移)。编辑器保存和撤销前都会显示变更。系统文件按[受管范围](docs/ARCHITECTURE.md#16-配置编辑和撤销)分别授权。动态发现的文件默认只读。
 
 ---

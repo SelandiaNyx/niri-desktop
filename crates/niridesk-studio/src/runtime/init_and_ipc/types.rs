@@ -20,7 +20,7 @@ use niridesk_ipc::ShellStateSnapshot;
 use niridesk_sys::{
     ArchPackageReport, AudioController, AudioSnapshot, BluetoothSnapshot, ConfigFilesManager,
     ContainerVirtReport, CpuTopologyInfo, DefaultAppRole, DesktopAppEntry,
-    DesktopSettingsKdl, GamingSchedulerStatus, HardwareMonitor, InputSettingsKdl, MangoHudStatus,
+    GamingSchedulerStatus, HardwareMonitor, MangoHudStatus,
     NetworkStatus, NiriClient, NiriKeybind, NiriOutput, NiriSnapshotManager, NotificationRule,
     PickedColorSwatch, ProcessEntry, ProcessSampler, RemoteSecurityReport,
     ScreenRecorderController, StorageOverview, SystemHealthAuditReport, SystemTelemetrySnapshot,
@@ -41,8 +41,6 @@ pub struct StudioInitialData {
     pub niri_version: Option<String>,
     pub niri_outputs: Vec<NiriOutput>,
     pub primary_output_name: Option<String>,
-    pub desktop_kdl: DesktopSettingsKdl,
-    pub input_kdl: InputSettingsKdl,
     pub hidraw_devices: Option<Vec<niridesk_rgb::HidrawDeviceInfo>>,
     pub(crate) desktop_index: crate::domains::DesktopAppIndex,
     pub desktop_apps: Vec<DesktopAppEntry>,
@@ -172,7 +170,11 @@ impl StudioRuntime {
     /// alternate etc directory also disables elevation inside the manager.
     pub(crate) fn with_config_fixture(mut self, root: &std::path::Path) -> Self {
         assert!(self.read_only_mode && root.is_absolute() && root.parent().is_some());
-        Arc::make_mut(&mut self.services).config_mgr = Arc::new(
+        // A synthetic config must never open a reload observer on the
+        // compositor discovered while constructing the preview runtime.
+        let services = Arc::make_mut(&mut self.services);
+        services.niri = None;
+        services.config_mgr = Arc::new(
             ConfigFilesManager::new(root.join("niri"), root.join("cfg"), root.join("history"))
                 .with_home_dir(root.join("home"))
                 .with_etc_root(root.join("etc")),

@@ -9,8 +9,11 @@ mod helpers;
 mod save_undo;
 mod session;
 
+pub(crate) use diff_validate::review_path;
 pub(crate) use save_undo::review::review_pane;
 
+#[cfg(test)]
+mod niri_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

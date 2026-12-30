@@ -24,6 +24,7 @@ mod preview;
 #[cfg(test)]
 mod tests;
 
-pub(in crate::domains::display_input) use crate::domains::sanitize::sanitize_error_text;
+#[cfg(test)]
+use crate::domains::sanitize::sanitize_error_text;
 pub(in crate::domains::display_input) use card_ui::build_monitors_canvas_card;
 pub(in crate::domains::display_input) use model::initial_monitors_and_hero_summary;

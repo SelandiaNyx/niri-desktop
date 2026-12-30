@@ -84,7 +84,9 @@ pub fn escape_kdl_string(raw: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if c.is_control() || is_bidi_format_char(c) => {}
+            c if c.is_control()
+                || matches!(c, '\u{2028}' | '\u{2029}')
+                || is_bidi_format_char(c) => {}
             _ => out.push(ch),
         }
     }
@@ -94,7 +96,9 @@ pub fn escape_kdl_string(raw: &str) -> String {
 pub(super) fn validate_no_control_chars(label: &str, value: &str) -> Result<(), SystemOpsError> {
     if value
         .chars()
-        .any(|c| c.is_control() || is_bidi_format_char(c))
+        // KDL also ends a line comment at Unicode line/paragraph separators.
+        // An embedded separator in JSON metadata must never expose a node.
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') || is_bidi_format_char(c))
     {
         return Err(SystemOpsError::Validation(format!(
             "{label} must not contain control, Bidi, or newline characters"

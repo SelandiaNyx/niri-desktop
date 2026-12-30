@@ -347,6 +347,10 @@ fn jump_catalog_keybind_entries_are_indexed_with_inspect_action_and_purity() {
         .filter(|item| matches!(item.action, JumpAction::InspectKeybind { .. }))
         .collect();
     assert_eq!(kb_items.len(), keybinds.len());
+    for detail in ["wpctl", "DEFAULT_AUDIO_SINK", "set-mute"] {
+        assert!(kb_items.iter().all(|item| !item.keywords.contains(detail)));
+        assert!(kb_items.iter().all(|item| !item.title(UiLocale::EnUs).contains(detail)));
+    }
 
     for (item, kb) in kb_items.iter().zip(keybinds.iter()) {
         assert_eq!(item.tab, StudioTab::NotificationsKeybinds);

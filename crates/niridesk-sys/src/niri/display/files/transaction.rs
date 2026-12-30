@@ -135,6 +135,9 @@ impl Store {
             self.conf_id = Some(directory(&conf)?);
             self.conf = Some(conf);
             self.root.sync_all().map_err(storage)?;
+            self.graph
+                .after_root_entry_change()
+                .map_err(|_| Error::Conflict)?;
         }
         self.verify_files(self.target.as_ref())?;
         self.exchange(self.target.as_ref(), desired, |actual| {

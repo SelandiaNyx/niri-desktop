@@ -1,71 +1,84 @@
-//! Preserve a first-match output's other properties. A new declaration in
-//! display-settings.kdl masks the whole matching monitor.kdl or inline rule,
-//! including modelines, colour settings and per-output layouts. Use a private
-//! copy as the starting point only for touched, previously unmanaged outputs.
-//! The fallback file is never an edit or restore target.
+//! A display override masks the whole first matching Niri output. Preserve
+//! its other settings, including colour, modeline and layout overrides. Read
+//! only active, pinned include members, in expansion order. Never copy a
+//! neighboring command or edit any file supplying inherited declarations.
 
-use std::fs::File;
-
-use super::document::{self, MAX_BYTES, Rules};
+use super::document::{self, DISPLAY_FILE, MAX_BYTES, Rules};
 use super::model::{Checked, DisplayError as Error};
 use super::plan::{Outputs, Plan};
-use crate::managed_file::{Image, anchored};
-
-const MANUAL: &str = "monitor.kdl";
+use crate::niri::includes::{self, CONFIG, Tree};
+use std::path::Path;
 
 pub(super) struct Fallback {
-    referenced: bool,
-    pub manual: Option<Image>,
     declarations: String,
-}
-
-fn read(root: &File) -> Checked<Option<Image>> {
-    Image::read(&anchored(root).join(MANUAL), MAX_BYTES).map_err(|_| Error::Storage)
+    additional: bool,
 }
 
 impl Fallback {
-    pub fn load(root: &File, config: &str) -> Checked<Self> {
-        let doc = document::check_root(config)?;
-        let mut declarations = String::new();
-        let mut referenced = false;
-        let mut manual = None;
+    pub fn load(graph: &Tree) -> Checked<Self> {
+        let mut result = Self {
+            declarations: String::new(),
+            additional: false,
+        };
+        let count = result.collect(graph, Path::new(CONFIG))?;
+        // Concatenating exact spans must not turn an escaped delimiter or
+        // comment into an active command. This text is only a lookup table.
+        let combined = document::parse(&result.declarations)?;
+        if combined.nodes().len() != count
+            || combined
+                .nodes()
+                .iter()
+                .any(|n| n.name().value() != "output")
+        {
+            return Err(Error::Configuration);
+        }
+        Ok(result)
+    }
+
+    pub fn additional_outputs(&self) -> Option<&str> {
+        self.additional.then_some(&self.declarations)
+    }
+
+    /// Recursion is bounded by the captured tree's maximum include depth.
+    /// Tree collection has already rejected duplicate paths and cycles.
+    fn collect(&mut self, graph: &Tree, path: &Path) -> Checked<usize> {
+        let Some(image) = graph.members().get(path).ok_or(Error::Configuration)? else {
+            return Ok(0);
+        };
+        let raw = std::str::from_utf8(&image.data).map_err(|_| Error::Configuration)?;
+        let doc = if path == Path::new(CONFIG) {
+            document::check_root(raw)?
+        } else {
+            document::parse(raw)?
+        };
+        let mut count = 0;
         for node in doc.nodes() {
             match node.name().value() {
                 "output" => {
                     let span = node.span();
-                    declarations.push_str(
-                        config
-                            .get(span.offset()..span.offset() + span.len())
-                            .ok_or(Error::Configuration)?,
-                    );
-                    declarations.push('\n');
-                }
-                "include" if node.get(0).and_then(|e| e.value().as_string()) == Some(MANUAL) => {
-                    if referenced {
-                        return Err(Error::Conflict);
+                    let text = raw
+                        .get(span.offset()..span.offset() + span.len())
+                        .ok_or(Error::Configuration)?;
+                    if self.declarations.len().saturating_add(text.len() + 1) > MAX_BYTES {
+                        return Err(Error::Configuration);
                     }
-                    referenced = true;
-                    manual = read(root)?;
-                    if let Some(image) = &manual {
-                        declarations.push_str(&image.text);
-                        declarations.push('\n');
+                    self.declarations.push_str(text);
+                    self.declarations.push('\n');
+                    self.additional |=
+                        path != Path::new(CONFIG) && path != Path::new("monitor.kdl");
+                    count += 1;
+                }
+                "include" => {
+                    let (target, _) =
+                        includes::reference(path, node).map_err(|_| Error::Configuration)?;
+                    if target != Path::new(DISPLAY_FILE) {
+                        count += self.collect(graph, &target)?;
                     }
                 }
                 _ => {}
             }
         }
-        Ok(Self {
-            referenced,
-            manual,
-            declarations,
-        })
-    }
-
-    pub fn unchanged(&self, root: &File) -> Checked<bool> {
-        if !self.referenced {
-            return Ok(true);
-        }
-        Ok(read(root)? == self.manual)
+        Ok(count)
     }
 
     /// With no plan, expose inherited policy for the form. With a plan,

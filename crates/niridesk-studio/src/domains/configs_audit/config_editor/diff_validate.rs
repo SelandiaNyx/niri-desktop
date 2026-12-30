@@ -64,7 +64,7 @@ pub(super) fn visible_text(raw: &str) -> String {
 /// Confirm the exact filesystem target, including whitespace and any bytes
 /// which cannot be represented in a GTK label as UTF-8. A lossy U+FFFD path
 /// could otherwise make two distinct files appear to have the same name.
-pub(super) fn review_path(path: &std::path::Path) -> String {
+pub(crate) fn review_path(path: &std::path::Path) -> String {
     match path.to_str() {
         Some(text) => visible_text(text).replace('\n', "\\n"),
         None => path
@@ -219,7 +219,13 @@ impl Editor {
             async move {
                 match action {
                     Inspect::Validate(proposed) => {
-                        mgr.validate_document(&current, &proposed).await?;
+                        if current.entry().category == niridesk_sys::ConfigCategory::NiriModules {
+                            niridesk_sys::niri::raw_editor::Review::prepare(
+                                &mgr, &current, Some(proposed),
+                            ).await?;
+                        } else {
+                            mgr.validate_document(&current, &proposed).await?;
+                        }
                         Ok::<_, SystemOpsError>(Report {
                             message: tr(loc, "已通过配置校验。", "Configuration validated."),
                             details: None,
@@ -286,6 +292,10 @@ impl Editor {
                         } else {
                             ed.status(report.message, false);
                         }
+                    }
+                    Err(err) if niridesk_sys::niri::raw_editor::requires_display_trial(&err) => {
+                        ed.offer_display_panel();
+                        return;
                     }
                     Err(err) => ed.show_error(&err),
                 }

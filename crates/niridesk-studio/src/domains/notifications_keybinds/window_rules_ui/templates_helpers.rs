@@ -138,10 +138,10 @@ pub(super) const WINDOW_RULE_TEMPLATES: [WindowRuleTemplate; 4] = [
 
 pub(super) fn format_template_applied_status(tpl: WindowRuleTemplate, loc: UiLocale) -> String {
     if loc.is_zh() {
-        format!("已预填“{}”模板，可微调后点击校验并添加规则。", tpl.label(loc))
+        format!("已填入“{}”模板，检查后再保存。", tpl.label(loc))
     } else {
         format!(
-            "Pre-filled \"{}\" template; tweak if needed, then click Validate & Add Rule.",
+            "Applied the \"{}\" template. Review before saving.",
             tpl.label(loc)
         )
     }
@@ -284,9 +284,8 @@ pub(super) fn format_live_windows_badge(count: usize, loc: UiLocale) -> String {
 
 pub(super) fn format_picked_window_status(app_id: &str, loc: UiLocale) -> String {
     if loc.is_zh() {
-        format!("已自动填入运行中窗口“{app_id}”的精确匹配正则，勾选所需行为后点击校验并添加即可。")
+        format!("已填入“{app_id}”的匹配条件，检查后再保存。")
     } else {
-        format!("Filled exact regex for running window \"{app_id}\"; pick behavior flags and click Validate & Add Rule.")
+        format!("Matched the app ID \"{app_id}\". Review before saving.")
     }
 }
-

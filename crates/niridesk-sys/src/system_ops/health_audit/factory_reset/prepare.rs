@@ -1,13 +1,12 @@
 //! Construct the exact review without touching the live files. Preserve
-//! opaque JSON members and refuse KDL not emitted by the current writer.
+//! opaque JSON and KDL members and bind edits to the active installation.
 //! Never expose startup commands, arbitrary file contents or error text.
 
 use super::{
     Change, DESKTOP, FactoryAction, FactoryIssue, FactoryItem, FactoryReview, FactoryScope,
-    FactoryStatus as Status, LIMIT, Tree, invalid, journal, path_key,
+    FactoryStatus as Status, LIMIT, Tree, invalid, journal, layout, path_key,
 };
 use crate::{
-    DesktopSettingsKdl,
     fs_safe::{effective_uid, transaction::Directory},
     preference_document::defaults,
 };
@@ -18,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-fn show(undo: bool, diff: &mut String, name: &str, original: &str, default: &str) {
+pub(super) fn show(undo: bool, diff: &mut String, name: &str, original: &str, default: &str) {
     let (old, new) = if undo {
         (default, original)
     } else {
@@ -29,43 +28,8 @@ fn show(undo: bool, diff: &mut String, name: &str, original: &str, default: &str
     let _ = writeln!(diff, "- {name} = {old}\n+ {name} = {new}");
 }
 
-fn layout(text: &str, undo: bool) -> io::Result<(String, String)> {
-    let original = DesktopSettingsKdl::parse_kdl(text);
-    if original.render_kdl().map_err(|_| invalid())? != text {
-        return Err(invalid());
-    }
-    // Layout settings do not own commands, which can contain credentials.
-    // Even a stale or forged receipt cannot reintroduce a removed command:
-    // the full current bytes must be reproducible with these same commands.
-    let default = DesktopSettingsKdl {
-        startup_commands: original.startup_commands.clone(),
-        ..Default::default()
-    };
-    let proposal = default.render_kdl().map_err(|_| invalid())?;
-    let before = serde_json::to_value(original)?;
-    let after = serde_json::to_value(default)?;
-    let mut diff = String::new();
-    for (name, value) in before.as_object().ok_or_else(invalid)? {
-        if value != &after[name] {
-            if name == "startup_commands" {
-                return Err(invalid());
-            }
-            show(
-                undo,
-                &mut diff,
-                name,
-                &value.to_string(),
-                &after[name].to_string(),
-            );
-        }
-    }
-    Ok((proposal, diff))
-}
-
 fn project(scope: FactoryScope, text: &str, undo: bool) -> io::Result<(String, String)> {
-    let Some(file) = scope.preference() else {
-        return layout(text, undo);
-    };
+    let file = scope.preference().ok_or_else(invalid)?;
     let result = defaults::reset(file, text)?;
     let mut diff = String::new();
     for (key, old, new) in result.fields {
@@ -76,10 +40,11 @@ fn project(scope: FactoryScope, text: &str, undo: bool) -> io::Result<(String, S
 
 impl FactoryReview {
     fn prepare_one(&self, config: &Path, scope: FactoryScope) -> Result<(Change, String), Status> {
-        let root = if scope == FactoryScope::Layout {
-            Tree::resolve(config).map_err(read_error)?
+        let (root, installation) = if scope == FactoryScope::Layout {
+            let (path, stamp) = Tree::installation(config).map_err(read_error)?;
+            (path, Some(stamp))
         } else {
-            self.state.clone()
+            (self.state.clone(), None)
         };
         let mut folder = Directory::open(&root, effective_uid()).map_err(read_error)?;
         if scope == FactoryScope::Layout {
@@ -96,48 +61,66 @@ impl FactoryReview {
             return Err(Status::Protected);
         }
         folder.verify().map_err(read_error)?;
-        let key = path_key(&root, scope);
         let source = std::str::from_utf8(&before.data).map_err(|_| Status::Protected)?;
-        let undo = self.action == FactoryAction::Undo;
-        let original = if undo {
-            let record = self.journal.value.receipt(scope).ok_or(Status::NoUndo)?;
-            if record.key != key
+        let restore = if self.action == FactoryAction::Undo {
+            Some(self.journal.value.receipt(scope).ok_or(Status::NoUndo)?)
+        } else {
+            None
+        };
+        // Legacy receipts carried only the canonical path and directory
+        // identity. New layout receipts additionally bind the selected root
+        // and link itself, including replacement with an identical symlink.
+        let key = match &installation {
+            Some(stamp) if !restore.is_some_and(|r| layout::legacy(&r.original)) => {
+                proof::scope_key(&format!("factory-layout-v2.{stamp}"), &root.join(DESKTOP))
+            }
+            _ => path_key(&root, scope),
+        };
+        if let Some(record) = restore
+            && (record.key != key
                 || record.parent != parent
-                || record.version != proof::version(&key, Some(&before))
+                || record.version != proof::version(&key, Some(&before)))
+        {
+            return Err(Status::Superseded);
+        }
+        let original = restore.map(|r| r.original.as_str());
+        let (next, diff, tree, layout_backup) = if let Some(stamp) = installation {
+            let tree = Tree::capture(config, Path::new(DESKTOP), &before)
+                .map_err(|_| Status::Unverified)?;
+            if tree.canonical() != root
+                || Tree::installation(config).map_err(read_error)?.1 != stamp
             {
                 return Err(Status::Superseded);
             }
-            &record.original
+            let projection = layout::prepare(source, original)?;
+            (
+                projection.next,
+                projection.diff,
+                Some(tree),
+                Some(projection.backup),
+            )
         } else {
-            source
-        };
-        let (proposal, diff) = project(scope, original, undo).map_err(|_| Status::Protected)?;
-        if proposal.len() > LIMIT {
-            return Err(Status::Protected);
-        }
-        if proposal == original {
-            return Err(Status::Current);
-        }
-        if diff.is_empty() {
-            return Err(Status::Protected);
-        }
-        let next = if undo {
-            if proposal != source {
-                return Err(Status::Superseded);
+            let input = original.unwrap_or(source);
+            let (proposal, diff) =
+                project(scope, input, restore.is_some()).map_err(|_| Status::Protected)?;
+            if proposal.len() > LIMIT {
+                return Err(Status::Protected);
             }
-            original.to_owned()
-        } else {
-            proposal
-        };
-        let tree = if scope == FactoryScope::Layout {
-            let tree = Tree::capture(config, Path::new(DESKTOP), &before)
-                .map_err(|_| Status::Unverified)?;
-            if tree.canonical() != root {
-                return Err(Status::Superseded);
+            if proposal == input {
+                return Err(Status::Current);
             }
-            Some(tree)
-        } else {
-            None
+            if diff.is_empty() {
+                return Err(Status::Protected);
+            }
+            let next = if let Some(old) = original {
+                if proposal != source {
+                    return Err(Status::Superseded);
+                }
+                old.to_owned()
+            } else {
+                proposal
+            };
+            (next, diff, None, None)
         };
         Ok((
             Change {
@@ -147,6 +130,7 @@ impl FactoryReview {
                 before,
                 next,
                 tree,
+                layout_backup,
             },
             diff,
         ))

@@ -1,5 +1,5 @@
 //! Unit tests for `window_rules_ui::save_and_live` pure sanitization, filtering/sorting,
-//! error formatting, rule upsert, KDL escaping/round-trip, regex/rule validation,
+//! KDL escaping/round-trip, regex/rule validation,
 //! template normalization, and EN/ZH single-language purity.
 
 use niridesk_design::validate_single_language_copy;
@@ -20,9 +20,8 @@ use super::super::templates_helpers::{
     resolve_window_rule_name, round_rule_ratio,
 };
 use super::sanitize::{
-    STATUS_ERR_MAX_CHARS, WINDOW_APP_ID_MAX_CHARS, WINDOW_TITLE_MAX_CHARS,
-    filter_and_sort_live_windows, format_save_error_message, sanitize_display_text,
-    upsert_window_rule,
+    WINDOW_APP_ID_MAX_CHARS, WINDOW_TITLE_MAX_CHARS,
+    filter_and_sort_live_windows, sanitize_display_text,
 };
 
 type WindowSummary<'a> = (u64, &'a str, bool);
@@ -82,7 +81,6 @@ fn mock_rule(id: &str, name: &str) -> CustomWindowRule {
 #[test]
 fn compile_time_caps_markers_and_rule_bounds_invariants() {
     const {
-        assert!(STATUS_ERR_MAX_CHARS == 256);
         assert!(WINDOW_APP_ID_MAX_CHARS == 128);
         assert!(WINDOW_TITLE_MAX_CHARS == 256);
         assert!(WINDOW_APP_ID_MAX_CHARS <= WINDOW_TITLE_MAX_CHARS);
@@ -235,71 +233,6 @@ fn filter_and_sort_live_windows_drops_invisible_ids_and_orders_focused_first() {
 }
 
 #[test]
-fn format_save_error_message_sanitizes_and_bounds_at_status_err_cap() {
-    assert_eq!(
-        format_save_error_message("Save failed", "\u{202E}line1\n\tline2\u{0000}\u{2069}"),
-        "Save failed (line1 line2)"
-    );
-    assert_eq!(format_save_error_message("Save failed", " \u{200E}\r\n "), "Save failed");
-    assert_eq!(format_save_error_message("Save failed", ""), "Save failed");
-
-    let all_bidi: String = CANONICAL_17_BIDI.iter().collect();
-    assert_eq!(format_save_error_message("保存失败", &all_bidi), "保存失败");
-    assert_eq!(format_save_error_message("保存失败", "\x00\x07\u{0085}\u{00A0}"), "保存失败");
-
-    let exact_err = "e".repeat(STATUS_ERR_MAX_CHARS);
-    assert_eq!(
-        format_save_error_message("Base", &exact_err),
-        format!("Base ({exact_err})")
-    );
-
-    let long_err = "错 ".repeat(STATUS_ERR_MAX_CHARS);
-    let formatted = format_save_error_message("保存失败", &long_err);
-    let detail = formatted
-        .strip_prefix("保存失败 (")
-        .and_then(|s| s.strip_suffix(')'))
-        .expect("wrapped error detail");
-    assert!(detail.chars().count() <= STATUS_ERR_MAX_CHARS);
-    assert!(detail.ends_with('…'));
-    assert!(!detail.ends_with(" …"));
-}
-
-#[test]
-fn upsert_window_rule_replaces_in_place_appends_and_keeps_source_immutable() {
-    let empty: Vec<CustomWindowRule> = Vec::new();
-    let first = upsert_window_rule(&empty, mock_rule("r1", "First"));
-    assert_eq!(first.len(), 1);
-    assert!(empty.is_empty());
-
-    let initial = vec![mock_rule("r1", "First"), mock_rule("r2", "Second")];
-    let mut replacement = mock_rule("r1", "First Updated");
-    replacement.enabled = false;
-    replacement.opacity = Some(0.85);
-    replacement.open_on_workspace = Some("dev".to_string());
-
-    let updated = upsert_window_rule(&initial, replacement);
-    assert_eq!(updated.len(), 2);
-    assert_eq!(updated[0].id, "r1");
-    assert_eq!(updated[0].name, "First Updated");
-    assert!(!updated[0].enabled);
-    assert_eq!(updated[0].opacity, Some(0.85));
-    assert_eq!(updated[0].open_on_workspace.as_deref(), Some("dev"));
-    assert_eq!(updated[1].id, "r2");
-    assert_eq!(initial[0].name, "First");
-
-    let appended = upsert_window_rule(&updated, mock_rule("r3", "Third"));
-    assert_eq!(appended.len(), 3);
-    assert_eq!(appended[2].id, "r3");
-    assert_eq!(appended[2].name, "Third");
-
-    // Duplicate IDs in source slice: only the first slot is overwritten.
-    let dup = vec![mock_rule("d1", "A"), mock_rule("d1", "B")];
-    let dup_next = upsert_window_rule(&dup, mock_rule("d1", "A-new"));
-    assert_eq!(dup_next[0].name, "A-new");
-    assert_eq!(dup_next[1].name, "B");
-}
-
-#[test]
 fn escape_kdl_string_escapes_delimiters_and_strips_bidi_and_controls() {
     let cases: [KdlEscapeCase; 6] = [
         ("", ""),
@@ -344,7 +277,7 @@ fn render_and_parse_custom_window_rules_kdl_round_trips_and_rejects_duplicates()
     assert!(rendered.contains("default-column-width { proportion 0.75; }"));
     assert!(rendered.contains("open-on-workspace \"web\""));
 
-    let parsed = parse_custom_window_rules_from_kdl(&rendered);
+    let parsed = parse_custom_window_rules_from_kdl(&rendered).unwrap();
     assert_eq!(parsed, vec![r1, r2]);
 
     let dup_err = render_custom_window_rules_block(&[mock_rule("same", "A"), mock_rule("same", "B")]);

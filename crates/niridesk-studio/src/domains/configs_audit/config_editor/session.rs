@@ -74,6 +74,7 @@ pub(super) struct Editor {
     pub coord: DomainCoordinator,
     pub loc: UiLocale,
     pub gate: Gate,
+    pub review_prompt: glib::WeakRef<libadwaita::AlertDialog>,
     pub doc: RefCell<Option<Arc<ConfigDocument>>>,
     pub backups: RefCell<Vec<ConfigBackupMeta>>,
     pub catalog: RefCell<Vec<ConfigCatalogEntry>>,
@@ -84,6 +85,7 @@ pub(super) struct Editor {
     pub retry: RefCell<Option<String>>,
     pub refresh_pending: Cell<bool>,
     pub filter_pending: Cell<bool>,
+    pub pending_entry: RefCell<Option<String>>,
     pub hooks: std::rc::Weak<ConfigsAuditHooks>,
 }
 
@@ -101,6 +103,7 @@ impl Editor {
             coord: coord.clone(),
             loc,
             gate: Gate::default(),
+            review_prompt: glib::WeakRef::new(),
             doc: RefCell::default(),
             backups: RefCell::default(),
             catalog: RefCell::default(),
@@ -111,6 +114,7 @@ impl Editor {
             retry: RefCell::default(),
             refresh_pending: Cell::default(),
             filter_pending: Cell::default(),
+            pending_entry: RefCell::default(),
             hooks: Rc::downgrade(hooks),
         })
     }
@@ -141,10 +145,11 @@ impl Editor {
     }
 
     pub fn finish(self: &Rc<Self>) {
+        self.review_prompt.set(None);
         self.start(Phase::Ready);
         if self.refresh_pending.replace(false) {
             self.refresh_catalog();
-        } else if self.filter_pending.replace(false) {
+        } else if !self.open_pending_entry() && self.filter_pending.replace(false) {
             self.filter(false);
         }
     }

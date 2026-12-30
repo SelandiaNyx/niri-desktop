@@ -6,7 +6,7 @@
 use std::io::ErrorKind;
 use std::path::Path;
 
-use crate::fs_safe::effective_uid;
+use crate::fs_safe::{effective_uid, transaction::Snapshot};
 use crate::polkit::PkexecError;
 use niridesk_config::{
     history::History,
@@ -58,11 +58,26 @@ impl ConfigFilesManager {
             return Err(denied());
         }
         doc.check(&self.open_reviewed(id)?)?;
+        // A raw UI review already carries its graph. Also bind non-leaf
+        // programmatic edits to the same disposable validation tree so
+        // no fallback can publish freshly discovered peers at commit.
+        let pinned;
+        let doc = if doc.entry().category == super::ConfigCategory::NiriModules
+            && doc.niri_leaf().is_none()
+            && doc.1.is_none()
+        {
+            pinned = doc.pin_raw(crate::niri::raw_editor::Plan::capture(self, doc, desired)?);
+            &pinned
+        } else {
+            doc
+        };
         self.validate(doc, desired, undo).await?;
         if doc.content() == desired {
             return self.unchanged(doc);
         }
-        let current = self.unchanged(doc)?;
+        // Keep the original capability. The re-opened baseline does not
+        // know about references introduced by the pending raw proposal.
+        self.unchanged(doc)?;
         let installed = if let Some(source) = &doc.0.environment {
             // Use the originally presented environment revision, even when
             // the raw text is identical after a newer structured edit.
@@ -76,7 +91,7 @@ impl ConfigFilesManager {
             }
             None
         } else {
-            Some(self.write_reviewed(&current, desired, undo).await?)
+            Some(self.write_reviewed(doc, desired, undo).await?)
         };
         let after = self.open_reviewed(id).map_err(|_| readback())?;
         if after.content() != desired
@@ -122,8 +137,8 @@ impl ConfigFilesManager {
         };
         // Display previews retain the root lock through the final Niri
         // acknowledgement. Fail before creating a history or conf folder.
-        let niri = base.location.niri_parent()?;
-        let _root_lock = niri
+        let niri = base.location.niri_root()?;
+        let root_lock = niri
             .as_ref()
             .map(crate::fs_safe::transaction::Directory::lock)
             .transpose()
@@ -134,6 +149,9 @@ impl ConfigFilesManager {
                     SystemOpsError::Io(e)
                 }
             })?;
+        if let Some(plan) = &doc.1 {
+            plan.verify().map_err(|_| changed())?;
+        }
         let store = self.journal(&base.key, true)?.ok_or_else(denied)?;
         let history = History::begin(&store, &base.scope, effective_uid(), &base.version)?;
         let nonce = if undo {
@@ -190,11 +208,25 @@ impl ConfigFilesManager {
         // No inherited permissions, implicit deletion or zero-length
         // approximation of "absent" on undo of first creation.
         let dir = base.location.directory(true)?.ok_or_else(changed)?;
-        let lock = dir.lock()?;
-        let verify=|replacement:Option<Option<&crate::fs_safe::transaction::Snapshot>>| -> std::io::Result<()> {
-            base.location.verify_member(replacement.unwrap_or(base.image.as_ref()))?;
-            if let Some((tree,leaf))=doc.niri_leaf(){
-                tree.verify_slot(replacement.map(|image|(leaf,image)))?;
+        // An independently opened descriptor must not try to lock a root
+        // already held for this same transaction. Verify identity, not text.
+        let nested;
+        let lock = if let (Some(root), Some(lock)) = (&niri, &root_lock)
+            && root.identity()? == dir.identity()?
+        {
+            lock
+        } else {
+            nested = dir.lock()?;
+            &nested
+        };
+        let verify = |replacement: Option<Option<&Snapshot>>| -> std::io::Result<()> {
+            base.location
+                .verify_member(replacement.unwrap_or(base.image.as_ref()))?;
+            if let Some((tree, leaf)) = doc.niri_leaf() {
+                tree.verify_slot(replacement.map(|image| (leaf, image)))?;
+            }
+            if let Some(plan) = &doc.1 {
+                plan.verify()?;
             }
             Ok(())
         };

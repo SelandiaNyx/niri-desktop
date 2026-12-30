@@ -35,7 +35,7 @@ use crate::runtime::{StudioInitialData, StudioRuntime};
 
 // Reuse only the bounded, literal preview pane. Each feature owns its
 // target policy, validation and commit callback.
-pub(crate) use config_editor::review_pane;
+pub(crate) use config_editor::{review_pane, review_path};
 pub(super) use subtabs::subtab_specs;
 pub(super) use sync_hooks::{
     BoolTriggerSlot, ConfigsAuditHooks, VoidSyncHook,

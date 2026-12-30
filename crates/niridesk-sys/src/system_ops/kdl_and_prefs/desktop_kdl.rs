@@ -1,16 +1,15 @@
-//! Niri `conf/desktop-settings.kdl` parser, validator, renderer, and atomic validated writer.
+//! Read and render legacy layout documents. Disk changes belong to the reviewed editor.
 //!
 //! - **What this file owns**: [`DesktopSettingsKdl`] covering layout gaps/struts, focus-ring/border,
 //!   column widths, animations, `overview`, and `spawn-at-startup` entries.
 //! - **Explicitly does NOT own**: `conf/input.kdl` (`input_kdl.rs`) or theme token colors
 //!   (`theme/theme.kdl`).
-//! - **Safety invariant**: Every write runs `atomic_write_kdl_validated` (`niri validate -c`).
+//! - **Safety invariant**: The factory reset accepts only exact, reproducible input.
 
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::niri::atomic_write_kdl_validated;
 use crate::system_ops::SystemOpsError;
 
 use super::gestures_overview_kdl::OverviewSettingsKdl;
@@ -20,6 +19,7 @@ use super::kdl_helpers::{
     kdl_line_opens_block, strip_kdl_line_comment,
 };
 
+pub(super) const HEADER: &str = "// Managed by NiriDesk native desktop settings.";
 const MAX_PRESET_WIDTHS: usize = 32;
 const MAX_STARTUP_COMMANDS: usize = 64;
 const MAX_STARTUP_ARGS: usize = 64;
@@ -334,7 +334,7 @@ impl DesktopSettingsKdl {
     /// Render valid Niri 26.04 `conf/desktop-settings.kdl`.
     pub fn render_kdl(&self) -> Result<String, SystemOpsError> {
         self.validate_ranges()?;
-        let mut out = String::from("// Managed by NiriDesk native desktop settings.\n");
+        let mut out = format!("{HEADER}\n");
 
         if self.focus_follows_mouse {
             out.push_str("\ninput {\n    focus-follows-mouse max-scroll-amount=\"0%\"\n}\n");
@@ -438,14 +438,4 @@ impl DesktopSettingsKdl {
         Ok(out)
     }
 
-    /// Atomically write `desktop-settings.kdl` gated by `niri validate -c <root_config>`.
-    pub async fn save_validated(
-        &self,
-        root_config: &Path,
-        desktop_kdl_path: &Path,
-    ) -> Result<(), SystemOpsError> {
-        let rendered = self.render_kdl()?;
-        atomic_write_kdl_validated(root_config, desktop_kdl_path, &rendered).await?;
-        Ok(())
-    }
 }

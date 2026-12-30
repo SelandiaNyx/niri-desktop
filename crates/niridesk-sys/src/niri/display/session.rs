@@ -10,7 +10,7 @@ use super::model::{
 use super::plan::{Outputs, Plan};
 use super::reload::Reload;
 use crate::managed_file::Image;
-use crate::niri::{NiriClient, NiriOutput, kdl_snapshot::validate_kdl_change};
+use crate::niri::{NiriClient, NiriOutput, cast_review::socket::Socket};
 
 /// Read on a background thread. No directories or undo records are created.
 pub fn display_context(outputs: &[NiriOutput]) -> Checked<DisplayContext> {
@@ -72,6 +72,13 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
+    // NIRI_SOCKET may be reused while the confirmation dialog is open.
+    // Even recovery must talk only to the peer whose state we captured.
+    // Keep its descriptor alive until the final restoration check.
+    let session = Socket::pin(client.socket_path().to_owned())
+        .await
+        .map_err(|_| Error::Unavailable)?;
+    let client = &session.client();
     let outputs = live::outputs(client).await?;
     let Prepared {
         mut store,
@@ -81,25 +88,34 @@ where
     } = tokio::task::spawn_blocking(move || Prepared::build(paths, outputs, request))
         .await
         .map_err(|_| Error::Configuration)??;
-    validate(&store, &desired).await?;
-    store.unchanged()?;
+    store.validate(desired.as_ref()).await?;
     let mut live = Live {
         plan: &plan,
         client,
         attempted: 0,
     };
+    // A successful readback gives us a precise boundary for detecting
+    // external changes during the countdown. While a write or reload is
+    // in flight, even an unrelated-looking value can be due to our action.
+    let mut in_trial = false;
     let result = async {
+        session.check().await.map_err(|_| Error::Changed)?;
         live.apply().await?;
+        in_trial = true;
+        session.check().await.map_err(|_| Error::Changed)?;
         if !decide().await {
             return Ok(PreviewOutcome::Reverted);
         }
-        // The user may have edited any included file while the overlay was
-        // open. Validate the current include tree and recheck live devices.
+        // Keep is approval of the same reviewed graph. A changed peer,
+        // even a formerly missing optional one, requires a fresh trial.
+        // The proposal stays immutable. Recheck every original byte and
+        // identity without spending the recovery deadline rerunning Niri.
         store.unchanged()?;
-        validate(&store, &desired).await?;
         let actual = live.verify(&plan.after).await?;
         let edits = plan.undo_edits(&actual)?;
         let mut watch = Reload::before(client, store.original != desired).await?;
+        session.check().await.map_err(|_| Error::Changed)?;
+        in_trial = false;
         let record = store.save(&desired, edits, &plan.after, undo)?;
         // Niri also watches includes. A syntactically valid file could select
         // a different rule after reload. Never report success for that case.
@@ -109,6 +125,7 @@ where
                 .await
                 .and_then(|outputs| store.check_publication(&desired, &record, &outputs, undo))
                 .is_err()
+            || session.check().await.is_err()
         {
             // If the first stream disappeared, open a fresh observer for
             // rollback. Never let a failure to observe block restoration.
@@ -131,17 +148,7 @@ where
     }
     .await;
     if !matches!(result, Ok(PreviewOutcome::Saved | PreviewOutcome::Undone)) {
-        live.restore().await?;
+        live.restore(in_trial).await?;
     }
     result
-}
-
-async fn validate(store: &Store, desired: &Option<Image>) -> Checked<()> {
-    validate_kdl_change(
-        store.root_path(),
-        store.target_path(),
-        desired.as_ref().map(|i| i.text.as_str()),
-    )
-    .await
-    .map_err(|_| Error::Configuration)
 }

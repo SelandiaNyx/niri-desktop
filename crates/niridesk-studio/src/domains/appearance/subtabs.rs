@@ -147,14 +147,13 @@ pub(super) fn populate_themes_subtab(
 /// Sub-tab 2 (`"layout"`): shell layout, rail modules, accessibility, and stage policy.
 pub(super) fn populate_layout_subtab(
     runtime: &StudioRuntime,
-    initial: &StudioInitialData,
     coord: &DomainCoordinator,
     hooks: &AppearanceSyncHooks,
     init_cfg: &ActiveThemeConfig,
     target: &SubtabTarget<'_>,
     loc: UiLocale,
 ) {
-    let layout_card = shell_layout::build_shell_layout_card(runtime, initial, coord, hooks, loc);
+    let layout_card = shell_layout::build_shell_layout_card(runtime, coord, hooks, loc);
     attach_card(
         coord,
         target,

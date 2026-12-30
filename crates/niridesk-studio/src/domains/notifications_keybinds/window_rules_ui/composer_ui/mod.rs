@@ -9,15 +9,12 @@
 //! - `tests`: Display sanitization and non-finite ratio clamping unit tests.
 
 use std::cell::{Cell, RefCell};
-use std::path::Path;
 use std::rc::Rc;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::CustomWindowRule;
 
-use super::rules_list::wire_rules_list_builder;
 use super::save_and_live::{build_live_windows_card, wire_rules_load_and_save};
 use crate::domains::{DomainCoordinator, build_disclosure, build_section_card};
 use crate::runtime::StudioRuntime;
@@ -37,8 +34,6 @@ use wiring::{
     LiveValidationCtx, build_and_wire_live_validation, build_reset_form_fn, wire_cancel_button,
     wire_template_buttons,
 };
-
-pub(super) type RebuildFn = Rc<dyn Fn()>;
 
 #[derive(Clone)]
 pub(super) struct RulesComposerUi {
@@ -63,13 +58,9 @@ pub(super) struct RulesComposerUi {
     pub(super) status_lbl: gtk4::Label,
     pub(super) btn_save_rule: gtk4::Button,
     pub(super) btn_cancel_edit: gtk4::Button,
-    pub(super) rules_state: Rc<RefCell<Vec<CustomWindowRule>>>,
     pub(super) rules_loading: Rc<Cell<bool>>,
     pub(super) editing_rule_id: Rc<RefCell<Option<String>>>,
     pub(super) save_busy: Rc<Cell<bool>>,
-    pub(super) niri_dir: std::path::PathBuf,
-    pub(super) rebuild_slot: Rc<RefCell<Option<RebuildFn>>>,
-    pub(super) rebuild_slot_weak: std::rc::Weak<RefCell<Option<RebuildFn>>>,
     pub(super) reset_form_fn: Rc<dyn Fn()>,
     pub(super) validate_live: Rc<dyn Fn()>,
     pub(super) ro_tip: &'static str,
@@ -83,25 +74,14 @@ pub(in crate::domains::notifications_keybinds) fn build_window_rules_cards(
 ) -> (gtk4::Box, gtk4::Box) {
     let ro_tip = tr(loc, "只读预览模式", "Read-only preview");
     let (card, hdr, body) = build_section_card(
-        tr(loc, "Niri 应用窗口规则可视化构建", "Visual Niri Custom Window Rules"),
+        tr(loc, "应用窗口规则", "Application window rules"),
         Some(tr(
             loc,
-            "按应用标识与标题正则定制悬浮、最大化、全屏、透明度、列宽比例、目标工作区与防录屏隐私屏蔽，写入 custom-window-rules.kdl 前自动校验语法。",
-            "Customize per-app floating, maximized, fullscreen, opacity, column width, workspace placement, and screencast privacy block-out in custom-window-rules.kdl with niri validate gating.",
+            "按应用标识和可选的窗口标题设定布局与截图遮蔽。保存前可以核对修改内容。",
+            "Set layout and capture rules by app ID and optional window title. Review each change before saving.",
         )),
     );
 
-    let file_badge = gtk4::Label::new(Some("custom-window-rules.kdl"));
-    file_badge.add_css_class("nd-badge");
-    hdr.append(&file_badge);
-
-    let niri_root_cfg = runtime.niri_root_config.clone();
-    let niri_dir = niri_root_cfg
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
-    // Loaded asynchronously off the GTK main thread.
-    let rules_state: Rc<RefCell<Vec<CustomWindowRule>>> = Rc::new(RefCell::new(Vec::new()));
     let rules_loading = Rc::new(Cell::new(true));
     let editing_rule_id: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let save_busy = Rc::new(Cell::new(false));
@@ -195,9 +175,6 @@ pub(in crate::domains::notifications_keybinds) fn build_window_rules_cards(
         loc,
     );
 
-    let rebuild_slot: Rc<RefCell<Option<RebuildFn>>> = Rc::new(RefCell::new(None));
-    let rebuild_slot_weak = Rc::downgrade(&rebuild_slot);
-
     let ui = RulesComposerUi {
         card,
         builder_disc,
@@ -220,20 +197,15 @@ pub(in crate::domains::notifications_keybinds) fn build_window_rules_cards(
         status_lbl: actions.status_lbl,
         btn_save_rule: actions.btn_save_rule,
         btn_cancel_edit: actions.btn_cancel_edit,
-        rules_state,
         rules_loading,
         editing_rule_id,
         save_busy,
-        niri_dir,
-        rebuild_slot,
-        rebuild_slot_weak,
         reset_form_fn,
         validate_live,
         ro_tip,
     };
 
-    wire_rules_list_builder(&ui, runtime, coord, loc);
-    wire_rules_load_and_save(&ui, runtime, coord, loc);
+    wire_rules_load_and_save(&ui, &body, runtime, coord, loc);
     let live_windows_card = build_live_windows_card(&ui, runtime, coord, loc);
     (ui.card, live_windows_card)
 }

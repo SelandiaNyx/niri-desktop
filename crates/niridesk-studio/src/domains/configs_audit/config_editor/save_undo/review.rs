@@ -184,7 +184,9 @@ impl Editor {
         let ticket = self.start(Phase::Confirming);
         let undo = matches!(review.change, Change::Undo);
         let deleting = matches!(review.change.target(doc), Some(None));
-        let detail = if doc.entry().requires_polkit {
+        let detail = if let Some(niri) = &review.niri {
+            super::niri::explain(loc, niri)
+        } else if doc.entry().requires_polkit {
             tr(
                 loc,
                 "确认目标和差异后将请求管理员授权。",
@@ -197,7 +199,11 @@ impl Editor {
                 "Check the target and changes. Affected apps may reload their settings.",
             )
         };
-        let path = review_path(&doc.entry().path);
+        let mut path = review_path(&doc.entry().path);
+        if let Some(target) = review.niri.as_ref().and_then(|r| r.linked_destination()) {
+            path.push_str("\n→ ");
+            path.push_str(&review_path(target));
+        }
         let dialog = review_dialog(
             heading(undo, doc.exists(), deleting, loc),
             detail,
@@ -206,14 +212,29 @@ impl Editor {
             undo,
             loc,
         );
+        self.ask_review(review, ticket, dialog, &window, false);
+    }
+
+    fn ask_review(
+        self: &Rc<Self>,
+        review: Review,
+        ticket: u64,
+        dialog: libadwaita::AlertDialog,
+        window: &gtk4::Window,
+        acknowledged: bool,
+    ) {
         let weak = Rc::downgrade(self);
-        dialog.choose(Some(&window), gio::Cancellable::NONE, move |answer| {
+        let loc = self.loc;
+        let parent = window.downgrade();
+        self.review_prompt.set(Some(&dialog));
+        dialog.choose(Some(window), gio::Cancellable::NONE, move |answer| {
             let Some(ed) = weak
                 .upgrade()
                 .filter(|ed| ed.accepts(ticket, &review.document))
             else {
                 return;
             };
+            ed.review_prompt.set(None);
             if answer == "commit" && ed.allows(&review.document, &review.change) {
                 let expected = match &review.change {
                     Change::Save(proposed) => proposed.as_str(),
@@ -232,7 +253,24 @@ impl Editor {
                     ed.finish();
                     return;
                 }
-                ed.commit(review);
+                if !acknowledged
+                    && let Some(niri) = review.niri.as_ref()
+                    && niri.warning().requires_confirmation()
+                {
+                    let Some(window) = parent.upgrade() else {
+                        ed.finish();
+                        return;
+                    };
+                    let dialog = super::niri::risk_dialog(
+                        loc,
+                        niri.warning(),
+                        matches!(review.change, Change::Undo),
+                    );
+                    let ticket = ed.start(Phase::Confirming);
+                    ed.ask_review(review, ticket, dialog, &window, true);
+                } else {
+                    ed.commit(review, acknowledged);
+                }
             } else {
                 ed.status(
                     tr(

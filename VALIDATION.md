@@ -16,6 +16,8 @@ Shell 守护进程的独立集成测试用 `gtk4-broadwayd` 建立本地 Unix �
 
 - 本机快照、显示与字段编辑运行 `cargo test --offline --locked -p niridesk-sys --lib -- niri:: system_ops::config_manager:: theme_publication:: workspaces_config:: desktop_appearance::`。复核同目标链接重建、父目录替换、活动引用漂移、部分完成、旧记录只读以及屏幕撤销重放。用隔离的实际 Niri 套接字验证会话改名、大小写冲突、预览后改名和撤销。
 - Studio 运行 `cargo test --offline --locked -p niridesk-studio --lib -- backup_reset:: monitors_canvas:: appearance:: named_workspaces_ui:: desktop_settings::`。另在空白主目录、隔离网络与独立用户总线内仅允许启动测试用 dconf 服务。真实设置逐项检查写入、独立进程读回、外部改写、显式默认值与撤销继承，错误总线、非持久后端与自定义配置档须安全拒绝。禁止使用日常会话做写入测试。
+- 受管表单与原文编辑运行 `cargo test --offline --locked -p niridesk-sys --lib -- niri:: window_rules:: kdl_and_prefs:: factory_reset::`，界面运行 `cargo test --offline --locked -p niridesk-studio --lib -- niri_settings:: notifications_keybinds:: config_editor:: monitors_canvas::`。检查单项回放、引用更换、危险动作确认、命令参数隐藏和撤销失效。
+- 在隔离的 Niri 与空白主目录中，用单个虚拟输出试用缩放。检查取消、10 秒无应答、第二个控制器改值、确认与撤销。已有配置须保留原始字节并通过无警告检查。原本缺失的可选文件须在撤销后保持缺失，此时 Niri 可能记录可选文件未找到的警告。这一轮单列，不能计入无警告结果。物理热插拔和多屏位移仍需独立验证。
 
 - `--config` 在私有目录运行 `packaging/tests/{control,bootstrap,release}.sh`，用替身模拟提权、登录器和防火墙。覆盖同名文件和链接、旧清单、竞态编辑、部分回退、无依赖时的拒绝路径、现有仓库与服务保持不变、未激活的设备及内存示例、发布标签和归档摘要。真实授权、激活与重启须在可丢弃系统单独验收。
 - 系统配置助手的独立集成测试需普通用户可创建用户命名空间、安装 `unshare` 与 `chroot`，并允许在 Cargo 目标目录执行程序并在临时目录写入用户扩展属性。运行 `cargo test --offline --locked -p niridesk-config --test admin_namespace -- --ignored --nocapture`。该项需单独确认 `4 passed`，不计入默认门禁。它通过匿名管道调用真实助手，在空白模拟根目录校验各受管文件的读回、撤销、旧请求、调用人变化、管道中断、镜像与主文件的交叉变更、内核模块占用及伪造的内核节点。转储用例模拟同名替换、取消、重放及其他用户的记录，只允许删除一条匹配的合成文件。调度器另测三种现有路径，覆盖读取程序或配置变化后的拒绝与原文还原。测试不使用真实 Polkit 或主机 `/etc`。

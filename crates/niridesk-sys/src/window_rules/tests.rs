@@ -12,11 +12,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::db::{NewNotification, StateStore};
 use crate::system_ops::command_in_path;
 
-use super::kdl_codec::{parse_custom_window_rules_from_kdl, upsert_custom_window_rules_in_kdl};
+use super::kdl_codec::{
+    MAX_CUSTOM_WINDOW_RULES_BYTES, parse_custom_window_rules_from_kdl, upsert_custom_window_rules_in_kdl,
+};
+use super::reviewed::{Mutation, Snapshot};
 use super::persistence_and_notify::{
-    MAX_CUSTOM_WINDOW_RULES_BYTES, build_notify_send_args, clear_notification_history_from,
-    load_custom_window_rules, load_recent_notification_history_from, read_existing_file_and_mode,
-    save_custom_window_rules_validated,
+    build_notify_send_args, clear_notification_history_from, load_recent_notification_history_from,
 };
 use super::validation::{
     CUSTOM_WINDOW_RULES_BEGIN_MARKER, CUSTOM_WINDOW_RULES_END_MARKER, CustomWindowRule,
@@ -167,19 +168,22 @@ window-rule {\n\
     assert!(updated.contains("default-column-width { proportion 0.50; }"));
     assert!(updated.contains("// window-rule {"));
 
-    let parsed = parse_custom_window_rules_from_kdl(&updated);
+    let parsed = parse_custom_window_rules_from_kdl(&updated).unwrap();
     assert_eq!(parsed, rules);
 
     // Clearing all managed rules strips ONLY the managed block and restores user content intact
     let cleared = upsert_custom_window_rules_in_kdl(&updated, &[]).unwrap();
     assert!(!cleared.contains(CUSTOM_WINDOW_RULES_BEGIN_MARKER));
     assert!(!cleared.contains(CUSTOM_WINDOW_RULES_END_MARKER));
-    assert!(parse_custom_window_rules_from_kdl(&cleared).is_empty());
+    assert!(parse_custom_window_rules_from_kdl(&cleared).unwrap().is_empty());
     assert_eq!(cleared, user_prefix);
 }
 
 #[tokio::test]
-async fn save_custom_window_rules_validated_writes_atomically_and_blocks_invalid_tree() {
+async fn reviewed_window_rules_write_atomically_and_block_an_invalid_tree() {
+    if !command_in_path("niri") {
+        return;
+    }
     let dir = unique_temp_dir("niridesk-win-rules-io");
     let niri_dir = dir.join("niri");
     let conf_dir = niri_dir.join("conf");
@@ -206,22 +210,21 @@ async fn save_custom_window_rules_validated_writes_atomically_and_blocks_invalid
         enabled: true,
     }];
 
-    save_custom_window_rules_validated(&niri_dir, &rules)
-        .await
-        .expect("valid custom window rule passes staged niri validate");
-
-    let loaded = load_custom_window_rules(&niri_dir);
-    assert_eq!(loaded, rules);
+    let manager = crate::ConfigFilesManager::new(&niri_dir, &dir, dir.join("history"));
+    let initial = Snapshot::open(&manager).await.unwrap();
+    let change = initial.prepare(Mutation::Add(rules[0].clone())).await.unwrap();
+    let (loaded, observed) = change.apply(None, false).await.unwrap();
+    assert!(!observed);
+    assert_eq!(loaded.rows(), rules);
 
     let raw_on_disk = fs::read_to_string(conf_dir.join("custom-window-rules.kdl")).unwrap();
     assert!(raw_on_disk.contains("NiriDesk · Studio-Managed Custom Window Rules"));
     assert!(raw_on_disk.contains("default-column-width { proportion 0.67; }"));
 
     // Clearing back to empty preserves clean header comments and passes niri validate
-    save_custom_window_rules_validated(&niri_dir, &[])
-        .await
-        .expect("clearing custom window rules leaves valid commented KDL");
-    assert!(load_custom_window_rules(&niri_dir).is_empty());
+    let clear = loaded.prepare(Mutation::Delete(rules[0].id.clone())).await.unwrap();
+    let (empty, _) = clear.apply(None, false).await.unwrap();
+    assert!(empty.rows().is_empty());
     let after_clear = fs::read_to_string(conf_dir.join("custom-window-rules.kdl")).unwrap();
     assert!(after_clear.contains("NiriDesk · Studio-Managed Custom Window Rules"));
 
@@ -231,14 +234,13 @@ async fn save_custom_window_rules_validated_writes_atomically_and_blocks_invalid
         "unknown-niri-directive-should-fail 123\ninclude optional=true \"conf/custom-window-rules.kdl\"\n",
     )
     .unwrap();
-    if command_in_path("niri") {
-        let err = save_custom_window_rules_validated(&niri_dir, &rules).await;
-        assert!(err.is_err(), "broken config tree must reject save");
-        assert_eq!(
-            fs::read_to_string(conf_dir.join("custom-window-rules.kdl")).unwrap(),
-            after_clear
-        );
-    }
+    let broken = Snapshot::open(&manager).await.unwrap();
+    let err = broken.prepare(Mutation::Add(rules[0].clone())).await;
+    assert!(err.is_err(), "broken config tree must reject save");
+    assert_eq!(
+        fs::read_to_string(conf_dir.join("custom-window-rules.kdl")).unwrap(),
+        after_clear
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -320,13 +322,17 @@ fn notification_history_sqlite_helpers_and_notify_send_args_work() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn custom_window_rules_read_rejects_oversized_kdl() {
+#[tokio::test]
+async fn custom_window_rules_read_rejects_oversized_kdl() {
     let dir = unique_temp_dir("niridesk-window-rules-oversize");
-    let path = dir.join("custom-window-rules.kdl");
+    let root = dir.join("niri");
+    fs::create_dir_all(root.join("conf")).unwrap();
+    fs::write(root.join("config.kdl"), "include \"conf/custom-window-rules.kdl\"\n").unwrap();
+    let path = root.join("conf/custom-window-rules.kdl");
     let big = vec![b'/'; MAX_CUSTOM_WINDOW_RULES_BYTES + 1];
     fs::write(&path, big).unwrap();
-    assert!(read_existing_file_and_mode(&path).is_err());
+    let manager = crate::ConfigFilesManager::new(root, &dir, dir.join("history"));
+    assert!(Snapshot::open(&manager).await.is_err());
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -359,7 +365,7 @@ fn window_rules_security_bidi_quantifier_oversize_and_notify_guards() {
     assert!(validate_custom_window_rule(&bidi_rule).is_err());
 
     let oversized = "/".repeat(MAX_CUSTOM_WINDOW_RULES_BYTES + 1);
-    assert!(parse_custom_window_rules_from_kdl(&oversized).is_empty());
+    assert!(parse_custom_window_rules_from_kdl(&oversized).is_err());
     assert!(upsert_custom_window_rules_in_kdl(&oversized, &[]).is_err());
 
     assert!(build_notify_send_args("-a", "Summary", "Body", 1).is_err());
@@ -414,7 +420,7 @@ fn window_rules_validation_and_codec_boundary_cases() {
     exact_ws.open_on_workspace = Some("w".repeat(64));
     assert!(validate_custom_window_rule(&exact_ws).is_ok());
 
-    // Marker errors, duplicate IDs, CRLF marker preservation, and raw KDL fallback parsing.
+    // Marker errors, duplicate IDs, CRLF preservation and rejection of manual nodes.
     let dup_begin = format!(
         "{CUSTOM_WINDOW_RULES_BEGIN_MARKER}\n{CUSTOM_WINDOW_RULES_BEGIN_MARKER}\n{CUSTOM_WINDOW_RULES_END_MARKER}\n"
     );
@@ -441,13 +447,8 @@ fn window_rules_validation_and_codec_boundary_cases() {
          }}\n\
          {CUSTOM_WINDOW_RULES_END_MARKER}\n"
     );
-    let parsed_raw = parse_custom_window_rules_from_kdl(&raw_fallback);
-    assert_eq!(parsed_raw.len(), 1);
-    assert_eq!(parsed_raw[0].app_id_regex, r"^raw\.app$");
-    assert_eq!(parsed_raw[0].title_regex.as_deref(), Some("He said \"hi\""));
-    assert_eq!(parsed_raw[0].opacity, None);
-    assert_eq!(parsed_raw[0].default_column_width_proportion, None);
-    assert_eq!(parsed_raw[0].open_on_workspace.as_deref(), Some("dev"));
+    assert!(parse_custom_window_rules_from_kdl(&raw_fallback).is_err());
+    assert!(upsert_custom_window_rules_in_kdl(&raw_fallback, &[]).is_err());
 }
 
 #[test]
@@ -494,7 +495,7 @@ fn notify_args_and_history_boundary_cases() {
 }
 
 #[test]
-fn marker_scan_and_parser_ignore_nested_block_comments_and_multiline_strings() {
+fn ambiguous_markers_within_strings_or_nested_comments_keep_the_document_read_only() {
     let real_rule = CustomWindowRule {
         id: "real-rule".into(),
         name: "Real Rule".into(),
@@ -532,10 +533,9 @@ fn marker_scan_and_parser_ignore_nested_block_comments_and_multiline_strings() {
          // /* unclosed in line comment must not poison state\n\
          {real_block}"
     );
-    let parsed = parse_custom_window_rules_from_kdl(&doc);
-    assert_eq!(parsed, vec![real_rule.clone()]);
+    assert!(parse_custom_window_rules_from_kdl(&doc).is_err());
 
-    // Decoy markers/metadata inside block comments and raw strings within the managed block are ignored.
+    // Decoy markers inside the managed block cannot grant edit authority either.
     let inner_decoys = format!(
         "{CUSTOM_WINDOW_RULES_BEGIN_MARKER}\n\
          /* nested /* comment\n\
@@ -551,8 +551,6 @@ fn marker_scan_and_parser_ignore_nested_block_comments_and_multiline_strings() {
          }}\n\
          {CUSTOM_WINDOW_RULES_END_MARKER}\n"
     );
-    let parsed_inner = parse_custom_window_rules_from_kdl(&inner_decoys);
-    assert_eq!(parsed_inner.len(), 1);
-    assert_eq!(parsed_inner[0].app_id_regex, "^kept$");
-    assert_eq!(upsert_custom_window_rules_in_kdl(&doc, &[real_rule]).unwrap().matches(CUSTOM_WINDOW_RULES_BEGIN_MARKER).count(), 3);
+    assert!(parse_custom_window_rules_from_kdl(&inner_decoys).is_err());
+    assert!(upsert_custom_window_rules_in_kdl(&doc, &[real_rule]).is_err());
 }

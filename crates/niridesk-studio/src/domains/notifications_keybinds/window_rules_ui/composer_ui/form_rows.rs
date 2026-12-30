@@ -132,8 +132,9 @@ pub(super) fn build_matchers_row(
         "Target workspace",
     ))]);
 
-    if read_only {
-        for e in [&name_entry, &app_id_entry, &title_entry, &workspace_entry] {
+    for e in [&name_entry, &app_id_entry, &title_entry, &workspace_entry] {
+        e.add_css_class("nd-user-content");
+        if read_only {
             e.set_sensitive(false);
             e.set_tooltip_text(Some(ro_tip));
         }
@@ -201,11 +202,11 @@ pub(super) fn build_switches_row(
         ro_tip,
     );
     let (priv_box, privacy_sw) = make_labeled_switch(
-        tr(loc, "防录屏隐私屏蔽", "Block from Screencast"),
+        tr(loc, "遮蔽截图与录屏", "Hide from capture"),
         tr(
             loc,
-            "在屏幕录制、远程共享与全局截图中自动遮蔽此应用内容",
-            "Hide matching windows from screen recordings, screencasts, and screen captures",
+            "建议按应用标识匹配。按标题判断时，标题变化可能短暂露出内容。",
+            "Prefer the app ID. A title change may briefly expose content when matching by title.",
         ),
         read_only,
         ro_tip,

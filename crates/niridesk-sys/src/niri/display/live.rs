@@ -8,7 +8,8 @@ use std::time::Duration;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use super::model::{Checked, DisplayError as Error};
-use super::plan::{Outputs, Plan, Targets, same_device};
+use super::plan::{Outputs, Plan, Targets};
+use super::recovery::Recovery;
 use crate::niri::{NiriClient, NiriOutputAction};
 
 const CALL: Duration = Duration::from_millis(800);
@@ -21,6 +22,17 @@ pub(super) async fn outputs(client: &NiriClient) -> Checked<Outputs> {
         .await
         .map_err(|_| Error::Unavailable)?
         .map_err(|_| Error::Unavailable)
+}
+
+/// A dropped read-only snapshot must not strand all otherwise reachable
+/// displays. Retry a read once under the shared recovery deadline. Never
+/// resend a write after an ambiguous acknowledgment.
+async fn recovery_outputs(client: &NiriClient) -> Checked<Outputs> {
+    if let Ok(frame) = outputs(client).await {
+        return Ok(frame);
+    }
+    sleep(Duration::from_millis(40)).await;
+    outputs(client).await
 }
 
 async fn set(client: &NiriClient, name: &str, action: &NiriOutputAction) -> Checked<()> {
@@ -83,61 +95,53 @@ impl Live<'_> {
         .map_err(|_| Error::Unverified)?
     }
 
-    pub async fn restore(&self) -> Checked<()> {
+    pub async fn restore(&self, in_trial: bool) -> Checked<()> {
         if self.attempted == 0 {
             return Ok(());
         }
-        timeout(RECOVERY, self.restore_connected())
-            .await
-            .map_err(|_| Error::RecoveryIncomplete)?
-            .map_err(|_| Error::RecoveryIncomplete)
+        match timeout(RECOVERY, self.restore_connected(in_trial)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(Error::ExternalLayout)) => Err(Error::ExternalLayout),
+            _ => Err(Error::RecoveryIncomplete),
+        }
     }
 
-    async fn restore_connected(&self) -> Checked<()> {
+    async fn restore_connected(&self, in_trial: bool) -> Checked<()> {
         let mut incomplete = false;
+        let settled = if in_trial {
+            Some(recovery_outputs(self.client).await?)
+        } else {
+            None
+        };
+        let mut recovery = Recovery::start(self.plan, settled.as_ref());
         for step in self.plan.steps.iter().take(self.attempted).rev() {
-            let Ok(now) = outputs(self.client).await else {
+            let Ok(now) = recovery_outputs(self.client).await else {
                 incomplete = true;
                 continue;
             };
-            // A connector can be reused while the dialog is open. Do not
-            // apply the disconnected monitor's mode to its replacement.
-            if !self
-                .plan
-                .outputs
-                .get(&step.name)
-                .zip(now.get(&step.name))
-                .is_some_and(|(old, new)| same_device(old, new) && new.current_mode.is_some())
-            {
-                incomplete = true;
-                continue;
+            match recovery.send_inverse(step, &now) {
+                Some(true) => {}
+                Some(false) => continue,
+                None => {
+                    incomplete = true;
+                    continue;
+                }
             }
             if set(self.client, &step.name, &step.restore).await.is_err() {
                 incomplete = true;
             }
         }
-        // Resizing an output can cause Niri to reposition another one. Only
-        // repair a displaced neighbour when the original topology is intact.
+        // Niri recalculates automatic placement when the geometry changes.
+        // A positional command for a neighbour would turn its automatic
+        // placement into an explicit override, or erase a late manual drag.
+        // Only undo position commands we actually issued. An unexplained
+        // layout after settling warrants a warning, never a second write.
         sleep(Duration::from_millis(100)).await;
-        let now = outputs(self.client).await?;
-        if self.plan.topology_matches(&now) {
-            for (name, before) in &self.plan.before {
-                if let Some(logical) = now.get(name).and_then(|o| o.logical.as_ref())
-                    && (logical.x, logical.y) != before.position
-                {
-                    let (x, y) = before.position;
-                    if set(self.client, name, &NiriOutputAction::Position { x, y })
-                        .await
-                        .is_err()
-                    {
-                        incomplete = true;
-                    }
-                }
-            }
-        }
-        self.verify(&self.plan.before).await?;
+        self.verify(&recovery.targets).await?;
         if incomplete {
             Err(Error::RecoveryIncomplete)
+        } else if recovery.external {
+            Err(Error::ExternalLayout)
         } else {
             Ok(())
         }

@@ -1,9 +1,7 @@
-//! Display-free unit tests for `shell_layout` helpers, opacity policy, path resolution,
+//! Display-free unit tests for `shell_layout` helpers, opacity policy,
 //! canonical Unicode/control edge cases, and strict single-language `zh_CN` / `en_US` copy hygiene.
 //!
 //! Zero GTK display initialization, zero `env::set_var`, and zero hardcoded host paths.
-
-use std::path::Path;
 
 use niridesk_design::tokens::is_bidi_format_char;
 use niridesk_design::{
@@ -13,15 +11,13 @@ use niridesk_ipc::{DockEdge, RailStyle, UiLocale};
 use niridesk_sys::{AppearanceConfigFile, LanguageConfigFile, UserDesktopState};
 
 use super::helpers::{
-    desktop_settings_path, format_layout_summary, frosted_badge_label, is_frosted_opacity,
-    niri_anim_error_message, niri_anim_result_message, rail_style_tooltip,
+    format_layout_summary, frosted_badge_label, is_frosted_opacity, rail_style_tooltip,
     resolve_frosted_opacity_override,
 };
 use crate::runtime::ActiveThemeConfig;
 
 type LocalePair = (UiLocale, DesignLocale);
 type OpacityExpect = (Option<f32>, f32, bool, &'static str);
-type PathCase = (&'static str, &'static str);
 type PresetAliasCase = (&'static str, bool, Option<f32>);
 
 const LOCALE_PAIRS: [LocalePair; 2] = [
@@ -298,7 +294,11 @@ fn resolve_frosted_opacity_override_exhaustive_all_19_presets_and_malformed_ids(
         ("  EDITORIAL-MONOGRAPH  ", true, Some(0.92)),
         ("\tNIRIDESK-ARCHITECTURAL\n", true, None),
         ("dusk", true, None),
-        ("MOCHA", true, resolve_frosted_opacity_override("catppuccin_mocha", true)),
+        (
+            "MOCHA",
+            true,
+            resolve_frosted_opacity_override("catppuccin_mocha", true),
+        ),
         ("monograph", true, Some(0.92)),
         ("monograph", false, Some(1.0)),
         ("  TOKYO-NIGHT\r\n", false, Some(1.0)),
@@ -364,94 +364,11 @@ fn resolve_frosted_opacity_override_exhaustive_all_19_presets_and_malformed_ids(
 }
 
 #[test]
-fn desktop_settings_path_resolves_nested_bare_edge_and_special_paths() {
-    let cases: [PathCase; 8] = [
-        ("/cfg/niri/config.kdl", "/cfg/niri/conf/desktop-settings.kdl"),
-        ("/cfg/niri/", "/cfg/conf/desktop-settings.kdl"),
-        ("config.kdl", "conf/desktop-settings.kdl"),
-        ("./config.kdl", "./conf/desktop-settings.kdl"),
-        ("nested/dir/config.kdl", "nested/dir/conf/desktop-settings.kdl"),
-        ("", "./conf/desktop-settings.kdl"),
-        // Absolute root keeps `/` as its parent instead of degrading to relative `./`.
-        ("/", "/conf/desktop-settings.kdl"),
-        (
-            "dir with 'quotes' $var & \\slash/config.kdl",
-            "dir with 'quotes' $var & \\slash/conf/desktop-settings.kdl",
-        ),
-    ];
-    for (input, expected) in cases {
-        assert_eq!(
-            desktop_settings_path(Path::new(input)),
-            Path::new(expected),
-            "input={input:?}"
-        );
-    }
-
-    // Unicode, Bidi/invisible, and non-NUL control characters remain intact without panicking.
-    let bidi_all: String = BIDI_INVISIBLE_17.into_iter().collect();
-    let unicode_root = format!("/配置/测试 {bidi_all} \u{3000}/config.kdl");
-    let expected_unicode = format!("/配置/测试 {bidi_all} \u{3000}/conf/desktop-settings.kdl");
-    assert_eq!(
-        desktop_settings_path(Path::new(&unicode_root)),
-        Path::new(&expected_unicode)
-    );
-    for ch in C0_DEL_C1_65 {
-        if ch == '\0' {
-            continue;
-        }
-        let raw = format!("dir{ch}x/config.kdl");
-        let exp = format!("dir{ch}x/conf/desktop-settings.kdl");
-        assert_eq!(desktop_settings_path(Path::new(&raw)), Path::new(&exp));
-    }
-}
-
-#[test]
-fn niri_anim_messages_and_badge_labels_match_locale_and_pass_through_errors() {
+fn frosted_badge_labels_match_locale() {
     assert_eq!(frosted_badge_label(UiLocale::ZhCn, true), "毛玻璃已开启");
     assert_eq!(frosted_badge_label(UiLocale::ZhCn, false), "纯净不透明");
     assert_eq!(frosted_badge_label(UiLocale::EnUs, true), "Frosted Active");
     assert_eq!(frosted_badge_label(UiLocale::EnUs, false), "Solid Opaque");
-
-    assert_eq!(
-        niri_anim_result_message(UiLocale::ZhCn, true),
-        "已开启 Niri 合成器窗口与工作区动画。"
-    );
-    assert_eq!(
-        niri_anim_result_message(UiLocale::ZhCn, false),
-        "已关闭 Niri 合成器窗口与工作区动画。"
-    );
-    assert_eq!(
-        niri_anim_result_message(UiLocale::EnUs, true),
-        "Enabled Niri compositor window and workspace animations."
-    );
-    assert_eq!(
-        niri_anim_result_message(UiLocale::EnUs, false),
-        "Disabled Niri compositor window and workspace animations."
-    );
-
-    // `niri_anim_error_message` sanitizes control/Bidi/invisible format chars and collapses whitespace.
-    let bidi_str: String = BIDI_INVISIBLE_17.into_iter().collect();
-    let ctrl_str: String = C0_DEL_C1_65.into_iter().collect();
-    let ws_str: String = UNICODE_WHITESPACE_25.into_iter().collect();
-    let error_samples = [
-        ("", ""),
-        ("io error", "io error"),
-        ("line1\nline2", "line1 line2"),
-        (&bidi_str, ""),
-        (&ctrl_str, ""),
-        (&ws_str, ""),
-        ("bad\u{202E}\x07\t\nerr\u{0085}!", "bad err !"),
-    ];
-    for (sample, expected) in error_samples {
-        assert_eq!(
-            niri_anim_error_message(UiLocale::ZhCn, &sample),
-            format!("更新 Niri 动画配置失败：{expected}")
-        );
-        assert_eq!(
-            niri_anim_error_message(UiLocale::EnUs, &sample),
-            format!("Failed updating Niri animations: {expected}")
-        );
-    }
 }
 
 #[test]
@@ -473,19 +390,8 @@ fn shell_layout_copy_and_tooltips_pass_strict_single_language_audit() {
 
         for flag in [true, false] {
             let badge = frosted_badge_label(loc, flag);
-            let res_msg = niri_anim_result_message(loc, flag);
             assert_eq!(validate_single_language_copy(d_loc, badge), Ok(()));
-            assert_eq!(validate_single_language_copy(d_loc, res_msg), Ok(()));
         }
-
-        let localized_err = match loc {
-            UiLocale::ZhCn => "配置文件写入失败",
-            UiLocale::EnUs => "configuration write failed",
-        };
-        assert_eq!(
-            validate_single_language_copy(d_loc, &niri_anim_error_message(loc, &localized_err)),
-            Ok(())
-        );
     }
 
     // Ensure determinism across repeated invocations on identical config.

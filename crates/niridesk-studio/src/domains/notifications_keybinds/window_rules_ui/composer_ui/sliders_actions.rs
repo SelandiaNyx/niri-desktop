@@ -9,8 +9,8 @@ use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{
-    MAX_WINDOW_RULE_COLUMN_PROPORTION, MAX_WINDOW_RULE_OPACITY,
-    MIN_WINDOW_RULE_COLUMN_PROPORTION, MIN_WINDOW_RULE_OPACITY,
+    MAX_WINDOW_RULE_COLUMN_PROPORTION, MAX_WINDOW_RULE_OPACITY, MIN_WINDOW_RULE_COLUMN_PROPORTION,
+    MIN_WINDOW_RULE_OPACITY,
 };
 
 use super::super::super::set_flow_children_unfocusable;
@@ -158,8 +158,8 @@ pub(super) fn build_action_row(
     let action_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let default_hint = tr(
         loc,
-        "修改仅写入独立的 custom-window-rules.kdl，并通过 Niri 语法校验后热重载生效。",
-        "Persisted exclusively in isolated custom-window-rules.kdl and hot-reloaded after niri validate passes.",
+        "可从下方选取运行中的窗口，自动填写应用标识。",
+        "Pick a running window below to fill in the app ID.",
     );
     let status_lbl = gtk4::Label::new(Some(default_hint));
     status_lbl.add_css_class("nd-caption");
@@ -167,11 +167,13 @@ pub(super) fn build_action_row(
     status_lbl.set_halign(gtk4::Align::Start);
     status_lbl.set_xalign(0.0);
     status_lbl.set_wrap(true);
+    status_lbl.set_wrap_mode(pango::WrapMode::WordChar);
+    status_lbl.set_width_chars(1);
 
     let btn_cancel_edit = make_pill_button(tr(loc, "取消编辑", "Cancel Edit"), false);
     btn_cancel_edit.set_visible(false);
 
-    let btn_save_rule = make_pill_button(tr(loc, "校验并添加规则", "Validate & Add Rule"), true);
+    let btn_save_rule = make_pill_button(tr(loc, "检查新规则", "Review new rule"), true);
     if read_only {
         btn_save_rule.set_sensitive(false);
         btn_save_rule.set_tooltip_text(Some(ro_tip));

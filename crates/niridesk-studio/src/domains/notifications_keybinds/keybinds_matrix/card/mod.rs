@@ -1,316 +1,362 @@
-//! Card `"keybinds-table"` assembly for Domain 9 Sub-Tab 2 (`"keybinds"`).
-//!
-//! - **Submodule layout**:
-//!   - `form_widgets.rs` — Collapsible custom-keybind form builder and cycle-free
-//!     `WeakKeybindFormWidgets` handle bundle.
-//!   - `save_handler.rs` — Validated async save/re-parse/reload handler using weak refs.
-//!   - `sanitize.rs` — Bidi/control display sanitization for backend error/warning text.
-//!   - `tests.rs` — Unit tests for sanitization, error formatting, and raw KDL preservation.
-//! - **What this file owns**: Assembling the card layout, wiring `custom_rows` and
-//!   `matrix_render`, async initial load, `connect_destroy` cycle cleanup, and
-//!   `coord.inspect_keybind_hook`.
-//! - **Explicitly does NOT touch**: Core `conf/binds/*.kdl` files, notification rules, or window
-//!   rules.
+//! Mount and refresh the existing shortcuts card. The mapped editor owns a
+//! private, revision-bound review. Preview windows never read personal data.
+//! Control callbacks retain only weak handles to widgets and stale workers
+//! cannot re-enable an old form, confirm a change, or replace a newer list.
 
-mod form_widgets;
-mod sanitize;
-mod save_handler;
+mod copy;
+mod form;
+mod review;
 #[cfg(test)]
 mod tests;
 
-pub(super) use self::sanitize::{
-    KEYBIND_ERROR_MAX_CHARS, format_save_warnings_message, sanitize_keybind_display_text,
+use super::matrix_render::Matrix;
+use crate::{
+    domains::{
+        DomainCoordinator, build_section_card, clear_box_children, make_pill_button, set_pointer,
+    },
+    runtime::{StudioInitialData, StudioRuntime},
 };
-
-use std::cell::{Cell, RefCell};
-use std::path::Path;
-use std::rc::Rc;
-
-use gtk4::glib;
-use gtk4::prelude::*;
+use form::Form;
+use gtk4::{glib, prelude::*};
+use libadwaita::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{CustomKeybindEntry, NiriKeybind, load_custom_keybinds};
-
-use super::custom_rows::{CustomRowsCtx, RebuildCustomRowsFn, build_rebuild_custom_rows_fn};
-use super::helpers::format_keybinds_badge;
-use super::matrix_render::{
-    CatButtonsState, MatrixRenderCtx, RefreshKeybindsSlot, build_rebuild_cat_pills_fn,
-    build_refresh_keybinds_fn,
+use niridesk_sys::{
+    CustomKeybindEntry as Item,
+    niri::shortcuts::{Change, Issue, Review},
 };
-use self::form_widgets::{
-    WeakKeybindFormWidgets, build_custom_keybind_form, build_update_conflict_hint_fn,
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
 };
-use self::save_handler::{SaveHandlerCtx, wire_save_custom_handler};
-use crate::domains::{DomainCoordinator, build_section_card, set_pill_active};
-use crate::runtime::{StudioInitialData, StudioRuntime};
 
-/// Build Card `"keybinds-table"` for Sub-Tab 2 (`"keybinds"`).
+enum Intent {
+    Edit(Option<usize>, Option<Item>),
+    Undo,
+}
+
+struct View {
+    loc: UiLocale,
+    rt: StudioRuntime,
+    coord: DomainCoordinator,
+    generation: u64,
+    ticket: Cell<u64>,
+    busy: Cell<bool>,
+    committing: Cell<bool>,
+    status: glib::WeakRef<gtk4::Label>,
+    panel: glib::WeakRef<gtk4::Box>,
+    refresh: glib::WeakRef<gtk4::Button>,
+    matrix: Rc<Matrix>,
+    form: RefCell<Option<Rc<Form>>>,
+    dialog: RefCell<Option<glib::WeakRef<libadwaita::AlertDialog>>>,
+}
+
+fn caption(text: &str) -> gtk4::Label {
+    let label = gtk4::Label::builder()
+        .label(text)
+        .xalign(0.)
+        .wrap(true)
+        .wrap_mode(pango::WrapMode::WordChar)
+        .width_chars(1)
+        .max_width_chars(55)
+        .build();
+    label.add_css_class("nd-caption");
+    label
+}
+
 pub(in crate::domains::notifications_keybinds) fn build_keybinds_matrix_card(
-    runtime: &StudioRuntime,
+    rt: &StudioRuntime,
     initial: &StudioInitialData,
     coord: &DomainCoordinator,
-    hero_badge: &gtk4::Label,
+    hero: &gtk4::Label,
     loc: UiLocale,
 ) -> gtk4::Box {
-    let ro_tip = tr(loc, "只读预览模式", "Read-only preview");
-    let (kb_card, kb_hdr, kb_body) = build_section_card(
-        tr(loc, "全局快捷键可视化速查矩阵", "Visual Global Keybind Matrix"),
+    let (card, header, body) = build_section_card(
+        tr(loc, "全局快捷键", "Global shortcuts"),
         Some(tr(
             loc,
-            "实时解析 config.kdl 及所有模块化绑定文件，支持按按键组合、动作说明与分类即时检索。",
-            "Live-parsed from config.kdl and modular keybind files; filter instantaneously by chord, action, or category.",
+            "按键、标题和分类可以搜索。这里只保存配置，不会运行命令。",
+            "Search by key, title or category. Saving updates the configuration without running a command.",
         )),
     );
-    kb_card.set_vexpand(true);
-    kb_body.set_vexpand(true);
-
-    let init_badge_txt = format_keybinds_badge(initial.keybinds.len(), initial.keybinds.len(), loc);
-    let kb_count_badge = gtk4::Label::new(Some(&init_badge_txt));
-    kb_count_badge.add_css_class("nd-badge");
-    kb_count_badge.add_css_class("nd-tabular");
-    kb_hdr.append(&kb_count_badge);
-
-    // Custom Keybind Manager (`conf/custom-binds.kdl`) — loaded asynchronously off the GTK main thread.
-    let niri_root_cfg = runtime.niri_root_config.clone();
-    let niri_dir = niri_root_cfg
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
-    let custom_binds_state: Rc<RefCell<Vec<CustomKeybindEntry>>> = Rc::new(RefCell::new(Vec::new()));
-    let custom_loading = Rc::new(Cell::new(true));
-    let custom_save_busy = Rc::new(Cell::new(false));
-    let show_all_keybinds = Rc::new(Cell::new(false));
-
-    let form = build_custom_keybind_form(loc, runtime.read_only_mode, ro_tip);
-    let weak_widgets = WeakKeybindFormWidgets::from_form(&form, hero_badge);
-    kb_body.append(&form.expander);
-
-    let kb_search = gtk4::SearchEntry::builder()
-        .placeholder_text(tr(
+    card.set_vexpand(true);
+    body.set_vexpand(true);
+    let refresh = make_pill_button(tr(loc, "刷新", "Refresh"), false);
+    header.append(&refresh);
+    let status = caption("");
+    body.append(&status);
+    let expander = gtk4::Expander::builder()
+        .label(tr(loc, "管理自定义快捷键", "Manage custom shortcuts"))
+        .expanded(false)
+        .hexpand(true)
+        .build();
+    expander.add_css_class("nd-disclosure");
+    set_pointer(&expander);
+    let panel = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    panel.add_css_class("nd-inset");
+    expander.set_child(Some(&panel));
+    body.append(&expander);
+    let matrix = Matrix::build(loc, &body, &header, hero, coord, &initial.keybinds);
+    if rt.read_only_mode {
+        refresh.set_sensitive(false);
+        expander.set_sensitive(false);
+        status.set_label(tr(
             loc,
-            "搜索快捷键或功能（如：Mod+Space、截图、工作区、Alacritty）",
-            "Search key chord or action (e.g. Mod+Space, screenshot, workspace, Alacritty)",
-        ))
-        .hexpand(true)
-        .build();
-    kb_search.set_search_delay(160);
-    kb_search.update_property(&[gtk4::accessible::Property::Label(tr(
-        loc,
-        "搜索全局快捷键",
-        "Search global keybinds",
-    ))]);
-    kb_body.append(&kb_search);
-
-    let cat_pills_flow = gtk4::FlowBox::builder()
-        .selection_mode(gtk4::SelectionMode::None)
-        .max_children_per_line(8)
-        .column_spacing(6)
-        .row_spacing(6)
-        .build();
-    kb_body.append(&cat_pills_flow);
-
-    let selected_cat: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
-    let cat_buttons_state: CatButtonsState = Rc::new(RefCell::new(Vec::new()));
-
-    let kb_scroll = gtk4::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk4::PolicyType::Never)
-        .vscrollbar_policy(gtk4::PolicyType::Automatic)
-        .min_content_height(440)
-        .hexpand(true)
-        .vexpand(true)
-        .build();
-    let kb_rows_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    kb_rows_box.set_hexpand(true);
-    kb_scroll.set_child(Some(&kb_rows_box));
-    kb_body.append(&kb_scroll);
-
-    let all_binds_state: Rc<RefCell<Vec<NiriKeybind>>> =
-        Rc::new(RefCell::new(initial.keybinds.clone()));
-
-    let update_conflict_hint_fn = build_update_conflict_hint_fn(
-        weak_widgets.clone(),
-        Rc::clone(&all_binds_state),
-        Rc::clone(&custom_binds_state),
-        loc,
-    );
-    {
-        let u_fn = Rc::clone(&update_conflict_hint_fn);
-        form.chord_entry.connect_changed(move |_| u_fn());
+            "只读预览，未读取个人快捷键。",
+            "Read-only preview. Personal shortcuts stay private.",
+        ));
+        return card;
     }
-
-    let refresh_keybinds_slot: RefreshKeybindsSlot = Rc::new(RefCell::new(None));
-    let refresh_keybinds_weak = Rc::downgrade(&refresh_keybinds_slot);
-    let refresh_keybinds_fn = build_refresh_keybinds_fn(MatrixRenderCtx {
-        all_binds_state: Rc::clone(&all_binds_state),
-        kb_search: kb_search.clone(),
-        selected_cat: Rc::clone(&selected_cat),
-        show_all_keybinds,
-        kb_rows_box,
-        kb_count_badge,
-        refresh_keybinds_weak,
+    let view = Rc::new(View {
         loc,
-    });
-    *refresh_keybinds_slot.borrow_mut() = Some(Rc::clone(&refresh_keybinds_fn));
-
-    let rebuild_cat_pills_fn = build_rebuild_cat_pills_fn(
-        Rc::clone(&all_binds_state),
-        cat_pills_flow,
-        Rc::clone(&selected_cat),
-        Rc::clone(&cat_buttons_state),
-        Rc::clone(&refresh_keybinds_fn),
-        loc,
-    );
-
-    rebuild_cat_pills_fn();
-    refresh_keybinds_fn();
-
-    let custom_rows_slot: Rc<RefCell<Option<RebuildCustomRowsFn>>> = Rc::new(RefCell::new(None));
-    let custom_rows_slot_weak = Rc::downgrade(&custom_rows_slot);
-
-    let rebuild_custom_rows_fn = build_rebuild_custom_rows_fn(CustomRowsCtx {
-        custom_list_box: form.custom_list_box,
-        custom_binds_state: Rc::clone(&custom_binds_state),
-        custom_loading: Rc::clone(&custom_loading),
-        runtime: runtime.clone(),
+        rt: rt.clone(),
         coord: coord.clone(),
-        custom_status_lbl: form.status_lbl,
-        custom_save_busy: Rc::clone(&custom_save_busy),
-        btn_save_custom: form.btn_save.clone(),
-        all_binds_state: Rc::clone(&all_binds_state),
-        hero_badge: hero_badge.clone(),
-        rebuild_cat_pills_fn: Rc::clone(&rebuild_cat_pills_fn),
-        refresh_keybinds_fn: Rc::clone(&refresh_keybinds_fn),
-        update_conflict_hint_fn: Rc::clone(&update_conflict_hint_fn),
-        custom_rows_slot_weak: custom_rows_slot_weak.clone(),
-        niri_dir: niri_dir.clone(),
-        niri_root_cfg: niri_root_cfg.clone(),
-        loc,
-        ro_tip,
+        generation: coord.generation(),
+        ticket: Cell::new(0),
+        busy: Cell::new(false),
+        committing: Cell::new(false),
+        status: status.downgrade(),
+        panel: panel.downgrade(),
+        refresh: refresh.downgrade(),
+        matrix,
+        form: RefCell::new(None),
+        dialog: RefCell::new(None),
     });
-    *custom_rows_slot.borrow_mut() = Some(Rc::clone(&rebuild_custom_rows_fn));
+    let target = view.clone();
+    refresh.connect_clicked(move |_| target.load());
+    let target = view.clone();
+    card.connect_map(move |_| {
+        if target.draft() {
+            target.sync_editing()
+        } else {
+            target.load()
+        }
+    });
+    let target = view.clone();
+    panel.connect_unmap(move |_| target.conceal());
+    card.connect_unmap(move |_| {
+        view.ticket.set(view.ticket.get().wrapping_add(1));
+        if view.coord.generation() == view.generation {
+            view.coord.shortcut_editing.set(false)
+        }
+        let modal = view.dialog.borrow_mut().take();
+        if let Some(dialog) = modal.and_then(|weak| weak.upgrade()) {
+            dialog.force_close()
+        }
+        if view.committing.get() || (!view.draft() && !view.busy.get()) {
+            view.form.borrow_mut().take();
+            if let Some(panel) = view.panel.upgrade() {
+                clear_box_children(&panel)
+            }
+        }
+    });
+    card
+}
 
-    let search_sig_id: Rc<RefCell<Option<glib::SignalHandlerId>>> = Rc::new(RefCell::new(None));
-    {
-        let custom_slot_destroy = Rc::clone(&custom_rows_slot);
-        let refresh_slot_destroy = Rc::clone(&refresh_keybinds_slot);
-        let kb_search_destroy = kb_search.downgrade();
-        let search_sig_destroy = Rc::clone(&search_sig_id);
-        let cat_btns_destroy = Rc::clone(&cat_buttons_state);
-        kb_card.connect_destroy(move |_| {
-            if let Ok(mut slot) = custom_slot_destroy.try_borrow_mut() {
-                *slot = None;
+impl View {
+    fn message(&self, text: &str, error: bool) {
+        if let Some(status) = self.status.upgrade() {
+            status.set_label(text);
+            if error {
+                status.add_css_class("error")
+            } else {
+                status.remove_css_class("error")
             }
-            if let Ok(mut slot) = refresh_slot_destroy.try_borrow_mut() {
-                *slot = None;
-            }
-            // Break the `kb_search -> connect_search_changed -> refresh_keybinds_fn -> kb_search`
-            // cycle and the `cat_buttons_state <-> pill button` cycle without editing sibling files.
-            if let Some(search) = kb_search_destroy.upgrade()
-                && let Ok(mut sig_opt) = search_sig_destroy.try_borrow_mut()
-                && let Some(sig) = sig_opt.take()
-            {
-                search.disconnect(sig);
-            }
-            if let Ok(mut btns) = cat_btns_destroy.try_borrow_mut() {
-                btns.clear();
-            }
-        });
+        }
     }
-    rebuild_custom_rows_fn();
 
-    // Load custom keybinds asynchronously off the GTK main thread.
-    {
-        let dir_init = niri_dir.clone();
-        let custom_init = Rc::clone(&custom_binds_state);
-        let loading_init = Rc::clone(&custom_loading);
-        let busy_init = Rc::clone(&custom_save_busy);
-        let save_init = form.btn_save.downgrade();
-        let slot_init = custom_rows_slot_weak.clone();
-        let conflict_init = Rc::clone(&update_conflict_hint_fn);
-        let ro_init = runtime.read_only_mode;
-        coord.spawn_scoped(
-            runtime,
+    fn problem(&self, issue: Issue) {
+        self.message(copy::problem(self.loc, issue), true)
+    }
+
+    fn mapped(&self) -> bool {
+        self.coord.generation() == self.generation
+            && self.status.upgrade().is_some_and(|w| w.is_mapped())
+    }
+
+    fn sync_editing(&self) {
+        if self.mapped() {
+            self.coord
+                .shortcut_editing
+                .set(self.busy.get() || self.draft());
+        }
+    }
+
+    fn set_busy(&self, busy: bool) {
+        self.busy.set(busy);
+        if !busy {
+            self.committing.set(false);
+        }
+        if let Some(panel) = self.panel.upgrade() {
+            panel.set_sensitive(!busy)
+        }
+        if let Some(refresh) = self.refresh.upgrade() {
+            refresh.set_sensitive(!busy)
+        }
+        self.sync_editing()
+    }
+
+    fn begin(&self) -> Option<u64> {
+        if self.rt.read_only_mode || !self.mapped() || self.busy.get() {
+            return None;
+        }
+        self.conceal();
+        let ticket = self.ticket.get().wrapping_add(1);
+        self.ticket.set(ticket);
+        self.set_busy(true);
+        self.message(
+            tr(self.loc, "正在核对快捷键…", "Checking shortcuts…"),
+            false,
+        );
+        Some(ticket)
+    }
+
+    fn current(self: &Rc<Self>, ticket: u64) -> bool {
+        if self.ticket.get() == ticket && self.mapped() {
+            return true;
+        }
+        // Only one operation can be in flight. A remap during the previous
+        // operation must re-read the graph before offering another write.
+        self.set_busy(false);
+        if self.draft() {
+            self.message(
+                tr(
+                    self.loc,
+                    "已停止核对，草稿仍保留。请重新审阅。",
+                    "Review stopped. Your draft is still here. Review it again before saving.",
+                ),
+                false,
+            );
+        } else if self.mapped() {
+            self.load()
+        }
+        false
+    }
+
+    fn publish(&self, rows: &[niridesk_sys::NiriKeybind]) {
+        self.matrix.replace(rows);
+        let notify = self.coord.shortcut_index_hook.borrow().clone();
+        if let Some(notify) = notify {
+            notify(rows)
+        }
+    }
+
+    fn load(self: &Rc<Self>) {
+        if self.draft() {
+            self.message(copy::finish_first(self.loc), true);
+            return;
+        }
+        let Some(ticket) = self.begin() else { return };
+        let manager = self.rt.config_mgr.clone();
+        let view = self.clone();
+        self.coord.spawn_scoped(
+            &self.rt,
             async move {
-                tokio::task::spawn_blocking(move || load_custom_keybinds(&dir_init))
-                    .await
-                    .unwrap_or_default()
+                tokio::task::spawn_blocking(move || {
+                    Review::load(&manager).map(Arc::new).map_err(|issue| {
+                        // A hand-written or ambiguous source can still be searched.
+                        // Parsing an unsafe graph returns no partial inventory.
+                        let matrix = niridesk_sys::parse_niri_keybinds(
+                            manager.niri_dir().join("config.kdl"),
+                        )
+                        .unwrap_or_default();
+                        (issue, matrix)
+                    })
+                })
+                .await
+                .unwrap_or_else(|_| Err((Issue::Unavailable, Vec::new())))
             },
-            move |loaded| {
-                loading_init.set(false);
-                *custom_init.borrow_mut() = loaded;
-                if let Some(sb) = save_init.upgrade() {
-                    sb.set_sensitive(!ro_init && !busy_init.get());
+            move |result| {
+                if !view.current(ticket) {
+                    return;
                 }
-                let cb = slot_init.upgrade().and_then(|s| s.borrow().clone());
-                if let Some(cb) = cb {
-                    cb();
+                match result {
+                    Ok(data) => view.install(data, None),
+                    Err((issue, rows)) => {
+                        view.publish(&rows);
+                        view.form.borrow_mut().take();
+                        if let Some(panel) = view.panel.upgrade() {
+                            clear_box_children(&panel);
+                            panel.append(&caption(copy::problem(view.loc, issue)));
+                        }
+                        view.problem(issue);
+                        view.set_busy(false);
+                    }
                 }
-                conflict_init();
             },
         );
     }
 
-    for entry in [&form.chord_entry, &form.cmd_entry, &form.title_entry] {
-        let save_weak = form.btn_save.downgrade();
-        entry.connect_activate(move |_| {
-            if let Some(save_act) = save_weak.upgrade()
-                && save_act.is_sensitive()
-            {
-                save_act.emit_clicked();
-            }
-        });
+    fn install(self: &Rc<Self>, data: Arc<Review>, saved: Option<bool>) {
+        self.publish(data.matrix());
+        if let Some(host) = self.panel.upgrade() {
+            self.form.borrow_mut().take();
+            clear_box_children(&host);
+            let form = Form::mount(self, &host, data.clone());
+            self.form.replace(Some(form));
+        }
+        self.set_busy(false);
+        self.message(copy::status(self.loc, data.legacy(), saved), false);
     }
 
-    wire_save_custom_handler(
-        &form.btn_save,
-        SaveHandlerCtx {
-            runtime: runtime.clone(),
-            coord: coord.clone(),
-            widgets: weak_widgets,
-            custom_binds_state,
-            custom_loading,
-            custom_save_busy,
-            all_binds_state,
-            rebuild_cat_pills_fn,
-            refresh_keybinds_fn: Rc::clone(&refresh_keybinds_fn),
-            update_conflict_hint_fn,
-            custom_rows_slot_weak,
-            niri_dir,
-            niri_root_cfg,
-            loc,
-        },
-    );
-
-    {
-        let rf = refresh_keybinds_fn;
-        let id = kb_search.connect_search_changed(move |_| rf());
-        *search_sig_id.borrow_mut() = Some(id);
-    }
-
-    // Hook for `Ctrl+K` JumpAction::InspectKeybind — holds weak refs so destroyed cards never leak.
-    {
-        let search_hook_weak = kb_search.downgrade();
-        let sel_ref = selected_cat;
-        let all_btns_weak = Rc::downgrade(&cat_buttons_state);
-        let coord_c = coord.clone();
-        *coord.inspect_keybind_hook.borrow_mut() = Some(Rc::new(move |chord: &str| {
-            let Some(search_hook_entry) = search_hook_weak.upgrade() else {
-                return;
-            };
-            *sel_ref.borrow_mut() = None;
-            if let Some(all_btns) = all_btns_weak.upgrade() {
-                for (opt_k, b) in all_btns.borrow().iter() {
-                    set_pill_active(b, opt_k.is_none());
+    fn prepare(self: &Rc<Self>, source: Arc<Review>, intent: Intent) {
+        let Some(ticket) = self.begin() else { return };
+        let manager = self.rt.config_mgr.clone();
+        let view = self.clone();
+        self.coord.spawn_scoped(
+            &self.rt,
+            async move {
+                match intent {
+                    Intent::Edit(index, item) => source.prepare(&manager, index, item).await,
+                    Intent::Undo => source.prepare_undo(&manager).await,
                 }
-            }
-            search_hook_entry.set_text(chord);
-            coord_c.navigate_to(
-                niridesk_ipc::StudioTab::NotificationsKeybinds,
-                "keybinds-table",
-            );
-        }));
+            },
+            move |result| {
+                if !view.current(ticket) {
+                    return;
+                }
+                match result {
+                    Ok(change) => view.confirm(ticket, change, false),
+                    Err(issue) => {
+                        view.set_busy(false);
+                        view.problem(issue)
+                    }
+                }
+            },
+        );
     }
 
-    kb_card
+    fn commit(self: &Rc<Self>, ticket: u64, change: Change) {
+        // If unmapped while committing, discard this revision. The next
+        // visit must read back the result rather than resubmit a stale draft.
+        self.committing.set(true);
+        let undo = change.undoing();
+        let manager = self.rt.config_mgr.clone();
+        let view = self.clone();
+        self.message(
+            tr(
+                self.loc,
+                "正在保存并核对文件…",
+                "Saving and verifying the file…",
+            ),
+            false,
+        );
+        self.coord.spawn_scoped(
+            &self.rt,
+            async move { change.apply(&manager).await.map(Arc::new) },
+            move |result| {
+                if !view.current(ticket) {
+                    return;
+                }
+                match result {
+                    Ok(saved) => view.install(saved, Some(undo)),
+                    Err(issue) => {
+                        view.set_busy(false);
+                        view.problem(issue)
+                    }
+                }
+            },
+        );
+    }
 }

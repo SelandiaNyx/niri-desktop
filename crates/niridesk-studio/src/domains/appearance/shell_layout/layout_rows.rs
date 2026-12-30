@@ -3,10 +3,8 @@
 //! - **What this file owns**: Construction of the `"Rail & Geometry"` segmented-control group
 //!   ([`build_rail_geometry_list`]) and the `"Visuals & Motion"` toggle-switch group
 //!   ([`build_effects_list`]), returning typed handle structs for `wiring`.
-//! - **Does NOT own**: Effect/Niri switch persistence wiring (`wiring.rs`), theme updater
-//!   registration (`wiring.rs`), or card header/status chrome (`mod.rs`).
-//! - **Safety boundaries**: Read-only preview mode disables the Niri compositor animation switch
-//!   at build time. All rows attach accessible `LabelledBy` relations and descriptive tooltips.
+//! - **Safety boundary**: Desktop animation settings use the reviewed form in mod.rs.
+//!   These rows only modify shell preferences.
 
 use gtk4::prelude::*;
 use niridesk_design::{CornerProfile, tr};
@@ -17,7 +15,7 @@ use super::helpers::{is_frosted_opacity, rail_style_tooltip};
 use crate::domains::{
     DomainCoordinator, SegmentedControl, build_list, build_list_row, build_segmented, set_pointer,
 };
-use crate::runtime::{ActiveThemeConfig, StudioInitialData, StudioRuntime};
+use crate::runtime::{ActiveThemeConfig, StudioRuntime};
 
 /// Built widget handles for the `"Rail & Geometry"` list group.
 pub(super) struct LayoutControls {
@@ -32,7 +30,6 @@ pub(super) struct EffectsControls {
     pub(super) effects_list: gtk4::Box,
     pub(super) tele_island_switch: gtk4::Switch,
     pub(super) motion_switch: gtk4::Switch,
-    pub(super) niri_anim_switch: gtk4::Switch,
     pub(super) frosted_switch: gtk4::Switch,
 }
 
@@ -162,11 +159,9 @@ pub(super) fn build_rail_geometry_list(
 }
 
 /// Build the `"Visuals & Motion"` hairline-grouped list containing telemetry island,
-/// reduced motion, Niri compositor animations, and frosted glass translucency switches.
+/// reduced motion and frosted glass translucency switches.
 pub(super) fn build_effects_list(
     init_cfg: &ActiveThemeConfig,
-    initial: &StudioInitialData,
-    read_only_mode: bool,
     loc: UiLocale,
 ) -> EffectsControls {
     let effects_list = build_list();
@@ -203,33 +198,6 @@ pub(super) fn build_effects_list(
     );
     effects_list.append(&motion_row);
 
-    let (niri_anim_row, niri_anim_switch) = make_toggle_row(
-        tr(
-            loc,
-            "Niri 合成器窗口与工作区动画",
-            "Niri Compositor Animations",
-        ),
-        tr(
-            loc,
-            "控制 Niri 合成器平铺窗口移动、缩放与工作区切换的弹簧动画（写入并校验 desktop-settings.kdl）。",
-            "Enable spring animations for Niri windows and workspaces (validated via conf/desktop-settings.kdl).",
-        ),
-        initial.desktop_kdl.animations_enabled,
-        if read_only_mode {
-            tr(loc, "只读预览模式", "Read-only preview")
-        } else {
-            tr(
-                loc,
-                "切换 Niri 窗口与工作区过渡动画并即时重载",
-                "Toggle Niri compositor animations and reload live",
-            )
-        },
-    );
-    if read_only_mode {
-        niri_anim_switch.set_sensitive(false);
-    }
-    effects_list.append(&niri_anim_row);
-
     let (blur_row, frosted_switch) = make_toggle_row(
         tr(
             loc,
@@ -254,7 +222,6 @@ pub(super) fn build_effects_list(
         effects_list,
         tele_island_switch,
         motion_switch,
-        niri_anim_switch,
         frosted_switch,
     }
 }

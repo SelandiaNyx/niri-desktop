@@ -14,7 +14,7 @@
 //! - `keyring_audit` and `pam_audit`: Passive keyring diagnostics and local PAM evidence.
 //!   No changes to authentication policy or secret collections.
 //!
-//! This `mod.rs` owns ONLY `SystemOpsError`, shared atomic/path/KDL staging primitives, and the
+//! This `mod.rs` owns only command discovery, private staging directories, shared errors and the
 //! backward-compatible `pub use` / `pub(crate) use` re-export surface so external crates need
 //! zero import changes. Each submodule isolates its own failures and unit tests.
 
@@ -93,14 +93,6 @@ pub(crate) fn default_true_val() -> bool {
     true
 }
 
-pub(crate) fn atomic_write_file(target: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
-    // Delegate to `fs_safe::atomic_write_bytes_strict` with `reject_symlink_target = false`
-    // intentionally ONLY for dotfile-symlink-compatible user configs (e.g., Stow/chezmoi).
-    // NiriDesk-owned state, snapshots, staging, and drop-ins MUST call
-    // `crate::fs_safe::atomic_write_bytes_strict(target, bytes, mode, true)` directly.
-    crate::fs_safe::atomic_write_bytes_strict(target, bytes, mode, false)
-}
-
 pub(crate) struct TempStageDir(pub(crate) PathBuf);
 
 impl Drop for TempStageDir {
@@ -134,74 +126,6 @@ pub(crate) fn create_unique_stage_dir(prefix: &str) -> std::io::Result<TempStage
         std::io::ErrorKind::AlreadyExists,
         "exhausted unique stage dir attempts",
     ))
-}
-
-const MAX_KDL_TREE_DIRS: usize = 128;
-const MAX_KDL_TREE_FILES: usize = 256;
-const MAX_KDL_TREE_SCAN_PER_DIR: usize = 512;
-const MAX_KDL_COPY_FILE_BYTES: usize = 2 * 1024 * 1024;
-
-pub(crate) fn copy_kdl_tree(src_root: &Path, dst_root: &Path) -> std::io::Result<()> {
-    let mut visited = std::collections::HashSet::new();
-    let mut files_copied = 0_usize;
-    copy_kdl_tree_inner(src_root, dst_root, 0, &mut visited, &mut files_copied)
-}
-
-fn copy_kdl_tree_inner(
-    src_root: &Path,
-    dst_root: &Path,
-    depth: usize,
-    visited: &mut std::collections::HashSet<std::path::PathBuf>,
-    files_copied: &mut usize,
-) -> std::io::Result<()> {
-    if depth > 16 || !src_root.is_dir() {
-        if depth == 0 {
-            fs::create_dir_all(dst_root)?;
-        }
-        return Ok(());
-    }
-    if visited.len() >= MAX_KDL_TREE_DIRS || *files_copied >= MAX_KDL_TREE_FILES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "KDL staging tree exceeded directory or file count limit",
-        ));
-    }
-    if let Ok(canon) = fs::canonicalize(src_root)
-        && !visited.insert(canon)
-    {
-        return Ok(());
-    }
-    fs::create_dir_all(dst_root)?;
-    for entry in fs::read_dir(src_root)?
-        .take(MAX_KDL_TREE_SCAN_PER_DIR)
-        .flatten()
-    {
-        if *files_copied >= MAX_KDL_TREE_FILES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "KDL staging tree exceeded maximum file count",
-            ));
-        }
-        let name = entry.file_name();
-        if name == "recovery-snapshots" {
-            continue;
-        }
-        let path = entry.path();
-        let dst = dst_root.join(&name);
-        // Dereference symlinks safely (supports Stow / chezmoi dotfile setups) while bounding depth, cycles, and file sizes.
-        let Ok(meta) = fs::metadata(&path) else {
-            continue;
-        };
-        if meta.is_dir() {
-            copy_kdl_tree_inner(&path, &dst, depth + 1, visited, files_copied)?;
-        } else if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("kdl") {
-            let bytes =
-                crate::fs_safe::read_bytes_bounded_strict(&path, MAX_KDL_COPY_FILE_BYTES, false)?;
-            crate::fs_safe::atomic_write_bytes_strict(&dst, &bytes, 0o600, true)?;
-            *files_copied += 1;
-        }
-    }
-    Ok(())
 }
 
 /// Resolve an installed terminal emulator and its canonical exec-wrapper prefix.

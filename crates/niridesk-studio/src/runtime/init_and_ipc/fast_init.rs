@@ -10,11 +10,11 @@ use niridesk_ipc::{ShellStateSnapshot, default_socket_path};
 use niridesk_sys::{
     AppearanceDocument, ArchPackageReport, AudioController, AudioSnapshot, BluetoothSnapshot,
     ConfigFilesManager, ContainerVirtReport, CpuTopologyInfo,
-    DesktopSettingsKdl, GamingSchedulerStatus, InputSettingsKdl, LanguageConfigFile,
+    GamingSchedulerStatus, LanguageConfigFile,
     MangoHudPosition, MangoHudPreset, MangoHudStatus, NiriClient, NiriSnapshotManager,
     RemoteSecurityReport, ScreenRecorderController,
     StorageOverview, UserCacheInspection, WallpaperBackendController, WallpaperStateFile,
-    default_mangohud_config_path, load_user_desktop_state, parse_niri_keybinds,
+    default_mangohud_config_path, load_user_desktop_state,
     read_system_timezone, state_root_dir,
 };
 
@@ -67,13 +67,8 @@ impl StudioRuntime {
 
         let theme_cfg = ActiveThemeConfig::from_files(&user_state, &app_file, &lang_file, 1.25);
 
-        // Read local configuration on the startup worker.
-        let desktop_kdl =
-            DesktopSettingsKdl::load_from(&niri_dir.join("conf/desktop-settings.kdl"))
-                .unwrap_or_default();
-        let input_kdl =
-            InputSettingsKdl::load_from(&niri_dir.join("conf/input.kdl")).unwrap_or_default();
-        let keybinds = parse_niri_keybinds(&niri_root_config).unwrap_or_default();
+        // Input and layout controls open verified documents when mapped.
+        let keybinds = Vec::new();
         // Defer JSON swatch loads, SQLite rule reads, $PATH scans,
         // and zone1970.tab parsing to `build_hydration_future` after the first window is presented.
         // Private configuration archives load only inside the backup card.
@@ -123,8 +118,6 @@ impl StudioRuntime {
             niri_version: None,
             niri_outputs: Vec::new(),
             primary_output_name: None,
-            desktop_kdl,
-            input_kdl,
             hidraw_devices: None,
             desktop_apps: Vec::new(),
             desktop_index: Default::default(),
