@@ -38,6 +38,15 @@ jobs:
       - name: Mark workspace as git safe.directory inside container
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
+      - name: Prepare private runtime directory for headless tests
+        # The container has no login session. The runner's bind-mounted HOME
+        # can belong to a different UID and is not a trusted socket directory.
+        # Keep paths short for Unix sockets. The job container owns /run.
+        run: |
+          runtime_dir="$(mktemp -d -- /run/nd.XXXXXXXX)"
+          test "$(stat -c '%u:%a' -- "$runtime_dir")" = "$(id -u):700"
+          printf 'XDG_RUNTIME_DIR=%s\n' "$runtime_dir" >> "$GITHUB_ENV"
+
       - name: Validate Niri KDL, Rule 1/3 guards & shell scripts
         run: ./check.sh --config
 
