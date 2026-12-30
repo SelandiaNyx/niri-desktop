@@ -212,7 +212,7 @@ fn rail_layout_slugs_validators_sanitization_and_probe_edge_cases() {
         &DeclarativeStatusCapsule { id: "s".into(), label: "SVC".into(), enabled: true, interval_secs: 10, hide_when_inactive: false, probe: DeclarativeProbeKind::SystemdUnit { unit: "pipewire.service".into(), user_bus: true } },
         td.path(), &[], false,
     );
-    assert!(!svc_res.active && svc_res.text == "SVC ○" && svc_res.tooltip.contains("(user) · skipped"));
+    assert!(!svc_res.active && svc_res.text == "SVC ○" && matches!(svc_res.detail, RailProbeDetail::Service{user: true, state: RailUnitState::Skipped, ..}));
     let sys = td.path().join("sys");
     for (dir, ty, temp) in [("thermal_zone0", "x86_pkg", "60000"), ("thermal_zone1", "x86_pkg", "75000"), ("thermal_zone2", "x86_pkg", "141000"), ("thermal_zone3", "x86_pkg", "-21000"), ("ignore_dir", "x86_pkg", "99000")] {
         let p = sys.join(format!("class/thermal/{dir}"));
@@ -256,11 +256,11 @@ fn rail_layout_slugs_validators_sanitization_and_probe_edge_cases() {
         format!("/{}", "a".repeat(260)),
     ] {
         let r = eval_file(bad.clone(), 6);
-        assert!(!r.active && r.tooltip == "file unavailable or disallowed", "bad path {bad:?}");
+        assert!(!r.active && r.detail == RailProbeDetail::File(None), "bad path {bad:?}");
     }
     let port0 = evaluate_declarative_capsule_in(
         &DeclarativeStatusCapsule { id: "p0".into(), label: "P".into(), enabled: true, interval_secs: 10, hide_when_inactive: false, probe: DeclarativeProbeKind::LocalTcpPort { port: 0 } },
         &sys, &[], false,
     );
-    assert!(!port0.active && !port0.warn && port0.tooltip == "127.0.0.1:0 · DOWN");
+    assert!(!port0.active && !port0.warn && port0.detail == RailProbeDetail::Port(0));
 }

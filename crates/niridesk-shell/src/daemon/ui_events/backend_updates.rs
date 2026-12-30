@@ -79,7 +79,7 @@ pub(super) fn handle_backend_update_event(
             guard.model.niri = niri_live;
             sync_niri_cast_snapshot(&mut guard.model);
             if outputs_changed {
-                guard.sync_stage_output_policy();
+                guard.sync_stage_output_policy(false);
             }
             guard.model.omni_data_gen = guard.model.omni_data_gen.wrapping_add(1);
             guard.sync_snapshot_surfaces();
@@ -404,23 +404,9 @@ pub(super) fn handle_backend_update_event(
                 );
             }
         }
-        UiEvent::ReloadRailLayout => {
+        UiEvent::RailCapsulesEvaluated(generation, caps) => {
             let mut guard = rc_coord.borrow_mut();
-            if !guard.model.ephemeral {
-                guard.model.rail_layout = niridesk_sys::RailLayoutConfig::load_from(
-                    &niridesk_sys::default_rail_layout_path(),
-                );
-            }
-            let cfg_boxed = Box::new(guard.model.rail_layout.clone());
-            guard
-                .backend
-                .send(BackendCommand::ReloadRailLayout(cfg_boxed));
-            guard.rail.sync_from_model(&guard.model);
-            guard.sync_stage_rail_if_changed();
-        }
-        UiEvent::RailCapsulesEvaluated(caps) => {
-            let mut guard = rc_coord.borrow_mut();
-            if guard.model.evaluated_rail_capsules != caps {
+            if generation == guard.model.rail_layout_applied && guard.model.evaluated_rail_capsules != caps {
                 guard.model.evaluated_rail_capsules = caps;
                 guard.rail.sync_custom_capsules(&guard.model);
                 guard.sync_stage_rail_if_changed();

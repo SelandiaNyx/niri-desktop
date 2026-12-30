@@ -83,6 +83,7 @@ const EXPECTED_ORDER: &[(&str, &str)] = &[
     ("audio-capture", "audio-privacy-shield"),
     ("network-remote", "net-cups-printers"),
     ("performance-gaming", "perf-wakeup-sources"),
+    ("appearance", "appearance-rail-placement"),
     ("appearance", "appearance-rail-modules"),
     ("appearance", "appearance-accessibility"),
     ("performance-gaming", "perf-power-endurance"),
@@ -184,7 +185,7 @@ fn per_submodule_card_counts_and_tab_ownership_match_layout() {
             .all(|s| s.tab == StudioTab::ConfigsAudit)
     );
 
-    assert_eq!(wave_e_convergence::CARDS.len(), 9);
+    assert_eq!(wave_e_convergence::CARDS.len(), 10);
     let wave_e_tabs: HashSet<StudioTab> = wave_e_convergence::CARDS.iter().map(|s| s.tab).collect();
     let expected_wave_e_tabs: HashSet<StudioTab> = [
         StudioTab::StorageServices,

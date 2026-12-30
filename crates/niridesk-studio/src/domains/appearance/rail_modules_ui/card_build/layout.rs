@@ -24,6 +24,9 @@ use crate::domains::{
 /// Widget handles produced by [`build_rail_card_layout`] for signal wiring and weak downgrading.
 pub(super) struct RailCardWidgets {
     pub(super) card: gtk4::Box,
+    pub(super) edits: gtk4::Box,
+    pub(super) refresh: gtk4::Button,
+    pub(super) retry: gtk4::Button,
     pub(super) defaults_btn: gtk4::Button,
     pub(super) restore_btn: gtk4::Button,
     pub(super) status_lbl: gtk4::Label,
@@ -47,7 +50,7 @@ pub(super) struct RailCardWidgets {
 
 /// Construct the static widget tree for `"appearance-rail-modules"` honoring `read_only_mode`.
 pub(super) fn build_rail_card_layout(loc: UiLocale, ro: bool) -> RailCardWidgets {
-    let (card, actions, body) = build_section_card(
+    let (card, actions, content) = build_section_card(
         tr(
             loc,
             "空间侧栏模块编排与声明式胶囊",
@@ -55,13 +58,13 @@ pub(super) fn build_rail_card_layout(loc: UiLocale, ro: bool) -> RailCardWidgets
         ),
         Some(tr(
             loc,
-            "自定义时钟与农历格式、五岛模块启停、控制按钮顺序，以及零脚本安全状态胶囊。",
-            "Configure clock and lunar formats, five-island module visibility, control button ordering, and zero-script declarative status capsules.",
+            "调整时钟、模块和按钮顺序。恢复默认会保留自定义状态胶囊。",
+            "Choose the clock, modules and button order. Resetting keeps your custom capsules.",
         )),
     );
 
     let defaults_btn = make_pill_button(tr(loc, "恢复默认", "Defaults"), false);
-    let restore_btn = make_pill_button(tr(loc, "回退备份", "Restore"), false);
+    let restore_btn = make_pill_button(tr(loc, "撤销", "Undo"), false);
     if ro {
         defaults_btn.set_sensitive(false);
         restore_btn.set_sensitive(false);
@@ -69,6 +72,11 @@ pub(super) fn build_rail_card_layout(loc: UiLocale, ro: bool) -> RailCardWidgets
     actions.append(&defaults_btn);
     actions.append(&restore_btn);
 
+    let body = gtk4::Box::new(gtk4::Orientation::Vertical, content.spacing());
+    content.append(&body);
+    let refresh = make_pill_button(tr(loc, "刷新", "Refresh"), false);
+    let retry = make_pill_button(tr(loc, "重新应用", "Reapply"), false);
+    retry.set_visible(false);
     let status_lbl = gtk4::Label::new(Some(tr(
         loc,
         "正在读取侧栏模块配置…",
@@ -161,7 +169,12 @@ pub(super) fn build_rail_card_layout(loc: UiLocale, ro: bool) -> RailCardWidgets
         (CapsuleKindChoice::LocalPort, tr(loc, "端口", "Port"), None),
         (
             CapsuleKindChoice::SystemdUnit,
-            tr(loc, "服务", "Unit"),
+            tr(loc, "系统服务", "System service"),
+            None,
+        ),
+        (
+            CapsuleKindChoice::UserUnit,
+            tr(loc, "用户服务", "User service"),
             None,
         ),
         (CapsuleKindChoice::Thermal, tr(loc, "温度", "Temp"), None),
@@ -175,10 +188,14 @@ pub(super) fn build_rail_card_layout(loc: UiLocale, ro: bool) -> RailCardWidgets
         .build();
     let target_entry = gtk4::Entry::builder()
         .placeholder_text(tr(loc, "端口", "Port"))
-        .max_length(64)
+        // Keep one extra character so an overlong unit cannot silently
+        // turn into the name of a different, valid service.
+        .max_length(129)
         .width_chars(12)
         .sensitive(!ro)
         .build();
+    label_entry.add_css_class("nd-user-content");
+    target_entry.add_css_class("nd-user-content");
     let thermal_hint = gtk4::Label::new(Some(tr(
         loc,
         "可输入传感器名称的一部分，留空显示最高温度。只检查已识别的处理器、主板和使用中的显卡，跳过磁盘和其他设备。",
@@ -197,7 +214,9 @@ pub(super) fn build_rail_card_layout(loc: UiLocale, ro: bool) -> RailCardWidgets
             if let Some(entry) = entry.upgrade() {
                 entry.set_placeholder_text(Some(match k {
                     CapsuleKindChoice::LocalPort => tr(loc, "端口", "Port"),
-                    CapsuleKindChoice::SystemdUnit => tr(loc, "服务名", "Unit name"),
+                    CapsuleKindChoice::UserUnit | CapsuleKindChoice::SystemdUnit => {
+                        tr(loc, "服务名", "Unit name")
+                    }
                     CapsuleKindChoice::Thermal => tr(loc, "传感器", "Sensor"),
                 }));
             }
@@ -208,7 +227,7 @@ pub(super) fn build_rail_card_layout(loc: UiLocale, ro: bool) -> RailCardWidgets
     };
     let add_btn = make_pill_button(tr(loc, "添加", "Add"), true);
     add_btn.set_sensitive(!ro);
-    add_bar.append(&kind_seg.container);
+    cap_box.append(&kind_seg.container);
     add_bar.append(&label_entry);
     add_bar.append(&target_entry);
     add_bar.append(&add_btn);
@@ -232,10 +251,25 @@ pub(super) fn build_rail_card_layout(loc: UiLocale, ro: bool) -> RailCardWidgets
         &cap_box,
     );
     body.append(&cap_disclosure);
-    body.append(&status_lbl);
+    content.append(&status_lbl);
+    let tools = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    tools.append(&refresh);
+    tools.append(&retry);
+    content.append(&tools);
+    if ro {
+        tools.set_visible(false);
+        status_lbl.set_text(tr(
+            loc,
+            "预览模式，无法修改侧栏。",
+            "Preview only. Rail editing is unavailable.",
+        ));
+    }
 
     RailCardWidgets {
         card,
+        edits: body,
+        refresh,
+        retry,
         defaults_btn,
         restore_btn,
         status_lbl,
@@ -298,7 +332,7 @@ mod tests {
                 for (choice, placeholder, visible) in [
                     (tr(loc, "温度", "Temp"), tr(loc, "传感器", "Sensor"), true),
                     (
-                        tr(loc, "服务", "Unit"),
+                        tr(loc, "系统服务", "System service"),
                         tr(loc, "服务名", "Unit name"),
                         false,
                     ),

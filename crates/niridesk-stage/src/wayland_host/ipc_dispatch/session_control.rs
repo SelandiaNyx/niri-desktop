@@ -39,6 +39,30 @@ pub(super) fn handle_ping(ctx: &mut DaemonIpcCtx<'_>, client_id: usize) {
     );
 }
 
+/// Read-only, no frame requests. Both render paths set scene only after
+/// eglSwapBuffers succeeds, and a replacement layer starts with no scene.
+pub(super) fn handle_placement(ctx: &mut DaemonIpcCtx<'_>, client_id: usize) {
+    let state = &ctx.session.state;
+    let reply = if ctx.role == StageRole::Full {
+        state.output_manager.placement_response(
+            ctx.rail_ctrl.rail_visible(),
+            state.outputs_changed,
+            state.rail_views.len(),
+            |reg| {
+                state
+                    .rail_views
+                    .get(&reg)
+                    .is_some_and(|view| view.scene.is_some())
+            },
+        )
+    } else {
+        StageResponse::Error {
+            message: "rail_unavailable".into(),
+        }
+    };
+    ctx.ipc_server.send_response(client_id, &reply);
+}
+
 /// Register the requesting IPC client for asynchronous `StageEvent` broadcasts.
 pub(super) fn handle_subscribe(ctx: &mut DaemonIpcCtx<'_>, client_id: usize) {
     ctx.ipc_server.mark_subscriber(client_id);

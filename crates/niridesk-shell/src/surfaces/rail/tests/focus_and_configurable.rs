@@ -420,7 +420,7 @@ fn configurable_rail_layout_updates_clock_visibility_order_and_capsules() {
             text: "AI ●".into(),
             active: true,
             warn: false,
-            tooltip: "127.0.0.1:11434 · UP".into(),
+            detail: niridesk_sys::RailProbeDetail::Port(11434),
         }];
 
         let (ui_tx, _ui_rx) = mpsc::unbounded_channel();

@@ -205,6 +205,8 @@ fn jump_catalog_covers_wave9_and_10_controls_cleanly() {
         ("只读 acpi 唤醒权限", "perf-wakeup-sources"),
         ("无障碍 高对比度", "appearance-accessibility"),
         ("accessibility high contrast", "appearance-accessibility"),
+        ("侧栏显示位置", "appearance-rail-placement"),
+        ("rail placement", "appearance-rail-placement"),
         ("侧栏模块 农历", "appearance-rail-modules"),
         ("rail modules capsules", "appearance-rail-modules"),
         ("功耗 续航 节能", "perf-power-endurance"),

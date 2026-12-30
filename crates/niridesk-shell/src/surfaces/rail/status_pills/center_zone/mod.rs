@@ -124,7 +124,7 @@ pub(in crate::surfaces::rail) struct CenterZoneSection {
     pub mic_muted_dot: gtk4::Image,
     pub awake_dot: gtk4::Image,
     pub custom_capsules_box: gtk4::Box,
-    last_capsules: RefCell<Vec<EvaluatedRailCapsule>>,
+    last_capsules: RefCell<Option<(UiLocale, Vec<EvaluatedRailCapsule>)>>,
     capsule_sig: Cell<Option<u64>>,
     last_dnd_visible: Rc<Cell<bool>>,
     last_mic_muted_visible: Rc<Cell<bool>>,

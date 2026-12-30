@@ -74,10 +74,12 @@ impl CenterZoneSection {
         let caps = &model.evaluated_rail_capsules;
         let same_orient = (self.custom_capsules_box.orientation() == gtk4::Orientation::Horizontal)
             == horizontal;
-        if same_orient && *self.last_capsules.borrow() == *caps {
+        let locale = model.locale();
+        if same_orient && self.last_capsules.borrow().as_ref()
+            .is_some_and(|(last, readings)| *last == locale && readings == caps) {
             return;
         }
-        *self.last_capsules.borrow_mut() = caps.clone();
+        *self.last_capsules.borrow_mut() = Some((locale, caps.clone()));
         self.custom_capsules_box.set_orientation(if horizontal {
             gtk4::Orientation::Horizontal
         } else {
@@ -97,7 +99,8 @@ impl CenterZoneSection {
             if cap.warn {
                 lbl.add_css_class("nd-badge-warn");
             }
-            let safe_tip = sanitize_center_text(&cap.tooltip, 128);
+            let tooltip = crate::surfaces::rail::capsule_tooltip::render(cap, locale);
+            let safe_tip = sanitize_center_text(&tooltip, 128);
             lbl.set_tooltip_text(Some(&safe_tip));
             self.custom_capsules_box.append(&lbl);
         }

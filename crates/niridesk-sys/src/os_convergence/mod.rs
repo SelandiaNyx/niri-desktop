@@ -28,11 +28,6 @@ pub mod wakeup_sources;
 #[cfg(test)]
 mod tests;
 
-use std::path::{Path, PathBuf};
-
-use crate::fs_safe;
-use crate::system_ops::{SystemOpsError, create_config_backup_bytes};
-
 pub use accessibility::*;
 pub use cups_printers::*;
 pub use firmware_usb_trust::*;
@@ -42,16 +37,3 @@ pub use rail_layout::*;
 pub use snapper_coredump::*;
 pub use users_biometrics_locale::*;
 pub use wakeup_sources::*;
-
-pub(super) fn backups_root() -> Result<PathBuf, SystemOpsError> {
-    let state = fs_safe::resolve_xdg_dir_strict("XDG_STATE_HOME", ".local/state")?;
-    Ok(state.join("niridesk/config-backups"))
-}
-
-pub(super) fn backup_existing_file(spec_id: &str, path: &Path) {
-    if let Ok(bytes) = crate::fs_safe::read_bytes_bounded_strict(path, 1024 * 1024, false)
-        && let Ok(root) = backups_root()
-    {
-        let _ = create_config_backup_bytes(&root, spec_id, &bytes);
-    }
-}

@@ -467,7 +467,7 @@ pub(crate) fn resolve_stage_rail_tooltip_rich(
                 return Some(RailTooltipCopy::new(
                     cap.label.clone(),
                     None,
-                    Some(cap.tooltip.clone()),
+                    Some(super::super::capsule_tooltip::render(cap, loc)),
                 ));
             }
             None

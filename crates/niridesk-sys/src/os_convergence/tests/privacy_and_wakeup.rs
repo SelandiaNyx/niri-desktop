@@ -69,7 +69,13 @@ fn rail_layout_config_sanitizes_persists_formats_clock_and_probes_safely() {
             .collect(),
         ..RailLayoutConfig::default()
     };
-    let saved = raw.save_to(&cfg_path).unwrap();
+    // Runtime fallback is not authorization to overwrite invalid user data.
+    assert!(crate::RailLayoutDocument::open_in(td.path()).is_err());
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), "{broken json");
+    fs::remove_file(&cfg_path).unwrap();
+    let opened = crate::RailLayoutDocument::open_in(td.path()).unwrap();
+    assert!(opened.set(&raw).is_err());
+    let saved = opened.set(&raw.sanitized()).unwrap().value().clone();
     assert_eq!(saved.end_controls_order.len(), RailControlSlot::CANONICAL.len());
     assert_eq!((saved.end_controls_order[0], saved.end_controls_order[1]), (RailControlSlot::Notifications, RailControlSlot::Volume));
     assert_eq!(saved.capsules.len(), MAX_DECLARATIVE_CAPSULES);
@@ -211,6 +217,6 @@ fn os_conv_rem2_rail_security_guards() {
         },
         &sys, &[], false,
     );
-    assert!(!ovf.active && !crate::passkey::has_control_or_bidi(&ovf.tooltip));
+    assert!(!ovf.active && matches!(ovf.detail, RailProbeDetail::MissingSensor(ref name) if !crate::passkey::has_control_or_bidi(name)));
 
 }

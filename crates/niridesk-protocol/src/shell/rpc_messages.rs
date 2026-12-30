@@ -204,6 +204,11 @@ pub enum DaemonRequest {
     ReloadDayNightSchedule { revision: [u8; 32], resume: bool },
     /// Request a preview or confirm its single-use ticket.
     Scene(super::SceneAction),
+    /// Inspect, or reload, only the reviewed placement document. A read
+    /// never mutates the active Stage or another rail setting.
+    RailPlacement { revision: [u8; 32], apply: bool },
+    /// Studio can only apply the layout it just reviewed, including undo.
+    ReloadRailLayoutReviewed { revision: [u8; 32] },
 }
 
 impl DaemonRequest {
@@ -283,6 +288,23 @@ pub enum DaemonResponse {
         pid: u32,
         ephemeral: bool,
     },
+    RailPlacement(RailPlacementStatus),
+    /// Shell accepted this exact layout. Does not claim physical presentation.
+    RailLayoutLoaded { revision: [u8; 32] },
+}
+
+/// Distinguish saved settings from the currently submitted Stage surfaces.
+/// Appending the request and response keeps prior Bincode ordinals stable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RailPlacementStatus {
+    Applied,
+    Fallback,
+    Hidden,
+    Inactive,
+    NotLoaded,
+    Changed,
+    Unconfirmed,
 }
 
 /// Asynchronous server-pushed events streamed after `DaemonRequest::SubscribeEvents`.

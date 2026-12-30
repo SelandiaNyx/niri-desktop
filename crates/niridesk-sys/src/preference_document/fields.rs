@@ -20,6 +20,9 @@ const MAX_EDITS: usize = 32;
 
 impl File {
     pub(super) fn permits(self, key: &str) -> bool {
+        if self == Self::RailLayout {
+            return super::layout::FIELDS.contains(&key);
+        }
         let owner = match key {
             "preset"
             | "color_mode"
@@ -48,6 +51,7 @@ impl File {
             | "custom_opacity"
             | "stage_ui_residence"
             | "ui_gtk_renderer" => Self::Appearance,
+            "placement" => Self::RailPlacement,
             "kind" | "day_start_min" | "night_start_min" | "latitude_deg" => Self::DayNight,
             "enabled" | "kelvin" | "schedule" | "start_hour" | "end_hour" => Self::NightLight,
             "lock_minutes" | "screen_minutes" | "suspend_minutes" => Self::Power,
@@ -128,6 +132,10 @@ pub(crate) fn validate(file: File, text: &str) -> io::Result<()> {
         serde_json::from_str::<MigratedNightLightState>(&known).is_ok_and(|value| {
             (2500..=6500).contains(&value.kelvin) && value.start_hour < 24 && value.end_hour < 24
         })
+    } else if file == File::RailLayout {
+        super::layout::decode(text).is_ok()
+    } else if file == File::RailPlacement {
+        super::rail::decode(&known).is_ok()
     } else if file == File::Power {
         super::power::decode(&known).is_ok()
     } else if file == File::Appearance {
@@ -165,6 +173,13 @@ pub(crate) fn render(file: File, current: &str, changes: &[(&str, String)]) -> i
         if !file.permits(name) || !seen.insert(name) || value.trim() != value || value.len() > LIMIT
         {
             return Err(ErrorKind::InvalidInput.into());
+        }
+        // A capsule may include opaque extension numbers outside the f64
+        // range. The layout editor compares typed records, and final validation
+        // rejects duplicates. Never coerce a preserved extension through Value.
+        if file == File::RailLayout && *name == "capsules" {
+            out = object(&out)?.set(name, Some(value))?;
+            continue;
         }
         let new = serde_json::from_str::<serde_json::Value>(value)
             .map_err(|_| ErrorKind::InvalidInput)?;

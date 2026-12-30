@@ -107,6 +107,16 @@ pub(super) const ENTRIES_WAVE_EXTENSIONS: &[StudioSettingEntry] = &[
     },
     StudioSettingEntry {
         tab: StudioTab::Appearance,
+        card_id: "appearance-rail-placement",
+        icon_name: "video-display-symbolic",
+        title_zh: "侧栏显示位置",
+        title_en: "Rail placement",
+        subtitle_zh: "固定到指定屏幕、跟随焦点或显示在所有屏幕",
+        subtitle_en: "Pin the rail to a display, follow focus or show it on all displays",
+        keywords: "appearance-rail-placement rail placement monitor screen display pin follow focus all monitors 侧栏显示位置 固定屏幕 多屏显示 跟随焦点",
+    },
+    StudioSettingEntry {
+        tab: StudioTab::Appearance,
         card_id: "appearance-rail-modules",
         icon_name: "view-list-symbolic",
         title_zh: "空间侧栏模块编排与声明式胶囊",

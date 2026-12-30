@@ -110,6 +110,9 @@ fn sample_requests() -> Vec<DaemonRequest> {
         DaemonRequest::ReloadPowerTimers,
         DaemonRequest::ReloadPerformancePolicy,
         DaemonRequest::ReloadRailLayout,
+        DaemonRequest::ReloadRailLayoutReviewed { revision: [42; 32] },
+        DaemonRequest::RailPlacement { revision: [57; 32], apply: false },
+        DaemonRequest::RailPlacement { revision: [57; 32], apply: true },
         DaemonRequest::RecordColorSwatch {
             r: 0x1A,
             g: 0xBC,
@@ -364,6 +367,8 @@ fn roundtrip_every_variant_bincode_and_json() {
                 timestamp_ns: 1_700_000_000,
             },
             DaemonResponse::StateSnapshot(Box::new(snapshot.clone())),
+            DaemonResponse::RailPlacement(protocol::RailPlacementStatus::Fallback),
+            DaemonResponse::RailLayoutLoaded {revision:[42;32]},
             DaemonResponse::MonkeyReport(MonkeyProbeReport {
                 ok: true,
                 rss_kib: 18_432,

@@ -82,6 +82,7 @@ use crate::state::{ShellModel, UiEvent};
             ("perf-usb-power", StudioTab::PerformanceGaming),
             ("perf-wakeup-sources", StudioTab::PerformanceGaming),
             ("appearance-accessibility", StudioTab::Appearance),
+            ("appearance-rail-placement", StudioTab::Appearance),
             ("appearance-rail-modules", StudioTab::Appearance),
             ("perf-power-endurance", StudioTab::PerformanceGaming),
         ];
@@ -103,8 +104,8 @@ use crate::state::{ShellModel, UiEvent};
 
         assert_eq!(
             STUDIO_SETTINGS.len(),
-            110,
-            "expected full 100% parity (110 unique Studio cards) in STUDIO_SETTINGS"
+            111,
+            "expected full 100% parity (111 unique Studio cards) in STUDIO_SETTINGS"
         );
     }
 
@@ -379,7 +380,7 @@ use crate::state::{ShellModel, UiEvent};
         let checked = audit_command_catalog_copy().expect("audit_command_catalog_copy");
         let expected_fields = (OS_ACTIONS.len() + STUDIO_SETTINGS.len()) * UiLocale::ALL.len() * 3;
         assert_eq!(checked, expected_fields);
-        assert_eq!(checked, (27 + 110) * 2 * 3);
+        assert_eq!(checked, (27 + 111) * 2 * 3);
 
         for action in OS_ACTIONS {
             assert_no_forbidden_catalog_chars("action.id", action.id, true);

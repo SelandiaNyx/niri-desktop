@@ -573,7 +573,7 @@ fn build_stage_rail_state_clamps_bounds_truncates_capsules_and_sanitizes_unicode
             text: format!("{hostile} {i}"),
             active: i % 2 == 0,
             warn: i == 0,
-            tooltip: String::new(),
+            detail: niridesk_sys::RailProbeDetail::File(None),
         })
         .collect();
 

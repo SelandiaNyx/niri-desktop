@@ -25,18 +25,19 @@ pub use crate::apps_and_store::{
     load_and_migrate_legacy_state, load_user_desktop_state, rank_desktop_apps, scan_desktop_apps,
 };
 pub use crate::capture::{
-    CaptureError, OcrOutcome, PickedColorSwatch, RecordCodec, RecordFps, RecordTarget,
-    RegionScreenshotOutcome, ScreenRecorderConfig, ScreenRecorderController, ScreenRecorderStatus,
-    ScreenRecordingResult, ScreenshotTarget, NiriDeskCaptureDimensions, NiriDeskCaptureGeometry,
-    NiriDeskCaptureJson, build_native_recorder_args, build_niridesk_capture_edit_args,
+    CaptureError, NiriDeskCaptureDimensions, NiriDeskCaptureGeometry, NiriDeskCaptureJson,
+    OcrOutcome, PickedColorSwatch, RecordCodec, RecordFps, RecordTarget, RegionScreenshotOutcome,
+    ScreenRecorderConfig, ScreenRecorderController, ScreenRecorderStatus, ScreenRecordingResult,
+    ScreenshotTarget, build_native_recorder_args, build_niridesk_capture_edit_args,
     build_niridesk_capture_ocr_args, build_niridesk_capture_region_args, capture_region_ocr,
     capture_region_screenshot, default_color_swatches_json_path, default_recordings_dir,
     default_screenshots_dir, is_niridesk_capture_available, list_installed_tesseract_langs,
     list_picked_color_swatches, load_swatches_json, open_image_in_satty, open_in_satty,
     parse_niridesk_capture_json, parse_tesseract_list_langs, pick_screen_color_and_store,
-    record_picked_color_swatch, resolve_ocr_language_spec, resolve_niridesk_capture_binary,
+    record_picked_color_swatch, resolve_niridesk_capture_binary, resolve_ocr_language_spec,
     run_png_bytes_ocr, run_screen_ocr, trigger_niri_screenshot,
 };
+pub use crate::cmd_env::sanitized_tokio_reexec;
 pub use crate::dbus_services::{
     BluetoothAdapterInfo, BluetoothDeviceInfo, BluetoothSnapshot, BluezClient, DbusServiceError,
     InhibitGuard, LogindManager, MprisController, MprisPlaybackStatus, MprisTrackInfo,
@@ -45,27 +46,28 @@ pub use crate::dbus_services::{
     PolkitAuthPrompt, PolkitHelperOutcome, PowerProfilesClient, WifiAccessPoint, WifiSecurity,
     authenticate_polkit_cookie, is_excluded_mpris_bus_name, matches_gaming_window,
 };
-pub use crate::cmd_env::sanitized_tokio_reexec;
 pub use crate::desktop_appearance::{
-    CursorThemeInfo, DesktopAppearanceSnapshot, FontCatalogSnapshot,
-    IconThemeInfo,
-    default_icon_search_dirs,
-    discover_icon_and_cursor_themes, format_gtk_font_name, parse_fc_list_fonts,
-    probe_desktop_appearance_snapshot, probe_font_catalog,
+    CursorThemeInfo, DesktopAppearanceSnapshot, FontCatalogSnapshot, IconThemeInfo,
+    default_icon_search_dirs, discover_icon_and_cursor_themes, format_gtk_font_name,
+    parse_fc_list_fonts, probe_desktop_appearance_snapshot, probe_font_catalog,
     scan_icon_and_cursor_themes_in, split_gtk_font_name, validate_cursor_size,
     validate_font_family_name, validate_font_size_pt, validate_theme_id, visible_icon_themes,
 };
 pub use crate::lunar_calendar::{LunarDate, gregorian_to_lunar, solar_term_for_date};
+pub use crate::niri::shortcuts::{
+    CUSTOM_BINDS_BEGIN_MARKER, CUSTOM_BINDS_END_MARKER, CustomKeybindEntry, split_command_args,
+    validate_custom_keybind_chord,
+};
 pub use crate::niri::{
-    KdlBackup, KdlBackupDraft, KdlBackupIndex, KdlFileReview, KdlFileStatus, KdlRestoreReview,
-    ConfigSnapshotMeta, DisplayOutputConfig, EdidFallbackReason, LayoutSwitchTarget, NiriAction,
-    NiriCast, NiriCastKind, NiriCastTarget, NiriClient, NiriError, NiriEvent, NiriKeyboardLayouts,
-    NiriKeybind, NiriLayerSurface, NiriLiveState, NiriLogicalOutput, NiriOutput, NiriOutputAction,
-    NiriOutputMode, NiriOverviewState, NiriSnapshotManager, NiriTimestamp, NiriWindow,
-    NiriWindowLayout, NiriWorkspace, OutputIdentityMode, OutputSelectorResolution,
-    WorkspaceColumnPips, WorkspaceReference, default_niri_config_path,
-    is_placeholder_edid_serial, parse_niri_event, parse_niri_keybinds,
-    render_display_settings_kdl, resolve_niri_socket, search_keybinds, validate_niri_config,
+    ConfigSnapshotMeta, DisplayOutputConfig, EdidFallbackReason, KdlBackup, KdlBackupDraft,
+    KdlBackupIndex, KdlFileReview, KdlFileStatus, KdlRestoreReview, LayoutSwitchTarget, NiriAction,
+    NiriCast, NiriCastKind, NiriCastTarget, NiriClient, NiriError, NiriEvent, NiriKeybind,
+    NiriKeyboardLayouts, NiriLayerSurface, NiriLiveState, NiriLogicalOutput, NiriOutput,
+    NiriOutputAction, NiriOutputMode, NiriOverviewState, NiriSnapshotManager, NiriTimestamp,
+    NiriWindow, NiriWindowLayout, NiriWorkspace, OutputIdentityMode, OutputSelectorResolution,
+    WorkspaceColumnPips, WorkspaceReference, default_niri_config_path, is_placeholder_edid_serial,
+    parse_niri_event, parse_niri_keybinds, render_display_settings_kdl, resolve_niri_socket,
+    search_keybinds, validate_niri_config,
 };
 pub use crate::os_convergence::oobe::{
     EXISTING_USER_MARKERS, OOBE_SCHEMA_VERSION, OOBE_STATE_FILENAME, OobeEligibility, OobeState,
@@ -76,18 +78,17 @@ pub use crate::os_convergence::oobe::{
 pub use crate::os_convergence::rail_layout::{
     DeclarativeProbeKind, DeclarativeStatusCapsule, EvaluatedRailCapsule, FormattedRailClock,
     MAX_CAPSULE_INTERVAL_SECS, MAX_CAPSULE_PROBE_BYTES, MAX_DECLARATIVE_CAPSULES,
-    MIN_CAPSULE_INTERVAL_SECS, RailClockFormat, RailControlSlot, RailLayoutConfig,
-    default_rail_layout_path, evaluate_declarative_capsule, evaluate_declarative_capsule_in,
-    evaluate_enabled_capsules, format_rail_clock, is_valid_capsule_id, is_valid_systemd_unit,
-    is_valid_thermal_zone_query, restore_rail_layout_baseline,
+    MIN_CAPSULE_INTERVAL_SECS, RailClockFormat, RailControlSlot, RailLayoutConfig, RailProbeDetail,
+    RailUnitState, default_rail_layout_path, evaluate_declarative_capsule,
+    evaluate_declarative_capsule_in, evaluate_enabled_capsules, format_rail_clock,
+    is_valid_capsule_id, is_valid_systemd_unit, is_valid_thermal_zone_query,
 };
 pub use crate::sni_tray::{
-    DBUSMENU_INTERFACE, DBUSMENU_LAYOUT_PROPERTIES, DbusMenuClient,
-    SNI_DEFAULT_ITEM_OBJECT_PATH, SNI_ITEM_FDO_INTERFACE, SNI_ITEM_KDE_INTERFACE,
-    SNI_WATCHER_FDO_BUS_NAME, SNI_WATCHER_KDE_BUS_NAME, SNI_WATCHER_OBJECT_PATH, SniError,
-    SniIconPixmap, SniItemCategory, SniItemClient, SniItemSnapshot, SniItemStatus,
-    SniScrollOrientation, SniServiceAddress, SniToolTip, SniWatcherEvent,
-    StatusNotifierWatcherHandle, TrayMenuNode, TrayMenuToggleType,
+    DBUSMENU_INTERFACE, DBUSMENU_LAYOUT_PROPERTIES, DbusMenuClient, SNI_DEFAULT_ITEM_OBJECT_PATH,
+    SNI_ITEM_FDO_INTERFACE, SNI_ITEM_KDE_INTERFACE, SNI_WATCHER_FDO_BUS_NAME,
+    SNI_WATCHER_KDE_BUS_NAME, SNI_WATCHER_OBJECT_PATH, SniError, SniIconPixmap, SniItemCategory,
+    SniItemClient, SniItemSnapshot, SniItemStatus, SniScrollOrientation, SniServiceAddress,
+    SniToolTip, SniWatcherEvent, StatusNotifierWatcherHandle, TrayMenuNode, TrayMenuToggleType,
     argb32_be_to_cairo_bgra8_premultiplied, argb32_be_to_rgba8_straight,
     parse_dbusmenu_layout_owned, parse_dbusmenu_layout_variant, parse_dbusmenu_structure,
     parse_sni_service_registration, select_best_sni_pixmap, split_registered_sni_id,
@@ -128,13 +129,11 @@ pub use crate::wallpaper_engine::{
     should_auto_mute_wallpaper,
 };
 pub use crate::window_rules::{
-    CustomWindowRule,
-    MAX_WINDOW_RULE_COLUMN_PROPORTION, MAX_WINDOW_RULE_OPACITY,
+    CustomWindowRule, MAX_WINDOW_RULE_COLUMN_PROPORTION, MAX_WINDOW_RULE_OPACITY,
     MIN_WINDOW_RULE_COLUMN_PROPORTION, MIN_WINDOW_RULE_OPACITY, TestNotificationDeliveryMethod,
     TestNotificationOutcome, build_notify_send_args, clear_notification_history_from,
     load_recent_notification_history, load_recent_notification_history_from,
-    send_test_desktop_notification,
-    validate_custom_window_rule, validate_window_rule_regex,
+    send_test_desktop_notification, validate_custom_window_rule, validate_window_rule_regex,
 };
 pub use crate::workspaces_config::{
     MAX_NAMED_WORKSPACES, MAX_WORKSPACE_NAME_CHARS, NAMED_WORKSPACES_BEGIN_MARKER,
@@ -142,8 +141,4 @@ pub use crate::workspaces_config::{
     NamedWorkspaceSpec, load_named_workspaces, parse_named_workspaces_from_kdl,
     render_named_workspaces_block, upsert_named_workspaces_in_kdl, validate_named_workspaces,
     validate_workspaces_kdl_text,
-};
-pub use crate::niri::shortcuts::{
-    CUSTOM_BINDS_BEGIN_MARKER, CUSTOM_BINDS_END_MARKER, CustomKeybindEntry, split_command_args,
-    validate_custom_keybind_chord,
 };

@@ -71,6 +71,9 @@ pub(super) fn build_render_and_refresh(
                 return;
             };
             let procs_snap = Rc::clone(&session.snapshot.borrow());
+            // An explicit filter or page change has already taken the
+            // newest snapshot, so it supersedes a queued idle redraw.
+            pend_r.set(false);
             if procs_snap.entries.is_empty() {
                 clear_box_children(&list_w);
                 pages.reset();
@@ -188,17 +191,8 @@ pub(super) fn build_render_and_refresh(
                     btn.set_sensitive(true);
                 }
                 match res {
-                    Ok(sample) => {
-                        session_done.apply(sample);
-                        if pop_done.get() == 0 {
-                            pend_done.set(false);
-                            invoke_weak_slot(&render_done);
-                        } else {
-                            pend_done.set(true);
-                        }
-                    }
+                    Ok(sample) => session_done.apply(sample),
                     Err(err) => {
-                        invoke_weak_slot(&render_done);
                         let msg = format_refresh_error(loc, &err);
                         if let Some(st) = st_fin.upgrade() {
                             st.add_css_class("nd-user-content");
@@ -207,6 +201,10 @@ pub(super) fn build_render_and_refresh(
                         coord_fin.toast(&msg);
                     }
                 }
+                // Errors may update the status, but must not replace the
+                // row underneath a pending review either.
+                pend_done.set(true);
+                super::super::menu::flush(&pop_done, &pend_done, &render_done);
             });
         })
     };

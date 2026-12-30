@@ -71,6 +71,7 @@ pub struct ScoredJumpItem {
     pub score: i64,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct StaticCardSpec {
     pub tab: StudioTab,
     pub card_id: &'static str,
@@ -83,7 +84,7 @@ pub(super) struct StaticCardSpec {
 
 /// Build the full searchable catalog for `Ctrl+K` across Home, all 10 domains, and all presets.
 pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
-    let mut catalog = Vec::with_capacity(96 + keybinds.len());
+    let mut catalog = Vec::with_capacity(CORE_DOMAIN_CARDS.len() + SYSTEM_DOMAIN_CARDS.len() + keybinds.len());
 
     for spec in CORE_DOMAIN_CARDS.iter().chain(SYSTEM_DOMAIN_CARDS.iter()) {
         catalog.push(JumpItem {

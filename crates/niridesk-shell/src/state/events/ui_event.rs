@@ -200,8 +200,7 @@ pub enum UiEvent {
     },
     CancelPolkitPrompt { cookie: String },
     ReloadNotificationRules,
-    ReloadRailLayout,
-    RailCapsulesEvaluated(Vec<niridesk_sys::EvaluatedRailCapsule>),
+    RailCapsulesEvaluated(u64, Vec<niridesk_sys::EvaluatedRailCapsule>),
     NiriConfigReloadFailed(String),
 
     // Async Backend Updates arriving onto GTK thread

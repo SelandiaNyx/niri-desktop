@@ -89,13 +89,13 @@ pub(super) fn build_capsule_from_inputs(
                 }
             }
         }
-        CapsuleKindChoice::SystemdUnit => {
+        CapsuleKindChoice::UserUnit | CapsuleKindChoice::SystemdUnit => {
             if !is_valid_systemd_unit(&raw_tgt) {
                 return Err(tr(loc, "服务名格式无效。", "Invalid systemd unit name."));
             }
             DeclarativeProbeKind::SystemdUnit {
                 unit: raw_tgt,
-                user_bus: false,
+                user_bus: kind == CapsuleKindChoice::UserUnit,
             }
         }
         CapsuleKindChoice::Thermal => {
@@ -156,11 +156,14 @@ pub(super) fn wire_add_capsule_button(
         ) {
             Ok(capsule) => {
                 next.capsules.push(capsule);
-                lbl_e.set_text("");
-                tgt_e.set_text("");
+                // Clear the draft only after the worker confirms its save.
                 persist_c(
                     next,
-                    tr(loc, "已添加声明式状态胶囊。", "Added declarative status capsule."),
+                    tr(
+                        loc,
+                        "已添加声明式状态胶囊。",
+                        "Added declarative status capsule.",
+                    ),
                 );
             }
             Err(msg) => st_lbl_c.set_text(msg),

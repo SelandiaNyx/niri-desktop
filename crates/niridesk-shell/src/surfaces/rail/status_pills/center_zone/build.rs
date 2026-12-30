@@ -222,7 +222,7 @@ pub(in crate::surfaces::rail) fn build_center_zone(
         mic_muted_dot,
         awake_dot,
         custom_capsules_box,
-        last_capsules: RefCell::new(Vec::new()),
+        last_capsules: RefCell::new(None),
         capsule_sig: Cell::new(None),
         last_dnd_visible: Rc::new(Cell::new(false)),
         last_mic_muted_visible: Rc::new(Cell::new(false)),

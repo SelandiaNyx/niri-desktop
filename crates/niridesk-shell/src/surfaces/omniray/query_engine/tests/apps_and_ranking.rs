@@ -104,6 +104,8 @@ fn command_palette_prefix_and_normal_fuzzy_search_rank_cleanly() {
         ("cancel job", "net-cups-printers"),
         ("wakeup", "perf-wakeup-sources"),
         ("accessibility", "appearance-accessibility"),
+        ("rail placement", "appearance-rail-placement"),
+        ("侧栏显示位置", "appearance-rail-placement"),
         ("rail modules", "appearance-rail-modules"),
         ("endurance", "perf-power-endurance"),
     ] {

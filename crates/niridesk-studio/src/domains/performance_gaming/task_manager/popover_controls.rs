@@ -350,68 +350,13 @@ pub(super) fn attach_process_manage_popover(
         loc,
     });
 
-    // GtkMenuButton installs its own closed handler here. Detaching our
-    // popover before GTK resets the toggle leaves the next click inert.
-    menu_btn.set_popover(Some(&popover));
-    let counted = Rc::new(Cell::new(false));
-    {
-        let active = Rc::clone(active_popovers);
-        let counted = Rc::clone(&counted);
-        popover.connect_map(move |_| {
-            if !counted.replace(true) {
-                active.set(active.get().saturating_add(1));
-            }
-        });
-    }
-    let release = {
-        let active = Rc::clone(active_popovers);
-        let pending = Rc::clone(pending_render);
-        let render = render_slot.clone();
-        let refresh = refresh_slot.clone();
-        let coord = coord.clone();
-        let generation = coord.generation();
-        Rc::new(move || {
-            if !counted.replace(false) {
-                return;
-            }
-            active.set(active.get().saturating_sub(1));
-            if active.get() != 0 || coord.generation() != generation {
-                return;
-            }
-            let slot = if dirty_flag.replace(false) {
-                pending.set(false);
-                refresh.clone()
-            } else if pending.replace(false) {
-                render.clone()
-            } else {
-                return;
-            };
-            let current = coord.clone();
-            // Do not rebuild the list in GTK's closed or unmap dispatch.
-            glib::idle_add_local_once(move || {
-                if current.generation() == generation
-                    && let Some(callback) = slot.upgrade().and_then(|s| s.borrow().clone())
-                {
-                    callback();
-                }
-            });
-        })
-    };
-    {
-        let release = Rc::clone(&release);
-        let anchor = menu_btn.downgrade();
-        popover.connect_closed(move |pop| {
-            release();
-            if let Some(button) = anchor.upgrade()
-                && button.popover().as_ref() == Some(pop)
-            {
-                button.set_popover(None::<&gtk4::Popover>);
-            }
-        });
-    }
-    {
-        let release = Rc::clone(&release);
-        popover.connect_unmap(move |_| release());
-    }
-    popover.connect_destroy(move |_| release());
+    super::menu::attach(
+        menu_btn,
+        &popover,
+        coord,
+        active_popovers,
+        pending_render,
+        render_slot,
+        Some((dirty_flag, refresh_slot.clone())),
+    );
 }

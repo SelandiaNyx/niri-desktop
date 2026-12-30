@@ -127,6 +127,7 @@ fn ephemeral_backend_shutdown_unwinds_and_acknowledges_cleanly() {
         let worker = tokio::spawn(run_backend_worker(
             true,
             UserDesktopState::default(),
+            niridesk_sys::RailLayoutConfig::default(),
             brightness,
             cmd_rx,
             notif_rx,

@@ -7,6 +7,9 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ### Display configuration
 
+- Place the rail on a selected display, all displays or the focused display. An unavailable display keeps its saved preference. Studio reports fallback and unconfirmed changes.
+- Undo a rail module edit without changing placement or unrelated custom fields. Set an independent interval for each status item and choose between user and system services.
+
 - Keep manual render settings and edits made during installation. Check the render file, local overrides and optional display rules together before applying changes.
 - Migrate only recognized legacy render blocks at session startup. Keep recoverable originals and leave other desktop settings alone if a conflict blocks the update.
 

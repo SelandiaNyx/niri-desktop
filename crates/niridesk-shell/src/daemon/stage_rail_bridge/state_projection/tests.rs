@@ -358,7 +358,7 @@ fn rail_state_enforces_slice_bounds_sanitization_and_workspace_fallback() {
             text: format!("Cap\n{i}\u{202E} extra text"),
             active: true,
             warn: false,
-            tooltip: String::new(),
+            detail: niridesk_sys::RailProbeDetail::File(None),
         })
         .collect();
 

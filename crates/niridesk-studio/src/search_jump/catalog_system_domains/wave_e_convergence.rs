@@ -68,6 +68,15 @@ pub(super) const CARDS: &[StaticCardSpec] = &[
     },
     StaticCardSpec {
         tab: StudioTab::Appearance,
+        card_id: "appearance-rail-placement",
+        zh: "侧栏显示位置",
+        en: "Rail placement",
+        sub_zh: "固定到指定屏幕、跟随焦点或显示在所有屏幕",
+        sub_en: "Pin the rail to a display, follow focus or show it on all displays",
+        kw: "rail placement monitor screen display pin follow focus all monitors 侧栏显示位置 固定屏幕 多屏显示 跟随焦点",
+    },
+    StaticCardSpec {
+        tab: StudioTab::Appearance,
         card_id: "appearance-rail-modules",
         zh: "空间侧栏模块编排与声明式胶囊",
         en: "Spatial Rail Modules & Status Capsules",

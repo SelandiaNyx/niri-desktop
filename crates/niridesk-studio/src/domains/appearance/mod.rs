@@ -22,6 +22,7 @@ pub mod fonts_sync;
 pub mod identity_account;
 pub mod preview_stage;
 pub mod rail_modules_ui;
+mod rail_placement;
 pub mod shell_layout;
 pub mod stage_policy;
 pub mod terminal_studio;

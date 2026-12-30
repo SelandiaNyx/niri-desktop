@@ -72,6 +72,7 @@ pub(super) fn dispatch_ipc_request(
 ) -> Result<(), String> {
     match req {
         StageRequest::Ping => session_control::handle_ping(ctx, client_id),
+        StageRequest::InspectRailPlacement => session_control::handle_placement(ctx, client_id),
         StageRequest::Subscribe => session_control::handle_subscribe(ctx, client_id),
         StageRequest::LoadWallpaper { path, display } => {
             wallpaper_theme::handle_load_wallpaper(ctx, client_id, path, display)?;

@@ -32,7 +32,7 @@ pub use overlays::{
     DEFAULT_STAGE_OSD_TIMEOUT_MS, MAX_STAGE_OSD_TIMEOUT_MS, MIN_STAGE_OSD_TIMEOUT_MS,
     StageOsdState, StageOsdTone, StageOutputInfo, StageRailOutputPolicy, StageTooltipState,
 };
-pub use protocol::{StageEvent, StageRequest, StageResponse};
+pub use protocol::{StageEvent, StageRailPresentation, StageRequest, StageResponse};
 pub use rail::{
     CANONICAL_STAGE_END_CONTROLS, MAX_STAGE_END_CONTROL_SLOTS, MAX_STAGE_RAIL_APPS,
     MAX_STAGE_RAIL_CAPSULES, MAX_STAGE_RAIL_TRAY_ITEMS, MAX_STAGE_RAIL_UI_ICONS,
@@ -40,7 +40,7 @@ pub use rail::{
     StageRailTrayItem, StageRailUiIcon, StageRailWorkspace,
 };
 pub use types::{
-    DEFAULT_STAGE_BG_COLOR, MAX_STAGE_ICON_PIXELS,
-    MAX_STAGE_IPC_LINE_BYTES, MAX_STAGE_TRAY_ICON_PX, StageDisplayPrefs, StageRole,
-    StageWallpaperFitMode, decode_rgba_base64, encode_rgba_base64,
+    DEFAULT_STAGE_BG_COLOR, MAX_STAGE_ICON_PIXELS, MAX_STAGE_IPC_LINE_BYTES,
+    MAX_STAGE_TRAY_ICON_PX, StageDisplayPrefs, StageRole, StageWallpaperFitMode,
+    decode_rgba_base64, encode_rgba_base64,
 };

@@ -13,6 +13,7 @@ if [[ $0 != /studio-test ]]; then
     case "$1" in
         gallery) suite=tools/check-studio-gallery.sh ;;
         cleanup) suite=tools/check-studio-cleanup.sh ;;
+        rail) suite=tools/check-studio-rail.sh ;;
         *) exit 1 ;;
     esac
     for command in bwrap dbus-run-session gtk4-broadwayd timeout; do

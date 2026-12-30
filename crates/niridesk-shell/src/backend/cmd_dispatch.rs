@@ -123,8 +123,9 @@ pub(super) async fn dispatch_backend_command(
             }
         }
         BackendCommand::ReloadPerformancePolicy => rt.telemetry.reload_performance_policy(),
-        BackendCommand::ReloadRailLayout(cfg) => {
+        BackendCommand::ReloadRailLayout(generation, cfg) => {
             spawn_or_stop_rail_capsule_worker(
+                generation,
                 &cfg,
                 rt.ephemeral,
                 &rt.ui_tx,
@@ -167,6 +168,12 @@ pub(super) async fn dispatch_backend_command(
             rt.wallpaper.sync_stage_window_adjacent(adjacent).await;
         }
         BackendCommand::StageSyncTheme(req) => rt.wallpaper.sync_stage_theme(&req).await,
+        BackendCommand::StageOutputs { focused, activated } => {
+            rt.placement.follow(&rt.wallpaper, focused, activated).await;
+        }
+        BackendCommand::RailPlacement { revision, apply, reply } => {
+            rt.placement.review(&rt.wallpaper, revision, apply, reply).await;
+        }
         BackendCommand::StageRequest(req) => rt.wallpaper.send_stage_request(&req).await,
         BackendCommand::StageSyncRailState(state) => {
             rt.wallpaper.sync_stage_rail_state(&state).await

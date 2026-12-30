@@ -21,8 +21,8 @@ pub(crate) struct Projection {
 
 fn managed(file: File) -> &'static [&'static str] {
     match file {
-        // Location and schedule are never implicitly included in a factory reset.
-        File::DayNight => &[],
+        // Schedule, rail modules and physical output choices are independent of style presets.
+        File::DayNight | File::RailPlacement | File::RailLayout => &[],
         File::Appearance => appearance::EDITABLE,
         File::Performance => &["mode", "work_mode", "auto_dynamic"],
         File::NightLight => &["enabled", "kelvin"],
@@ -46,7 +46,9 @@ fn displayable(value: &Value) -> bool {
 pub(crate) fn reset(file: File, current: &str) -> io::Result<Projection> {
     fields::validate(file, current)?;
     let defaults = match file {
-        File::DayNight => return Err(ErrorKind::InvalidInput.into()),
+        File::DayNight | File::RailPlacement | File::RailLayout => {
+            return Err(ErrorKind::InvalidInput.into());
+        }
         File::Appearance => serde_json::to_value(AppearanceConfigFile::default())?,
         File::Performance => serde_json::to_value(MigratedPerformanceState::default())?,
         File::Power => serde_json::to_value(MigratedPowerState::default())?,

@@ -107,7 +107,7 @@ pub fn run_render_showcase(out_dir: &Path) -> Result<Vec<std::path::PathBuf>, St
 
     let (ui_tx, _ui_rx) = mpsc::unbounded_channel::<UiEvent>();
     let (event_tx, _) = broadcast::channel::<DaemonEvent>(64);
-    let backend = spawn_backend_hub(rt.handle(), true, user_state, ui_tx.clone());
+    let backend = spawn_backend_hub(rt.handle(), true, user_state, model.rail_layout.clone(), ui_tx.clone());
     let backend_for_shutdown = backend.clone();
 
     let app = gtk4::Application::builder()

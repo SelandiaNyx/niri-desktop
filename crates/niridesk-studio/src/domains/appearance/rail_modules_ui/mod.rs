@@ -11,6 +11,7 @@
 //!   - All file I/O and IPC execute asynchronously off the GTK main thread via `spawn_scoped`.
 //!   - All user-defined capsule labels/targets are sanitized and carry `.nd-user-content`.
 
+mod capsule_options;
 mod card_build;
 mod helpers;
 mod lists_refresh;

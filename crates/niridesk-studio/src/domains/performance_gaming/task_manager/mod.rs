@@ -15,6 +15,7 @@ use crate::runtime::StudioRuntime;
 pub(super) mod action;
 mod arguments;
 mod card_shell;
+pub(super) mod menu;
 pub(super) mod paging;
 mod popover_actions;
 mod popover_controls;

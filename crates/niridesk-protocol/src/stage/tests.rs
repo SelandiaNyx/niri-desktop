@@ -169,6 +169,7 @@ fn roundtrips_every_request_response_and_event_variant() {
         },
         StageRequest::Subscribe,
         StageRequest::Shutdown,
+        StageRequest::InspectRailPlacement,
     ];
     for req in requests {
         let line = serde_json::to_string(&req).expect("serialize StageRequest");
@@ -234,6 +235,13 @@ fn roundtrips_every_request_response_and_event_variant() {
         },
         StageResponse::Ok { message: None },
         StageResponse::Subscribed,
+        StageResponse::RailPlacement {
+            pid: 10,
+            policy: StageRailOutputPolicy::Primary,
+            primary_output: Some("OUT-C".into()),
+            focused_output: None,
+            presentation: super::StageRailPresentation::Fallback,
+        },
         StageResponse::Error {
             message: "invalid format".to_string(),
         },

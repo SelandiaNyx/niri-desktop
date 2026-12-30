@@ -49,6 +49,22 @@ pub fn format_response_human(resp: &DaemonResponse, locale: UiLocale, rtt: Durat
             )
             .to_string()
         }
+        DaemonResponse::RailLayoutLoaded { .. } => niridesk_design::tr(
+            locale,"桌面已载入侧栏布局。","The desktop has loaded the rail layout.",
+        ).to_owned(),
+        DaemonResponse::RailPlacement(status) => {
+            use niridesk_ipc::protocol::RailPlacementStatus::*;
+            use niridesk_design::tr;
+            match status {
+                Applied => tr(locale, "侧栏已应用到所选屏幕。", "The rail is on the selected displays."),
+                Fallback => tr(locale, "目标屏幕不可用，侧栏暂时显示在其他屏幕上。", "The chosen display is unavailable. The rail is on another display for now."),
+                Hidden => tr(locale, "侧栏已隐藏。", "The rail is hidden."),
+                Inactive => tr(locale, "当前会话未启用多屏侧栏。", "Multi-display rail placement is inactive in this session."),
+                NotLoaded => tr(locale, "侧栏尚未采用保存的设置。", "The saved rail settings are not active yet."),
+                Changed => tr(locale, "侧栏设置已更改，请刷新。", "Rail settings changed. Refresh to review them."),
+                Unconfirmed => tr(locale, "暂时无法确认侧栏的位置。", "Could not confirm the rail position."),
+            }.to_owned()
+        }
         DaemonResponse::SceneReview(_) => niridesk_design::tr(
             locale,
             "请在控制中心查看场景详情。",

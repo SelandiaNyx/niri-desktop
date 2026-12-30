@@ -90,7 +90,16 @@ pub enum BackendCommand {
     ReloadNiriConfig,
     ReloadPowerTimers,
     ReloadPerformancePolicy,
-    ReloadRailLayout(Box<niridesk_sys::RailLayoutConfig>),
+    StageOutputs {
+        focused: Option<String>,
+        activated: bool,
+    },
+    RailPlacement {
+        revision: [u8; 32],
+        apply: bool,
+        reply: tokio::sync::oneshot::Sender<niridesk_ipc::DaemonResponse>,
+    },
+    ReloadRailLayout(u64, Box<niridesk_sys::RailLayoutConfig>),
     RefreshDesktopApps,
     OpenStudio(Option<StudioTab>),
     OpenStudioCard {

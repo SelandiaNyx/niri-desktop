@@ -28,6 +28,7 @@ mod cmd_dispatch;
 mod dbus_bridge;
 mod launchers;
 mod rail_capsule;
+mod rail_placement;
 mod telemetry_workers;
 mod wallpaper;
 mod worker;
@@ -70,6 +71,7 @@ pub fn spawn_backend_hub(
     rt_handle: &tokio::runtime::Handle,
     ephemeral: bool,
     user_state: UserDesktopState,
+    initial_rail_cfg: niridesk_sys::RailLayoutConfig,
     ui_tx: mpsc::UnboundedSender<UiEvent>,
 ) -> BackendHandle {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<BackendCommand>();
@@ -82,6 +84,7 @@ pub fn spawn_backend_hub(
         run_backend_worker(
             ephemeral,
             user_state,
+            initial_rail_cfg,
             brightness_for_worker,
             cmd_rx,
             notif_sig_rx,

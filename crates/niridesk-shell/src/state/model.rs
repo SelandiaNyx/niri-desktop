@@ -64,6 +64,9 @@ pub struct ShellModel {
     pub ai_workspace: AiWorkspaceConfig,
     pub notif_rules: NotificationRuleEngine,
     pub rail_layout: niridesk_sys::RailLayoutConfig,
+    // A failed or superseded load must not silence the existing probes.
+    pub rail_layout_requested: u64,
+    pub rail_layout_applied: u64,
     pub evaluated_rail_capsules: Vec<niridesk_sys::EvaluatedRailCapsule>,
     pub recording_elapsed_ms: u64,
     pub next_notif_external_id: u32,
@@ -229,6 +232,8 @@ impl ShellModel {
             ai_workspace,
             notif_rules,
             rail_layout,
+            rail_layout_requested: 0,
+            rail_layout_applied: 0,
             evaluated_rail_capsules: Vec::new(),
             recording_elapsed_ms: 0,
             next_notif_external_id: 1,

@@ -3,7 +3,7 @@
 //! Pauses live 2s auto-refresh via `active_popovers` while open and unparents cleanly on close.
 //! Does NOT own group filtering/sorting ([`super::tree_render`]) or row headers ([`super::group_row`]).
 
-use std::{cell::Cell, rc::Rc};
+use std::rc::Rc;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
@@ -13,7 +13,7 @@ use niridesk_sys::{ProcessGroup, UserSignal};
 use super::actions::{GroupActions, Operation};
 use super::formatters::{format_group_mem_tooltip, group_name};
 use crate::domains::performance_gaming::task_manager::{
-    ProcessRowContext, build_process_affinity_presets,
+    ProcessRowContext, build_process_affinity_presets, menu,
 };
 use crate::domains::{
     app_icon_widget, configure_ellipsize, make_pill_button, sanitize::sanitize_single_line,
@@ -69,68 +69,15 @@ pub(super) fn attach_group_menu(
             return;
         }
         let popover = build_group_manage_popover(&menu);
-        let active_popovers = &active_popovers;
-        let pending_render = &pending_render;
-        let counted_open = Rc::new(Cell::new(false));
-        {
-            let pop_cnt = Rc::clone(active_popovers);
-            let counted = Rc::clone(&counted_open);
-            popover.connect_map(move |_| {
-                if !counted.replace(true) {
-                    pop_cnt.set(pop_cnt.get().saturating_add(1));
-                }
-            });
-        }
-        let release_and_flush: Rc<dyn Fn()> = {
-            let pop_cnt = Rc::clone(active_popovers);
-            let pend = Rc::clone(pending_render);
-            let ren_slot = render_slot.clone();
-            let coord = coord.clone();
-            let counted = Rc::clone(&counted_open);
-            Rc::new(move || {
-                if counted.replace(false) {
-                    pop_cnt.set(pop_cnt.get().saturating_sub(1));
-                    if pop_cnt.get() == 0 && pend.replace(false) {
-                        let ren_idle = ren_slot.clone();
-                        let coord = coord.clone();
-                        // Weak-slot only: `connect_closed` immediately unparents this popover via
-                        // `set_popover(None)`, so cancelling in `connect_destroy` would drop the refresh.
-                        glib::idle_add_local_once(move || {
-                            if coord.generation() == generation
-                                && let Some(f) =
-                                    ren_idle.upgrade().and_then(|rc| rc.borrow().clone())
-                            {
-                                f();
-                            }
-                        });
-                    }
-                }
-            })
-        };
-        // GtkMenuButton adds its own closed handler during set_popover.
-        // Attach ours afterwards. Detaching the popover first would also
-        // disconnect GTK's reset, leaving an active button with no menu.
-        anchor.set_popover(Some(&popover));
-        {
-            let rel = Rc::clone(&release_and_flush);
-            let anchor_w = anchor.downgrade();
-            popover.connect_closed(move |pop| {
-                rel();
-                if let Some(mb) = anchor_w.upgrade()
-                    && mb.popover().as_ref() == Some(pop)
-                {
-                    mb.set_popover(None::<&gtk4::Popover>);
-                }
-            });
-        }
-        {
-            let rel = Rc::clone(&release_and_flush);
-            popover.connect_unmap(move |_| rel());
-        }
-        {
-            let rel = release_and_flush;
-            popover.connect_destroy(move |_| rel());
-        }
+        menu::attach(
+            anchor,
+            &popover,
+            &coord,
+            &active_popovers,
+            &pending_render,
+            &render_slot,
+            None,
+        );
     });
 }
 

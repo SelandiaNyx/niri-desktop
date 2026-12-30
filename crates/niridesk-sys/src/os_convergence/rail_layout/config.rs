@@ -1,11 +1,10 @@
-//! Schema, validators, atomic backup-before-write persistence, and baseline restore for
+//! Schema, validators and passive startup defaults for
 //! `$XDG_STATE_HOME/niridesk/rail-layout.json`.
 //!
 //! - **Does NOT own**: Clock formatting (`clock_format.rs`) or live probe execution (`probes.rs`).
 //! - **Safety invariants**: Deduplicates `end_controls_order`, clamps poll intervals (`5..=300s`),
-//!   bounds custom capsules to `MAX_DECLARATIVE_CAPSULES` (`4`), and backs up before overwriting.
+//!   bounds custom capsules to `MAX_DECLARATIVE_CAPSULES` (`4`), and delegates writes to RailLayoutDocument.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use niridesk_ipc::UiLocale;
@@ -13,9 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::state_root_dir;
 use crate::fs_safe;
-use crate::system_ops::{SystemOpsError, default_true_val};
-
-use super::super::{backup_existing_file, backups_root};
+use crate::system_ops::default_true_val;
 
 /// Maximum number of declarative custom status capsules allowed on Spatial Rail.
 pub const MAX_DECLARATIVE_CAPSULES: usize = 4;
@@ -28,8 +25,6 @@ pub const MAX_CAPSULE_INTERVAL_SECS: u16 = 300;
 
 /// Hard stdout/file byte read limit per declarative probe.
 pub const MAX_CAPSULE_PROBE_BYTES: usize = 128;
-
-const BACKUP_SPEC_ID: &str = "rail-layout";
 
 fn default_capsule_interval_secs() -> u16 {
     15
@@ -340,62 +335,17 @@ impl RailLayoutConfig {
     pub fn load_from(path: &Path) -> Self {
         fs_safe::read_bytes_bounded_strict(path, 128 * 1024, true)
             .ok()
-            .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
-            .map(|cfg| cfg.sanitized())
+            .and_then(|bytes| {
+                let raw = std::str::from_utf8(&bytes).ok()?;
+                crate::preference_document::fields::validate(
+                    crate::preference_document::File::RailLayout,
+                    raw,
+                )
+                .ok()?;
+                serde_json::from_str::<Self>(raw).ok()
+            })
             .unwrap_or_default()
     }
-
-    /// Snapshot any existing file into config backups, then atomically persist sanitized JSON.
-    pub fn save_to(&self, path: &Path) -> Result<Self, SystemOpsError> {
-        let clean = self.sanitized();
-        backup_existing_file(BACKUP_SPEC_ID, path);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut bytes = serde_json::to_vec_pretty(&clean)?;
-        bytes.push(b'\n');
-        fs_safe::atomic_write_bytes_strict(path, &bytes, 0o644, true)?;
-        Ok(clean)
-    }
-}
-
-/// Restore the newest backup snapshot for `rail-layout.json`, or save defaults if none exists.
-/// Returns `(restored_config, restored_from_backup)`.
-pub fn restore_rail_layout_baseline(path: &Path) -> Result<(RailLayoutConfig, bool), SystemOpsError> {
-    let maybe_backup = backups_root().ok().and_then(|root| {
-        let entries = fs::read_dir(&root).ok()?;
-        let mut matches: Vec<PathBuf> = entries
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| {
-                p.symlink_metadata().is_ok_and(|m| m.is_file())
-                    && p.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.starts_with(BACKUP_SPEC_ID))
-            })
-            .collect();
-        matches.sort();
-        matches.pop()
-    });
-
-    let (cfg, from_backup) = match maybe_backup {
-        Some(bak_path) => match fs_safe::read_bytes_bounded_strict(&bak_path, 128 * 1024, true)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<RailLayoutConfig>(&b).ok())
-        {
-            Some(parsed) => (parsed.sanitized(), true),
-            None => (RailLayoutConfig::default(), false),
-        },
-        None => (RailLayoutConfig::default(), false),
-    };
-
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut bytes = serde_json::to_vec_pretty(&cfg)?;
-    bytes.push(b'\n');
-    fs_safe::atomic_write_bytes_strict(path, &bytes, 0o644, true)?;
-    Ok((cfg, from_backup))
 }
 
 /// Validate capsule ID (`1..=24` ASCII `[a-z0-9_-]`).

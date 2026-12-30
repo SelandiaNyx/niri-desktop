@@ -79,28 +79,34 @@ pub(super) fn build_refresh_ui(
                 {
                     let st_m = Rc::clone(&state);
                     let p_m = Rc::clone(&persist_cfg);
-                    up_btn.connect_clicked(move |_| {
-                        if ro {
+                    up_btn.connect_clicked(move |button| {
+                        if ro || !button.is_mapped() || !button.is_sensitive() {
                             return;
                         }
                         let mut next = st_m.borrow().clone();
                         if idx > 0 && idx < next.end_controls_order.len() {
                             next.end_controls_order.swap(idx, idx - 1);
-                            p_m(next, tr(loc, "已调整控制区顺序。", "Updated controls order."));
+                            p_m(
+                                next,
+                                tr(loc, "已调整控制区顺序。", "Updated controls order."),
+                            );
                         }
                     });
                 }
                 {
                     let st_m = Rc::clone(&state);
                     let p_m = Rc::clone(&persist_cfg);
-                    dn_btn.connect_clicked(move |_| {
-                        if ro {
+                    dn_btn.connect_clicked(move |button| {
+                        if ro || !button.is_mapped() || !button.is_sensitive() {
                             return;
                         }
                         let mut next = st_m.borrow().clone();
                         if idx + 1 < next.end_controls_order.len() {
                             next.end_controls_order.swap(idx, idx + 1);
-                            p_m(next, tr(loc, "已调整控制区顺序。", "Updated controls order."));
+                            p_m(
+                                next,
+                                tr(loc, "已调整控制区顺序。", "Updated controls order."),
+                            );
                         }
                     });
                 }
@@ -148,8 +154,8 @@ pub(super) fn build_refresh_ui(
                         let st_m = Rc::clone(&state);
                         let p_m = Rc::clone(&persist_cfg);
                         let id_c = cap_id.clone();
-                        sw.connect_state_set(move |_, active| {
-                            if ro {
+                        sw.connect_state_set(move |button, active| {
+                            if ro || !button.is_mapped() || !button.is_sensitive() {
                                 return glib::Propagation::Proceed;
                             }
                             let mut next = st_m.borrow().clone();
@@ -167,8 +173,8 @@ pub(super) fn build_refresh_ui(
                     {
                         let st_m = Rc::clone(&state);
                         let p_m = Rc::clone(&persist_cfg);
-                        del_btn.connect_clicked(move |_| {
-                            if ro {
+                        del_btn.connect_clicked(move |button| {
+                            if ro || !button.is_mapped() || !button.is_sensitive() {
                                 return;
                             }
                             let mut next = st_m.borrow().clone();
@@ -176,6 +182,14 @@ pub(super) fn build_refresh_ui(
                             p_m(next, tr(loc, "已移除状态胶囊。", "Removed status capsule."));
                         });
                     }
+                    super::capsule_options::append(
+                        &lr.trailing,
+                        cap,
+                        &state,
+                        &persist_cfg,
+                        ro,
+                        loc,
+                    );
                     lr.trailing.append(&sw);
                     lr.trailing.append(&del_btn);
                     list.append(&lr.root);

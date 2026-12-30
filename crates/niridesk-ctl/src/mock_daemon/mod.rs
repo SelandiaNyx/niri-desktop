@@ -10,6 +10,7 @@
 
 mod dbus_mocks;
 mod request_handler;
+mod probes;
 mod state;
 
 pub use self::dbus_mocks::MockShellHarness;

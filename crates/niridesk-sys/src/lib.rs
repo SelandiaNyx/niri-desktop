@@ -65,7 +65,7 @@ pub mod lunar_calendar;
 mod preference_document;
 pub use preference_document::{
     AppearanceDocument, DayNightDocument, DayNightMode, DayNightSettings, NightLightDocument,
-    PowerTimer, PowerTimersDocument,
+    PowerTimer, PowerTimersDocument, RailLayoutDocument, RailPlacement, RailPlacementDocument,
 };
 mod managed_file;
 pub mod net_advanced;

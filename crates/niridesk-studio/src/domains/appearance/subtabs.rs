@@ -162,6 +162,9 @@ pub(super) fn populate_layout_subtab(
         &layout_card,
     );
 
+    let placement = super::rail_placement::build(runtime, coord, loc);
+    attach_card(coord, target, "appearance-rail-placement", &placement, &placement);
+
     let rail_modules_card = rail_modules_ui::build_rail_modules_card(runtime, coord, loc);
     attach_card(
         coord,

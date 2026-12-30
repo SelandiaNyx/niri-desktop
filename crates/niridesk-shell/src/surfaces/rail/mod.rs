@@ -14,6 +14,7 @@
 //! integrate cleanly while unlocking true multi-island wallpaper visibility.
 
 pub(crate) mod bundled_icons;
+mod capsule_tooltip;
 mod cast_menu;
 mod island_lifecycle;
 mod islands;

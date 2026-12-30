@@ -85,6 +85,20 @@ impl MockStageServer {
                                 let (wallpaper_visible, active_wallpaper) =
                                     backdrop.lock().unwrap().update(&req, &mut ping_seen);
                                 let resp = match req {
+                                    StageRequest::InspectRailPlacement => {
+                                        let calls = rec.lock().unwrap();
+                                        let latest = calls.iter().rev().find_map(|call| match call {
+                                            StageRequest::SetOutputPolicy { policy, primary_output, focused_output } =>
+                                                Some((*policy, primary_output.clone(), focused_output.clone())),
+                                            _ => None,
+                                        });
+                                        let (policy, primary_output, focused_output) = latest.unwrap_or_default();
+                                        StageResponse::RailPlacement {
+                                            pid: std::process::id(),
+                                            policy, primary_output, focused_output,
+                                            presentation: niridesk_ipc::stage::StageRailPresentation::Submitted,
+                                        }
+                                    }
                                     StageRequest::Ping => StageResponse::Pong {
                                         pid: std::process::id(),
                                         role,
@@ -455,6 +469,14 @@ fn stage_full_role_keeps_rail_alive_across_clear_wallpaper_and_routes_rail_event
         })
         .await
         .unwrap();
+
+        // A read must detect the old policy without mutating it. Confirm a
+        // distinct policy only over the same authenticated peer.
+        use niridesk_ipc::protocol::RailPlacementStatus;
+        let probe = ctrl.rail_placement_probe(&crate::RailPlacement::All, None).unwrap();
+        assert_eq!(probe.inspect(false).await, RailPlacementStatus::NotLoaded);
+        assert!(probe.submit().await);
+        assert_eq!(probe.inspect(true).await, RailPlacementStatus::Applied);
 
         // Broadcast RailAction + NeedTrayIcon from mock Stage -> verify wakeup and drain.
         let _ = srv.events_tx.send(StageEvent::RailAction {

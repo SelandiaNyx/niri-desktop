@@ -245,8 +245,7 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
         | UiEvent::StageTooltipPush(_)
         | UiEvent::SetStageUiResidencePolicy(_)
         | UiEvent::ReloadNotificationRules
-        | UiEvent::ReloadRailLayout
-        | UiEvent::RailCapsulesEvaluated(_)
+        | UiEvent::RailCapsulesEvaluated(..)
         | UiEvent::NiriConfigReloadFailed(_)) => {
             backend_updates::handle_backend_update_event(rc_coord, ev);
         }

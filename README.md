@@ -11,6 +11,8 @@
 ## 1. 核心架构特性
 
 ### 1.1 自适应空间布局、通用硬件探测与 `Spatial Rail`
+
+在 Studio 搜索“侧栏显示位置”，可以让侧栏跟随焦点、显示在所有屏幕，或固定在一个接口。目标屏幕断开时先借用其他屏幕，接回后自动归位。搜索“侧栏模块”可调整顺序、检查间隔和服务状态。两个面板分别支持撤销。
 - **硬件零写死与通用缩放网格（Rule 1）**：全面兼容 Intel（`xe` / `i915`）、AMD（`amdgpu`）、NVIDIA（`nvidia` / `nouveau`）单显/双显/混合显卡，兼容 Intel 混合大小核与 AMD/Intel 同构多核（含/不含 SMT/超线程），并自动适配任意分辨率、刷新率与 DPI 缩放（`1.0×` / `1.25×` / `1.5×` / `2.0×`，其中 `3840×2160 @ 1.25×` 为高刷 4K 校准参考基线）。
 - **Spatial Glass v2 光学多段悬浮岛与四向即时重排 (`Left` / `Right` / `Top` / `Bottom`)**：正式会话中默认由零 GTK 的 **`niridesk-stage --role full`** 在单一紧贴边栏表面（`niridesk-stage-rail`）上统一渲染 **5 岛悬浮架构 (`RailStyle::FloatingIslands`)** 与经典连续通栏 (`UnifiedSpine`)，内置 `dlopen` Pango/Cairo 文字图集、强制 `adaptive_fade` Squircle Snell 折射、Hash 增量 HiDPI SNI 托盘图标槽位与严格事件驱动 **Idle 0 FPS**；接管后 `niridesk-shell` 自动挂起并 `unrealize` 其 5 座 GTK4 悬浮岛（`niridesk-shell` 常驻 DMA-BUF 降至 `0`），而在 Stage 异常退出、`--ephemeral` 或设置 `NIRIDESK_DISABLE_STAGE_RAIL=1` 时无缝自动回退至 GTK4 5 岛（`niridesk-rail{,-apps,-center,-telemetry,-end}`）。支持通过 **`niridesk-ctl rail-style <floating_islands|unified_spine> [--telemetry|--no-telemetry]`** 或 Studio 外观页热切换形态，并通过 `niridesk-ctl dock-edge <left|right|top|bottom>` 实时重排四向停靠。
 - **二维空间工作区、滚轮直控、运行中应用栏与原生 SNI 系统托盘**：`Spatial Rail` 集成 Niri 工作区与横向滚动列指示点 (`WorkspaceColumnPips`)、**工作区滚轮步进 (`110ms` 节流) 与音量按钮受限滚轮步进 (`[0..=100]` / `[0..=150]`)**、Cairo 微仪表负荷条（`telemetry/` `3×22` 竖条 / `24×2` 横条）、GTK4 回退层的显示器变更重绑（注：`niridesk-stage` 已内置 Per-Output 多显示器 `OutputManager` 与 `Primary|Focused|All` 策略，物理异构双屏仍待硬件实测）、实时运行窗口图标栏、原生 Freedesktop/KDE `StatusNotifierWatcher` + `com.canonical.dbusmenu` 系统托盘以及硬件录屏状态胶囊。按 `Super+J` 可一键切换沉浸自动隐藏。

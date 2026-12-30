@@ -172,7 +172,7 @@ pub fn run_shell_daemon(args: ShellCliArgs) -> Result<(), String> {
         });
     }
 
-    let backend = spawn_backend_hub(rt.handle(), args.ephemeral, user_state, ui_tx.clone());
+    let backend = spawn_backend_hub(rt.handle(), args.ephemeral, user_state, initial_model.rail_layout.clone(), ui_tx.clone());
     let backend_for_shutdown = backend.clone();
 
     let flags = if args.custom_socket || args.ephemeral {

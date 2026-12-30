@@ -353,8 +353,9 @@ impl StageSession {
             .send_request(req)
             .await?
         {
-            StageResponse::Ok { .. } | StageResponse::Pong { .. } | StageResponse::Subscribed => {
-                Ok(())
+            StageResponse::Ok { .. } => Ok(()),
+            StageResponse::Pong { .. } | StageResponse::Subscribed | StageResponse::RailPlacement { .. } => {
+                Err(WallpaperError::RendererRejected)
             }
             StageResponse::Error { message } => Err(WallpaperError::Io(io::Error::other(message))),
         }

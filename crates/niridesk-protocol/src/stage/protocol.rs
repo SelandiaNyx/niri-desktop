@@ -99,6 +99,20 @@ pub enum StageRequest {
     },
     Subscribe,
     Shutdown,
+    /// Read the policy actually held by this Stage and its submitted rail
+    /// surfaces. This is separate from SetOutputPolicy's acceptance reply.
+    InspectRailPlacement,
+}
+
+/// Evidence for the current set of rail surfaces. Submitted means EGL swap
+/// succeeded for every target, not that a physical panel has scanned it out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageRailPresentation {
+    Pending,
+    Hidden,
+    Submitted,
+    Fallback,
 }
 
 /// NDJSON synchronous response emitted by `niridesk-stage` for each [`StageRequest`].
@@ -140,6 +154,13 @@ pub enum StageResponse {
     Subscribed,
     Error {
         message: String,
+    },
+    RailPlacement {
+        pid: u32,
+        policy: StageRailOutputPolicy,
+        primary_output: Option<String>,
+        focused_output: Option<String>,
+        presentation: StageRailPresentation,
     },
 }
 

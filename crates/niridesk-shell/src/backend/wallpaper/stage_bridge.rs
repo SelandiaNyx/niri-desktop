@@ -103,6 +103,17 @@ impl WallpaperWorker {
         self.controller.set_stage_theme(req).await;
     }
 
+    pub(in crate::backend) fn rail_placement_probe(
+        &self,
+        placement: &niridesk_sys::RailPlacement,
+        focus: Option<&str>,
+    ) -> Option<niridesk_sys::wallpaper_engine::stage_client::RailPlacementProbe> {
+        if self.ephemeral {
+            return None;
+        }
+        self.controller.rail_placement_probe(placement, focus)
+    }
+
     pub(in crate::backend) async fn send_stage_request(
         &self,
         req: &niridesk_ipc::stage::StageRequest,

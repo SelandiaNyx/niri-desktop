@@ -22,6 +22,7 @@
 
 mod client;
 mod helpers;
+mod placement;
 mod session;
 mod session_spawn;
 #[cfg(test)]
@@ -36,6 +37,7 @@ pub use niridesk_ipc::stage::{
 };
 
 pub use self::client::{StageClient, StageSubscriber};
+pub use placement::RailPlacementProbe;
 pub(crate) use self::helpers::to_stage_display_prefs;
 pub use self::helpers::is_stage_supported_image;
 pub(crate) use self::session::StageSession;

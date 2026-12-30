@@ -40,6 +40,7 @@ pub(super) struct BackendRuntime {
     pub(super) audio_disp: AudioBrightnessState,
     pub(super) telemetry: TelemetryState,
     pub(super) wallpaper: WallpaperWorker,
+    pub(super) placement: super::rail_placement::Placement,
     pub(super) studio: StudioSupervisor,
     pub(super) screen_recorder: ScreenRecorderState,
     pub(super) rail_capsule_task: Option<JoinHandle<()>>,
@@ -64,6 +65,7 @@ fn bridges_allowed(
 pub(super) async fn run_backend_worker(
     ephemeral: bool,
     user_state: UserDesktopState,
+    initial_rail_cfg: niridesk_sys::RailLayoutConfig,
     brightness: BrightnessController,
     mut cmd_rx: mpsc::UnboundedReceiver<BackendCommand>,
     notif_sig_rx: mpsc::UnboundedReceiver<OutboundNotificationSignal>,
@@ -123,9 +125,8 @@ pub(super) async fn run_backend_worker(
     let screen_recorder = ScreenRecorderState::new(ephemeral, ui_tx.clone());
     let mut rail_capsule_task: Option<JoinHandle<()>> = None;
     if !ephemeral {
-        let initial_rail_cfg =
-            niridesk_sys::RailLayoutConfig::load_from(&niridesk_sys::default_rail_layout_path());
         spawn_or_stop_rail_capsule_worker(
+            0,
             &initial_rail_cfg,
             ephemeral,
             &ui_tx,
@@ -148,6 +149,7 @@ pub(super) async fn run_backend_worker(
         audio_disp,
         telemetry,
         wallpaper,
+        placement: super::rail_placement::Placement::load(ephemeral).await,
         studio,
         screen_recorder,
         rail_capsule_task,

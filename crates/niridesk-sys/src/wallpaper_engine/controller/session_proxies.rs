@@ -95,11 +95,24 @@ impl WallpaperBackendController {
         self.stage.drain_rail_events()
     }
 
+    /// Bind to the current full Stage only. A missing session never spawns
+    /// a renderer or promotes the wallpaper-only role.
+    pub fn rail_placement_probe(
+        &self,
+        placement: &crate::RailPlacement,
+        focused: Option<&str>,
+    ) -> Option<super::super::stage_client::RailPlacementProbe> {
+        self.stage.rail_placement_probe(placement, focused)
+    }
+
     pub async fn send_stage_request(&self, req: &StageRequest) -> Result<(), WallpaperError> {
         self.stage.send_stage_request(req).await
     }
 
-    pub async fn sync_stage_rail_state(&self, state: &StageRailState) -> Result<(), WallpaperError> {
+    pub async fn sync_stage_rail_state(
+        &self,
+        state: &StageRailState,
+    ) -> Result<(), WallpaperError> {
         self.stage.sync_rail_state(state).await
     }
 

@@ -2,7 +2,7 @@
 //!
 //! - **Owns**: Assembling the rail modules card layout, building the async persistence closure,
 //!   wiring clock/switch/capsule/restore controls, anchoring `refresh_owner` to
-//!   `card.connect_destroy`, and kicking off the initial off-thread config load.
+//!   `card.connect_destroy`, and connecting the mapped editor.
 //! - **Submodules**:
 //!   - `layout`: static GTK widget tree construction (`RailCardWidgets`).
 //!   - `actions`: async persistence, module switch wiring, defaults/restore, and initial load.
@@ -17,6 +17,7 @@
 mod actions;
 mod capsule_form;
 mod layout;
+mod session;
 
 #[cfg(test)]
 mod tests;
@@ -29,9 +30,7 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::os_convergence::{RailClockFormat, RailLayoutConfig};
 
-use self::actions::{
-    build_persist_cfg, spawn_initial_load, wire_defaults_and_restore, wire_module_switches,
-};
+use self::actions::{Editor, wire_module_switches};
 use self::capsule_form::wire_add_capsule_button;
 use self::layout::build_rail_card_layout;
 use super::helpers::WeakFnSlot;
@@ -45,21 +44,22 @@ pub(in crate::domains::appearance) fn build_rail_modules_card(
     coord: &DomainCoordinator,
     loc: UiLocale,
 ) -> gtk4::Box {
-    let ro = runtime.read_only_mode;
+    let ro = runtime.read_only_mode || runtime.gallery;
     let w = build_rail_card_layout(loc, ro);
 
     let state = Rc::new(RefCell::new(RailLayoutConfig::default()));
     let updating = Rc::new(Cell::new(false));
     let refresh_slot: WeakFnSlot = Rc::new(RefCell::new(None));
 
-    let persist_cfg = build_persist_cfg(
+    let editor = Editor::new(
         runtime,
         coord,
+        &w,
         Rc::clone(&state),
-        w.status_lbl.downgrade(),
         Rc::clone(&refresh_slot),
         loc,
     );
+    let persist_cfg = editor.persist();
 
     let clock_opts: Vec<(RailClockFormat, &str, Option<&str>)> = RailClockFormat::ALL
         .iter()
@@ -124,15 +124,9 @@ pub(in crate::domains::appearance) fn build_rail_modules_card(
     }
 
     wire_add_capsule_button(&w, &state, &persist_cfg, ro, loc);
-    wire_defaults_and_restore(&w, runtime, coord, &state, &persist_cfg, &refresh_ui, loc);
-    spawn_initial_load(
-        runtime,
-        coord,
-        &state,
-        &refresh_ui,
-        w.status_lbl.downgrade(),
-        loc,
-    );
+    // Populate passive controls without querying the session in gallery mode.
+    refresh_ui();
+    editor.bind(&w, ro);
 
     w.card
 }

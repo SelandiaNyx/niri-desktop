@@ -185,12 +185,8 @@ pub(in crate::domains::performance_gaming) fn bind_row(
                 button.set_sensitive(true);
             }
             active.set(active.get().saturating_sub(1));
-            if active.get() == 0
-                && coord.generation() == generation
-                && pending.replace(false)
-                && let Some(callback) = render.upgrade().and_then(|slot| slot.borrow().clone())
-            {
-                callback();
+            if coord.generation() == generation {
+                super::menu::flush(&active, &pending, &render);
             }
         }));
     });

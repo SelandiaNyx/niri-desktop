@@ -14,7 +14,7 @@
 //! - Theme, rail edge, output policy, and initial rail state are pushed before suspending GTK4
 //!   islands to prevent visual gaps during activation.
 
-use niridesk_ipc::stage::{StageRailOutputPolicy, StageRequest, encode_rgba_base64};
+use niridesk_ipc::stage::{StageRequest, encode_rgba_base64};
 use niridesk_ipc::{OsdPayload, UiLocale};
 
 use super::super::super::ShellCoordinator;
@@ -104,7 +104,7 @@ impl ShellCoordinator {
     }
 
     /// Sync current Niri primary/focused output hints to `niridesk-stage`'s `OutputManager`.
-    pub(crate) fn sync_stage_output_policy(&self) {
+    pub(crate) fn sync_stage_output_policy(&self, activated: bool) {
         if self.model.ephemeral || !self.stage_rail_active {
             return;
         }
@@ -113,17 +113,7 @@ impl ShellCoordinator {
             .niri
             .focused_workspace()
             .and_then(|w| w.output.clone());
-        self.backend
-            .send(BackendCommand::StageRequest(Box::new(
-                StageRequest::SetOutputPolicy {
-                    policy: StageRailOutputPolicy::Primary,
-                    // Niri's focused workspace is not a primary-output
-                    // declaration. The default uses Stage's stable registry
-                    // selection until an explicit connector is selected.
-                    primary_output: None,
-                    focused_output: focused,
-                },
-            )));
+        self.backend.send(BackendCommand::StageOutputs { focused, activated });
     }
 
     /// Push `StageRailState` to `niridesk-stage --role full` ONLY when active AND state actually
@@ -162,7 +152,7 @@ impl ShellCoordinator {
                     edge: self.model.snapshot.rail_edge.as_slug().to_string(),
                 },
             )));
-            self.sync_stage_output_policy();
+            self.sync_stage_output_policy(true);
             self.sync_stage_rail_if_changed();
             self.rail.set_stage_suspended(true);
             self.sync_compositor_blur_all();

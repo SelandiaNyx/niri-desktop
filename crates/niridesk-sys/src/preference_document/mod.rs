@@ -1,4 +1,4 @@
-//! Worker-only storage shared by the appearance, day/night, night light, idle timers and performance
+//! Worker-only storage shared by the appearance, day/night, night light, idle timers, rail and performance
 //! editors. Only known files under the trusted NiriDesk state root are accepted.
 //! Each file has independent history. Raw JSON stays private to typed editors.
 //! This layer never chooses live settings, sends IPC or touches hardware.
@@ -13,6 +13,10 @@ pub use schedule::{DayNightDocument, DayNightMode, DayNightSettings};
 pub(crate) mod defaults;
 mod power;
 pub use power::{PowerTimer, PowerTimersDocument};
+mod layout;
+pub use layout::RailLayoutDocument;
+mod rail;
+pub use rail::{RailPlacement, RailPlacementDocument};
 mod storage;
 pub(crate) use storage::writable_root;
 #[cfg(test)]
@@ -36,6 +40,8 @@ pub(crate) enum File {
     NightLight,
     Performance,
     Power,
+    RailPlacement,
+    RailLayout,
 }
 
 impl File {
@@ -46,6 +52,8 @@ impl File {
             Self::NightLight => "night-light.json",
             Self::Performance => "performance.json",
             Self::Power => "power.json",
+            Self::RailLayout => "rail-layout.json",
+            Self::RailPlacement => "rail-placement.json",
         }
     }
 }

@@ -13,13 +13,11 @@
 //!     allowlisted runtime/state/sysfs directories.
 //!   - `LocalTcpPort` connects strictly to loopback `127.0.0.1` with a `200ms` timeout.
 
+mod files;
 mod thermal;
 
-use std::fs::{self, OpenOptions};
-use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -42,7 +40,41 @@ pub struct EvaluatedRailCapsule {
     pub text: String,
     pub active: bool,
     pub warn: bool,
-    pub tooltip: String,
+    pub detail: RailProbeDetail,
+}
+
+/// Keep probe results independent of locale. A language switch can redraw
+/// existing readings without polling hardware or contacting systemd again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RailProbeDetail {
+    Port(u16),
+    Service {
+        unit: String,
+        user: bool,
+        state: RailUnitState,
+    },
+    Temperature {
+        source: String,
+        degrees: i16,
+        threshold: i16,
+    },
+    MissingSensor(String),
+    File(Option<String>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RailUnitState {
+    Active,
+    Inactive,
+    Failed,
+    Starting,
+    Stopping,
+    Reloading,
+    Unknown,
+    Invalid,
+    Skipped,
+    Timeout,
+    Unavailable,
 }
 
 fn default_allowed_file_roots() -> Vec<PathBuf> {
@@ -55,54 +87,6 @@ fn default_allowed_file_roots() -> Vec<PathBuf> {
     }
     roots.push(PathBuf::from("/sys/class/power_supply"));
     roots
-}
-
-fn resolve_safe_capsule_file(raw: &str, allowed_roots: &[PathBuf]) -> Option<PathBuf> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 256 || crate::passkey::has_control_or_bidi(trimmed) {
-        return None;
-    }
-    let path = Path::new(trimmed);
-    if !path.is_absolute()
-        || path
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-    {
-        return None;
-    }
-    let meta = fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return None;
-    }
-    let canon = fs::canonicalize(path).ok()?;
-    let in_allowed = allowed_roots.iter().any(|root| {
-        fs::canonicalize(root)
-            .ok()
-            .is_some_and(|canon_root| canon.starts_with(&canon_root))
-    });
-    in_allowed.then_some(canon)
-}
-
-fn read_bounded_text_file(path: &Path) -> Option<String> {
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
-    let mut buf = Vec::with_capacity(MAX_CAPSULE_PROBE_BYTES);
-    let _ = file
-        .by_ref()
-        .take(MAX_CAPSULE_PROBE_BYTES as u64)
-        .read_to_end(&mut buf)
-        .ok()?;
-    let text = String::from_utf8_lossy(&buf);
-    text.lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .map(str::to_string)
 }
 
 fn is_loopback_self_connect(local: SocketAddr, peer: SocketAddr) -> bool {
@@ -139,9 +123,9 @@ fn build_systemctl_probe_command(
     Ok(cmd)
 }
 
-fn probe_systemd_unit(unit: &str, user_bus: bool) -> (bool, String) {
+fn probe_systemd_unit(unit: &str, user_bus: bool) -> RailUnitState {
     if !is_valid_systemd_unit(unit) {
-        return (false, "invalid unit".to_string());
+        return RailUnitState::Invalid;
     }
     let xdg_runtime_dir = if user_bus {
         std::env::var("XDG_RUNTIME_DIR")
@@ -167,7 +151,7 @@ fn probe_systemd_unit(unit: &str, user_bus: bool) -> (bool, String) {
         xdg_runtime_dir.as_deref(),
         dbus_session_addr.as_deref(),
     ) else {
-        return (false, "systemctl unavailable".to_string());
+        return RailUnitState::Unavailable;
     };
 
     let out = match crate::polkit::run_command_output_bounded_sync(
@@ -178,18 +162,24 @@ fn probe_systemd_unit(unit: &str, user_bus: bool) -> (bool, String) {
     ) {
         Ok(out) => out,
         Err(crate::polkit::PkexecError::TimedOut { .. }) => {
-            return (false, "timeout".to_string());
+            return RailUnitState::Timeout;
         }
-        Err(_) => return (false, "systemctl unavailable".to_string()),
+        Err(_) => return RailUnitState::Unavailable,
     };
-    let status_txt = sanitize_single_line(&String::from_utf8_lossy(&out.stdout), 24);
-    let active = status_txt == "active";
-    let detail = if status_txt.is_empty() {
-        "inactive".to_string()
-    } else {
-        status_txt
-    };
-    (active, detail)
+    unit_state(out.status.success(), &out.stdout)
+}
+
+fn unit_state(success: bool, stdout: &[u8]) -> RailUnitState {
+    match stdout.trim_ascii() {
+        b"active" if success => RailUnitState::Active,
+        b"inactive" => RailUnitState::Inactive,
+        b"failed" => RailUnitState::Failed,
+        b"activating" => RailUnitState::Starting,
+        b"deactivating" => RailUnitState::Stopping,
+        b"reloading" => RailUnitState::Reloading,
+        b"unknown" => RailUnitState::Unknown,
+        _ => RailUnitState::Unavailable,
+    }
 }
 
 /// Evaluate a single declarative status capsule with injectable roots for deterministic testing.
@@ -234,28 +224,32 @@ fn evaluate(
             EvaluatedRailCapsule {
                 id: cap.id.clone(),
                 text,
-                tooltip: format!("127.0.0.1:{port} · {}", if active { "UP" } else { "DOWN" }),
+                detail: RailProbeDetail::Port(*port),
                 label,
                 active,
                 warn: false,
             }
         }
         DeclarativeProbeKind::SystemdUnit { unit, user_bus } => {
-            let (active, detail) = if allow_systemctl {
+            let state = if allow_systemctl {
                 probe_systemd_unit(unit, *user_bus)
             } else {
-                (false, "skipped".to_string())
+                RailUnitState::Skipped
             };
+            let active = state == RailUnitState::Active;
             let text = if active {
                 format!("{label} ●")
             } else {
                 format!("{label} ○")
             };
-            let scope = if *user_bus { "user" } else { "system" };
             EvaluatedRailCapsule {
                 id: cap.id.clone(),
                 text,
-                tooltip: format!("{} ({scope}) · {detail}", sanitize_single_line(unit, 128)),
+                detail: RailProbeDetail::Service {
+                    unit: sanitize_single_line(unit, 128),
+                    user: *user_bus,
+                    state,
+                },
                 label,
                 active,
                 warn: false,
@@ -268,7 +262,11 @@ fn evaluate(
                 EvaluatedRailCapsule {
                     id: cap.id.clone(),
                     text,
-                    tooltip: format!("{source} · {deg_c}°C (warn {warn_c}°C)"),
+                    detail: RailProbeDetail::Temperature {
+                        source: sanitize_single_line(source, 64),
+                        degrees: deg_c,
+                        threshold: *warn_c,
+                    },
                     label,
                     active: true,
                     warn,
@@ -277,10 +275,7 @@ fn evaluate(
                 EvaluatedRailCapsule {
                     id: cap.id.clone(),
                     text: format!("{label} --"),
-                    tooltip: format!(
-                        "thermal sensor unavailable ({})",
-                        sanitize_single_line(zone_name, 48)
-                    ),
+                    detail: RailProbeDetail::MissingSensor(sanitize_single_line(zone_name, 48)),
                     label,
                     active: false,
                     warn: false,
@@ -289,9 +284,7 @@ fn evaluate(
         }
         DeclarativeProbeKind::FileText { path, max_chars } => {
             let max_c = usize::from((*max_chars).clamp(1, 12));
-            if let Some(safe_path) = resolve_safe_capsule_file(path, allowed_file_roots)
-                && let Some(line) = read_bounded_text_file(&safe_path)
-            {
+            if let Some(line) = files::read(path, allowed_file_roots) {
                 let snippet = sanitize_single_line(&line, max_c);
                 let text = if snippet.is_empty() {
                     format!("{label} --")
@@ -301,10 +294,7 @@ fn evaluate(
                 EvaluatedRailCapsule {
                     id: cap.id.clone(),
                     text,
-                    tooltip: format!(
-                        "{}: {snippet}",
-                        sanitize_single_line(&safe_path.to_string_lossy(), 256)
-                    ),
+                    detail: RailProbeDetail::File((!snippet.is_empty()).then(|| snippet.clone())),
                     label,
                     active: !snippet.is_empty(),
                     warn: false,
@@ -313,7 +303,7 @@ fn evaluate(
                 EvaluatedRailCapsule {
                     id: cap.id.clone(),
                     text: format!("{label} --"),
-                    tooltip: "file unavailable or disallowed".to_string(),
+                    detail: RailProbeDetail::File(None),
                     label,
                     active: false,
                     warn: false,
@@ -354,6 +344,15 @@ mod tests {
     use std::collections::HashMap;
     use std::ffi::OsStr;
 
+    #[test]
+    fn unit_state_does_not_trust_empty_or_failed_output() {
+        assert_eq!(unit_state(false, b"active\n"), RailUnitState::Unavailable);
+        assert_eq!(unit_state(true, b"active\n"), RailUnitState::Active);
+        assert_eq!(unit_state(false, b"inactive\n"), RailUnitState::Inactive);
+        assert_eq!(unit_state(false, b""), RailUnitState::Unavailable);
+        assert_eq!(unit_state(false, b"error"), RailUnitState::Unavailable);
+    }
+
     fn env_map(cmd: &Command) -> HashMap<String, Option<String>> {
         cmd.get_envs()
             .map(|(k, v)| {
@@ -390,7 +389,10 @@ mod tests {
         )
         .unwrap();
         let user_args: Vec<&OsStr> = user_cmd.get_args().collect();
-        assert_eq!(user_args, vec!["--user", "is-active", "--", "pipewire.service"]);
+        assert_eq!(
+            user_args,
+            vec!["--user", "is-active", "--", "pipewire.service"]
+        );
         let user_envs = env_map(&user_cmd);
         assert_eq!(
             user_envs.get("XDG_RUNTIME_DIR"),
@@ -436,28 +438,5 @@ mod tests {
         let ep_b: SocketAddr = "127.0.0.1:41235".parse().unwrap();
         assert!(is_loopback_self_connect(ep_a, ep_a));
         assert!(!is_loopback_self_connect(ep_a, ep_b));
-    }
-
-    #[test]
-    fn read_bounded_text_file_rejects_symlinks_and_directories() {
-        let tmp = std::env::temp_dir().join(format!(
-            "niridesk-capsule-file-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&tmp).unwrap();
-        let regular = tmp.join("status.txt");
-        fs::write(&regular, "  ok  \nsecond\n").unwrap();
-        assert_eq!(read_bounded_text_file(&regular).as_deref(), Some("ok"));
-        assert_eq!(read_bounded_text_file(&tmp), None);
-
-        let sym = tmp.join("link.txt");
-        std::os::unix::fs::symlink(&regular, &sym).unwrap();
-        assert_eq!(read_bounded_text_file(&sym), None);
-
-        let _ = fs::remove_dir_all(&tmp);
     }
 }

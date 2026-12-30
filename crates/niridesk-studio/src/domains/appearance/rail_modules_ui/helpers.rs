@@ -22,6 +22,7 @@ pub(super) type WeakFnSlot = Rc<RefCell<Option<Weak<dyn Fn()>>>>;
 pub(super) enum CapsuleKindChoice {
     LocalPort,
     SystemdUnit,
+    UserUnit,
     Thermal,
 }
 
