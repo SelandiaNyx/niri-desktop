@@ -15,6 +15,8 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ### Desktop background
 
+- Shell tests now retire the application windows they created before starting the next test. Earlier panels could block frame callbacks on a second display during a full test run.
+
 - On first sign-in the shell releases its fallback once Stage confirms that the default background is visible. If Stage exits, the shell restores its own background without interrupting a video wallpaper.
 - Switching from the default background to your first video or image now releases the old background layer while keeping the rail available.
 - Reject unavailable videos without losing the previous wallpaper when no preview exists. A wallpaper command waits for the worker to accept the selection and reports an unconfirmed result separately.
@@ -41,6 +43,8 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 - Bind task details to the selected process and its network namespace. Count duplicate handles once and distinguish unavailable readings from zero.
 
 ### Monitoring and recovery
+
+- Hardware sampling retries a transient kernel lookup conflict when resolving a sensor link. Each attempt stays within the same pinned sysfs directory.
 
 - Show unavailable GPU activity separately from measured zero. Bound the scan of process descriptors and avoid reading command arguments.
 - Check updates using a private database even when the working directory contains special characters. Check access to root snapshots before an upgrade.

@@ -1,4 +1,4 @@
-//! Native GTK4 4.24 + Layer-Shell 1.3 spatial desktop daemon (`org.niridesk.Shell`):
+//! Native GTK 4.12 + Layer Shell 1.0 spatial desktop daemon (`org.niridesk.Shell`):
 //! - `Spatial Rail` (`niridesk-rail`): 1.25× integer-aligned edge spine, vertical Niri workspaces + 2D column pips,
 //!   stacked tabular clock, activity capsule, and bottom hardware/audio/notification pod.
 //! - `Quick Control Deck` (`niridesk-deck`): `384px` bento control deck with inline PipeWire/Wi-Fi/BlueZ expanders,
@@ -34,8 +34,8 @@ pub use daemon::{run_render_showcase, run_self_test, run_shell_daemon};
 /// Verified toolkit & system dependency re-exports for `niridesk-shell` modules.
 pub mod deps {
     pub use {
-        cairo, gdk4, gio, glib, gtk4, gtk4_layer_shell, pango, niridesk_sys,
-        niridesk_wayland, tokio, tracing, zbus,
+        cairo, gdk4, gio, glib, gtk4, gtk4_layer_shell, niridesk_sys, niridesk_wayland, pango,
+        tokio, tracing, zbus,
     };
 }
 
@@ -251,47 +251,9 @@ pub fn linked_toolkit_versions() -> (u32, u32, u32, u32, u32, u32) {
 }
 
 #[cfg(test)]
-pub(crate) fn init_gtk_test_display() -> bool {
-    // GTK 4.22+ `gtk_init_check()` may return `Ok(())` even without a Wayland/X11 display,
-    // leaving `gdk4::Display::default() == None` where widget/icon-theme calls SIGSEGV.
-    gtk4::init().is_ok() && gdk4::Display::default().is_some()
-}
-
+mod gtk_tests;
 #[cfg(test)]
-pub(crate) fn run_on_gtk_test_thread<R: Send + 'static>(
-    f: impl FnOnce() -> R + Send + 'static,
-) -> R {
-    use std::sync::{OnceLock, mpsc};
-
-    type GtkJob = Box<dyn FnOnce() + Send>;
-    static GTK_THREAD: OnceLock<mpsc::Sender<GtkJob>> = OnceLock::new();
-
-    let job_tx = GTK_THREAD.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<GtkJob>();
-        std::thread::Builder::new()
-            .name("niridesk-gtk-test".to_string())
-            .spawn(move || {
-                while let Ok(job) = rx.recv() {
-                    job();
-                }
-            })
-            .expect("spawn dedicated GTK4 test thread");
-        tx
-    });
-
-    let (res_tx, res_rx) = mpsc::channel();
-    job_tx
-        .send(Box::new(move || {
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
-            let _ = res_tx.send(outcome);
-        }))
-        .expect("dispatch job to GTK4 test thread");
-
-    match res_rx.recv().expect("receive GTK4 test result") {
-        Ok(val) => val,
-        Err(payload) => std::panic::resume_unwind(payload),
-    }
-}
+pub(crate) use gtk_tests::{init_gtk_test_display, run_on_gtk_test_thread};
 
 #[cfg(test)]
 mod tests {
@@ -308,7 +270,10 @@ mod tests {
 
         let cfg = ShellConfig::default();
         let rail = LayerSurfaceSpec::spatial_rail(cfg.rail_edge, cfg.theme.geometry.rail_width_px);
-        assert_eq!(rail.exclusive_zone, i32::from(cfg.theme.geometry.rail_width_px));
+        assert_eq!(
+            rail.exclusive_zone,
+            i32::from(cfg.theme.geometry.rail_width_px)
+        );
         assert_eq!(rail.keyboard_mode, KeyboardMode::None);
 
         assert_eq!(

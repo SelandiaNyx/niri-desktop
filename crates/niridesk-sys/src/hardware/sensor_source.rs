@@ -21,9 +21,23 @@ const BELOW: ResolveFlags = ResolveFlags::BENEATH
 /// resolved directory before checking its name. A reused index must never
 /// change which device receives the subsequent input read.
 fn directory(root: &File, relative: &Path) -> Option<File> {
-    openat2(root, relative, DIRECTORY, Mode::empty(), BELOW)
+    retry_lookup(|| openat2(root, relative, DIRECTORY, Mode::empty(), BELOW))
         .ok()
         .map(File::from)
+}
+
+/// Normal class links contain "..". A concurrent rename may prevent the
+/// kernel from proving confinement and return EAGAIN, even for a different
+/// directory. Repeat the same pinned lookup with identical resolve flags.
+/// A permanent error or sustained churn makes only this sensor unavailable.
+fn retry_lookup<T>(mut lookup: impl FnMut() -> rustix::io::Result<T>) -> rustix::io::Result<T> {
+    for _ in 0..3 {
+        match lookup() {
+            Err(rustix::io::Errno::AGAIN) => continue,
+            outcome => return outcome,
+        }
+    }
+    lookup()
 }
 
 fn pinned(dir: &File) -> PathBuf {
@@ -175,6 +189,40 @@ impl<'a> Sources<'a> {
                     input,
                 });
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::retry_lookup;
+    use rustix::io::Errno;
+
+    #[test]
+    fn class_resolution_retries_only_a_bounded_transient_rename() {
+        let mut calls = 0;
+        let result = retry_lookup(|| {
+            calls += 1;
+            if calls < 3 {
+                Err(Errno::AGAIN)
+            } else {
+                Ok("pinned")
+            }
+        });
+        assert_eq!((result, calls), (Ok("pinned"), 3));
+        for (error, limit) in [
+            (Errno::AGAIN, 4),
+            (Errno::XDEV, 1),
+            (Errno::ACCESS, 1),
+            (Errno::NOENT, 1),
+            (Errno::LOOP, 1),
+        ] {
+            let mut calls = 0;
+            let result = retry_lookup::<()>(|| {
+                calls += 1;
+                Err(error)
+            });
+            assert_eq!((result, calls), (Err(error), limit));
         }
     }
 }
