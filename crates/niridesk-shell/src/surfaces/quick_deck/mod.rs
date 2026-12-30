@@ -180,7 +180,7 @@ impl QuickDeckSurface {
                 (&connectivity.bt_revealer, &connectivity.bt_expand_btn),
                 (&focus_timer.controls_revealer, &focus_timer.expand_btn),
             ],
-            Some((ui_tx.clone(), UiEvent::RefreshWifiScan)),
+            Some((ui_tx.clone(), UiEvent::RefreshWifiCache)),
             false,
         );
         wire_accordion_button(

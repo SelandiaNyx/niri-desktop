@@ -504,21 +504,25 @@ async fn dbus_bridge_degrades_gracefully_with_all_clients_absent() {
     assert!(bridge.logind_cloned().is_none());
     assert!(bridge.latest_bt_rx().borrow().is_none());
 
-    bridge.set_wifi_enabled(true).await;
+    bridge.refresh_network();
     assert!(matches!(
         ui_rx.try_recv(),
         Ok(UiEvent::NetworkUpdated {
             status: None,
             access_points,
+            cache: crate::state::WifiCache::Unavailable,
+            scan: None,
         }) if access_points.is_empty()
     ));
 
-    bridge.request_wifi_scan().await;
+    bridge.request_wifi_scan(1);
     assert!(matches!(
         ui_rx.try_recv(),
         Ok(UiEvent::NetworkUpdated {
             status: None,
             access_points,
+            cache: crate::state::WifiCache::Unavailable,
+            scan: Some(false),
         }) if access_points.is_empty()
     ));
 
@@ -528,9 +532,6 @@ async fn dbus_bridge_degrades_gracefully_with_all_clients_absent() {
         Ok(UiEvent::BluetoothUpdated(_))
     ));
 
-    bridge.connect_wifi("TestSSID").await;
-    bridge.disconnect_wifi().await;
-    bridge.refresh_network().await;
     bridge.refresh_bluetooth().await;
     bridge
         .set_bluetooth_device_connected("/org/bluez/hci0/dev_AA_BB_CC", true)

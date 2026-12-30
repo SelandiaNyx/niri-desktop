@@ -6,14 +6,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use niridesk_sys::{
-    BluetoothSnapshot, BluezClient, LogindManager, MprisController, NetworkManagerClient,
+    BluetoothSnapshot, BluezClient, LogindManager, MprisController,
     PolkitAgentEvent, PolkitAgentRegistration, PowerProfilesClient, StatusNotifierWatcherHandle,
     UserDesktopState,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
-use super::net_bt_media::publish_network_snapshot;
+use super::network::NetworkFeed;
 use super::notif_relay::spawn_notification_relay;
 use super::{DBUS_OP_TIMEOUT, DbusBridge, DbusStartupOutputs};
 use crate::backend::launchers::SessionLockerHandle;
@@ -54,17 +54,16 @@ impl DbusBridge {
         };
 
         // 2. System D-Bus Clients (`NetworkManager`, `BlueZ`, `PowerProfiles`, `Logind`, `PolkitAgent`)
-        let (nm_client, bluez_client, ppd_client, logind_mgr, polkit_reg) = if !ephemeral {
-            let nm = NetworkManagerClient::connect_system().await.ok();
+        let (bluez_client, ppd_client, logind_mgr, polkit_reg) = if !ephemeral {
             let bz = BluezClient::connect_system().await.ok();
             let ppd = PowerProfilesClient::connect_system().await.ok();
             let logind = LogindManager::connect_system().await.ok();
             let polkit =
                 register_polkit_agent(&user_state.language.ui_language, ui_tx.clone(), bg_tasks)
                     .await;
-            (nm, bz, ppd, logind, polkit)
+            (bz, ppd, logind, polkit)
         } else {
-            (None, None, None, None, None)
+            (None, None, None, None)
         };
 
         if let Some(ref logind) = logind_mgr
@@ -89,13 +88,7 @@ impl DbusBridge {
         };
 
         // Kick off initial non-blocking state probes so Quick Deck / Rail hydrate immediately.
-        if let Some(ref nm) = nm_client {
-            let nm_c = nm.clone();
-            let ui_c = ui_tx.clone();
-            tokio::spawn(async move {
-                publish_network_snapshot(&nm_c, &ui_c).await;
-            });
-        }
+        let nm_client = (!ephemeral).then(|| NetworkFeed::start(ui_tx.clone()));
 
         let (latest_bt_tx, latest_bt_rx) = watch::channel::<Option<BluetoothSnapshot>>(None);
         if let Some(ref bz) = bluez_client {

@@ -139,11 +139,8 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
         | UiEvent::ShowOsd(_)) => {
             media_audio_display::handle_media_audio_display_event(rc_coord, ev);
         }
-        ev @ (UiEvent::WifiConnectNeedsAuth(_)
-        | UiEvent::ToggleWifiRadio
-        | UiEvent::RefreshWifiScan
-        | UiEvent::ConnectWifiSsid(_)
-        | UiEvent::DisconnectWifi
+        ev @ (UiEvent::RefreshWifiCache
+        | UiEvent::RefreshWifiScan(_)
         | UiEvent::ToggleBluetoothPower
         | UiEvent::RefreshBluetooth
         | UiEvent::ToggleBluetoothDevice { .. }

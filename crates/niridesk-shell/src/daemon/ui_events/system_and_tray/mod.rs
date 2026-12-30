@@ -42,11 +42,8 @@ pub(super) fn handle_system_and_tray_event(
     ev: UiEvent,
 ) {
     match ev {
-        ev @ (UiEvent::WifiConnectNeedsAuth(_)
-        | UiEvent::ToggleWifiRadio
-        | UiEvent::RefreshWifiScan
-        | UiEvent::ConnectWifiSsid(_)
-        | UiEvent::DisconnectWifi
+        ev @ (UiEvent::RefreshWifiCache
+        | UiEvent::RefreshWifiScan(_)
         | UiEvent::ToggleBluetoothPower
         | UiEvent::RefreshBluetooth
         | UiEvent::ToggleBluetoothDevice { .. }

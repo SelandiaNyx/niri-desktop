@@ -1,27 +1,17 @@
-//! Headless pure-Rust unit tests for `network_remote::vpn_proxy_hosts::vpn_card`.
-//!
-//! - **Owns**: Deterministic verification of `sanitize_vpn_display_text`, `sanitize_vpn_or_dash`,
-//!   `count_active_vpn_tunnels`, domain length bounds, and dual-locale badge/toast/dialog
-//!   formatters without a GTK display server, `env::set_var`, or hardcoded host paths.
-//! - **Does NOT own**: Live GTK rendering (`wg_section.rs`, `nm_profiles_section.rs`) or
-//!   NetworkManager / WireGuard D-Bus integration tests.
+//! Display sanitization, exact interface matching and bilingual status.
+//! No network access. Mutations are covered in the shared profile tests.
 
 use niridesk_design::{UiLocale as DesignLocale, validate_single_language_copy};
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{NmSavedConnection, WireGuardInterfaceInfo};
 
 use super::helpers::{
-    VPN_ALLOWED_IPS_MAX_CHARS, VPN_ERROR_MAX_CHARS, VPN_IFACE_MAX_CHARS, VPN_META_MAX_CHARS,
-    VPN_NAME_MAX_CHARS, count_active_vpn_tunnels, format_autoconnect_error_toast,
-    format_autoconnect_toast, format_disconnect_heading, format_listen_port_badge,
-    format_tunnel_toggle_error_toast, format_tunnel_toggle_toast, format_vpn_active_badge,
+    VPN_IFACE_MAX_CHARS, count_active_vpn_tunnels, format_vpn_active_badge,
     sanitize_vpn_display_text, sanitize_vpn_or_dash,
 };
 use crate::domains::sanitize::is_bidi_or_invisible_format;
 
 type SanitizeFn = fn(&str, usize) -> String;
-type NameCopyFn = fn(&str, UiLocale) -> String;
-type ToggleCopyFn = fn(&str, bool, UiLocale) -> String;
 
 const LOCALES: [UiLocale; 2] = [UiLocale::ZhCn, UiLocale::EnUs];
 
@@ -35,13 +25,7 @@ const UNICODE_WS: [char; 10] = [
     ' ', '\t', '\r', '\n', '\u{000B}', '\u{000C}', '\u{0085}', '\u{00A0}', '\u{2003}', '\u{3000}',
 ];
 
-const DOMAIN_CAPS: [usize; 5] = [
-    VPN_IFACE_MAX_CHARS,
-    VPN_NAME_MAX_CHARS,
-    VPN_META_MAX_CHARS,
-    VPN_ALLOWED_IPS_MAX_CHARS,
-    VPN_ERROR_MAX_CHARS,
-];
+const DOMAIN_CAPS: [usize; 5] = [VPN_IFACE_MAX_CHARS, 64, 96, 160, 240];
 
 fn to_design_locale(loc: UiLocale) -> DesignLocale {
     match loc {
@@ -96,10 +80,7 @@ fn make_wg(interface: &str, operstate: &str) -> WireGuardInterfaceInfo {
     WireGuardInterfaceInfo {
         interface: interface.into(),
         operstate: operstate.into(),
-        listen_port: None,
-        public_key: None,
-        peers: Vec::new(),
-        telemetry_limited: true,
+        traffic: None,
     }
 }
 
@@ -129,21 +110,18 @@ fn make_nm(
 #[test]
 fn vpn_cap_constants_and_canonical_17_bidi_table_match_invariants() {
     const { assert!(VPN_IFACE_MAX_CHARS == 48) };
-    const { assert!(VPN_NAME_MAX_CHARS == 80) };
-    const { assert!(VPN_META_MAX_CHARS == 96) };
-    const { assert!(VPN_ALLOWED_IPS_MAX_CHARS == 160) };
-    const { assert!(VPN_ERROR_MAX_CHARS == 240) };
-    const { assert!(VPN_IFACE_MAX_CHARS < VPN_NAME_MAX_CHARS) };
-    const { assert!(VPN_NAME_MAX_CHARS < VPN_META_MAX_CHARS) };
-    const { assert!(VPN_META_MAX_CHARS < VPN_ALLOWED_IPS_MAX_CHARS) };
-    const { assert!(VPN_ALLOWED_IPS_MAX_CHARS < VPN_ERROR_MAX_CHARS) };
     const { assert!(ALL_17_BIDI_CHARS.len() == 17) };
 
     for ch in ALL_17_BIDI_CHARS {
         assert!(is_bidi_or_invisible_format(ch), "missing Bidi {ch:?}");
     }
-    for safe in ['a', ' ', '\n', '\t', '…', '—', '隧', '\u{061B}', '\u{200A}', '\u{2010}'] {
-        assert!(!is_bidi_or_invisible_format(safe), "false positive {safe:?}");
+    for safe in [
+        'a', ' ', '\n', '\t', '…', '—', '隧', '\u{061B}', '\u{200A}', '\u{2010}',
+    ] {
+        assert!(
+            !is_bidi_or_invisible_format(safe),
+            "false positive {safe:?}"
+        );
     }
 }
 
@@ -175,7 +153,7 @@ fn sanitize_vpn_display_text_strips_all_17_bidi_c0_c1_and_collapses_unicode_ws()
 
     // Printable injection / path / unit-name strings stay single-line and stripped of controls.
     let path_unit = "../wg-quick@wg0.service\r\n;id\u{202E}\x07";
-    let clean_unit = sanitize_vpn_display_text(path_unit, VPN_META_MAX_CHARS);
+    let clean_unit = sanitize_vpn_display_text(path_unit, VPN_IFACE_MAX_CHARS);
     assert_eq!(clean_unit, "../wg-quick@wg0.service ;id");
     assert_clean_display(&clean_unit);
 }
@@ -199,8 +177,14 @@ fn sanitize_vpn_display_text_enforces_scalar_bounds_cjk_and_dash_fallback() {
     // Truncation must trim trailing space immediately before '…'.
     assert_eq!(sanitize_plain("alpha beta gamma", 7), "alpha…");
     assert_eq!(sanitize_plain("alpha beta gamma", 6), "alpha…");
-    assert_eq!(sanitize_plain(" \u{202E}\u{200B}\u{FEFF}\n\t\x07\x1b ", 32), "");
-    assert_eq!(sanitize_dash(" \u{202E}\u{200B}\u{FEFF}\n\t\x07\x1b ", 32), "—");
+    assert_eq!(
+        sanitize_plain(" \u{202E}\u{200B}\u{FEFF}\n\t\x07\x1b ", 32),
+        ""
+    );
+    assert_eq!(
+        sanitize_dash(" \u{202E}\u{200B}\u{FEFF}\n\t\x07\x1b ", 32),
+        "—"
+    );
 
     // Multi-byte CJK & emoji scalars never split UTF-8 or exceed cap.
     let multibyte = "🔐办公隧道测试VPN节点";
@@ -244,7 +228,7 @@ fn count_active_vpn_tunnels_deduplicates_cases_namespaces_and_filters_inactive()
         make_wg("1111-aaaa", "up"),
     ];
     let nm = vec![
-        // Collides with kernel `WG0` (case-insensitive `if:` key).
+        // Matches the exact lower-case netdev. Its uppercase peer is distinct.
         make_nm("aaaa-0001", "wg0-nm", Some("  wg0 "), true, true),
         // Deviceless UUID matches `1111-aaaa` WG interface name but lives in `uuid:` namespace.
         make_nm("1111-AAAA", "NoDevVPN", None, true, true),
@@ -259,8 +243,8 @@ fn count_active_vpn_tunnels_deduplicates_cases_namespaces_and_filters_inactive()
         // Active non-VPN excluded.
         make_nm("5555-eeee", "Wired", Some("eth0"), true, false),
     ];
-    // Unique active keys: `if:wg0`, `if:1111-aaaa`, `uuid:1111-aaaa`, `uuid:2222-bbbb`, `if:tun0`.
-    assert_eq!(count_active_vpn_tunnels(&wg, &nm), 5);
+    // Unique active keys: `if:WG0`, `if:wg0`, `if:1111-aaaa`, `uuid:1111-aaaa`, `uuid:2222-bbbb`, `if:tun0`.
+    assert_eq!(count_active_vpn_tunnels(&wg, &nm), 6);
 
     // Blank or whitespace-only UUIDs on deviceless active VPNs must be skipped (not inserted as "uuid:").
     let blank_uuid_nm = vec![
@@ -290,112 +274,10 @@ fn badge_formatters_cover_numeric_bounds_and_single_language_copy() {
         assert_eq!(
             format_vpn_active_badge(0, loc),
             match loc {
-                UiLocale::ZhCn => "活跃隧道 0",
+                UiLocale::ZhCn => "已开启 0",
                 UiLocale::EnUs => "0 Active",
             }
         );
-
-        for port in [0_u16, 1, 51820, u16::MAX] {
-            let badge = format_listen_port_badge(port, loc);
-            assert!(badge.contains(&port.to_string()));
-            assert_eq!(badge.trim(), badge);
-            assert_clean_display(&badge);
-            assert_pure_copy(loc, &badge);
-        }
-        assert_eq!(
-            format_listen_port_badge(51820, loc),
-            match loc {
-                UiLocale::ZhCn => "端口 51820",
-                UiLocale::EnUs => "Port 51820",
-            }
-        );
-    }
-}
-
-#[test]
-fn toast_and_heading_formatters_keep_single_language_purity_and_distinction() {
-    let toggle_fns: [ToggleCopyFn; 2] = [format_autoconnect_toast, format_tunnel_toggle_toast];
-    let heading_fn: NameCopyFn = format_disconnect_heading;
-
-    for loc in LOCALES {
-        // Native CJK and dash-fallback names must pass single-language audit without stripping.
-        for name in ["—", "办公隧道"] {
-            let ac_on = toggle_fns[0](name, true, loc);
-            let ac_off = toggle_fns[0](name, false, loc);
-            let tg_on = toggle_fns[1](name, true, loc);
-            let tg_off = toggle_fns[1](name, false, loc);
-            let heading = heading_fn(name, loc);
-
-            assert_ne!(ac_on, ac_off);
-            assert_ne!(tg_on, tg_off);
-            let all = [ac_on, ac_off, tg_on, tg_off, heading];
-            for (i, text) in all.iter().enumerate() {
-                assert!(text.contains(name));
-                assert_eq!(text.trim(), text.as_str());
-                assert_clean_display(text);
-                if name == "—" || loc == UiLocale::ZhCn {
-                    assert_pure_copy(loc, text);
-                } else {
-                    let template_only = text.replace(name, "");
-                    assert_pure_copy(loc, &template_only);
-                }
-                for (j, other) in all.iter().enumerate() {
-                    if i != j {
-                        assert_ne!(text, other, "duplicate copy in {loc:?}: {text:?}");
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn error_toasts_sanitize_hostile_dbus_errors_and_bound_length_without_space_ellipsis() {
-    let err_fns: [NameCopyFn; 2] = [
-        format_autoconnect_error_toast,
-        format_tunnel_toggle_error_toast,
-    ];
-    let hostile_err = hostile_all_controls_and_bidi("dbus ", " failed");
-    let expected_err = "dbus failed";
-    let long_err = format!("{} tail", "e ".repeat(VPN_ERROR_MAX_CHARS));
-
-    for loc in LOCALES {
-        let mut results = Vec::new();
-        for f in err_fns {
-            let msg = f(&hostile_err, loc);
-            assert!(msg.contains(expected_err), "sanitized error missing in {msg:?}");
-            assert_clean_display(&msg);
-            let template_only = msg.replace(expected_err, "");
-            assert_pure_copy(loc, &template_only);
-            results.push(msg);
-
-            let long_msg = f(&long_err, loc);
-            assert_clean_display(&long_msg);
-            assert!(long_msg.ends_with('…'));
-            assert!(!long_msg.ends_with(" …"));
-            // Empty / control-only / Bidi-only errors fall back to the localized unknown-error text.
-            let expected_fallback = match loc {
-                UiLocale::ZhCn => "未知错误",
-                UiLocale::EnUs => "Unknown error",
-            };
-            let empty_msg = f("", loc);
-            assert!(empty_msg.ends_with(expected_fallback));
-            assert_clean_display(&empty_msg);
-            assert_pure_copy(loc, &empty_msg);
-            assert_eq!(f(" \u{202E}\u{200B}\x07\r\n ", loc), empty_msg);
-            // Verify the prefix itself matches the clean single-language template.
-            let prefix = empty_msg.strip_suffix(expected_fallback).unwrap_or("");
-            assert!(!prefix.is_empty());
-            assert!(long_msg.starts_with(prefix));
-            let err_part = &long_msg[prefix.len()..];
-            assert!(err_part.chars().count() <= VPN_ERROR_MAX_CHARS);
-        }
-        assert_ne!(results[0], results[1]);
-
-        let nl_err = "org.freedesktop.DBus.Error\r\n\tAccessDenied\u{202E}";
-        let clean_msg = format_tunnel_toggle_error_toast(nl_err, loc);
-        assert!(clean_msg.contains("org.freedesktop.DBus.Error AccessDenied"));
-        assert_clean_display(&clean_msg);
     }
 }
 
@@ -411,82 +293,47 @@ fn count_active_vpn_tunnels_strips_bidi_and_controls_in_keys_and_checks_operstat
         make_wg("wg-nl-state", "UP\n"),
     ];
     let nm = vec![
-        // Collides with dirty WG0 after control/Bidi stripping.
+        // Upper-case WG0 and lower-case wg0 remain distinct.
         make_nm("aaaa-0001", "wg0-clean", Some("wg0"), true, true),
-        // Collides with dirty WG1 when NM device carries different controls/Bidi.
-        make_nm("bbbb-0002", "wg1-dirty", Some("\u{200D}WG\x001\u{2069}"), true, true),
+        // The same applies to WG1/wg1.
+        make_nm(
+            "bbbb-0002",
+            "wg1-dirty",
+            Some("\u{200D}WG\x001\u{2069}"),
+            true,
+            true,
+        ),
         // Control/Bidi-only device falls back to normalized UUID.
-        make_nm(" \u{202E}CCCC-0003\x07 ", "FallbackUuid", Some("\u{202E}\x07"), true, true),
+        make_nm(
+            " \u{202E}CCCC-0003\x07 ",
+            "FallbackUuid",
+            Some("\u{202E}\x07"),
+            true,
+            true,
+        ),
         // Same UUID without controls deduplicates with the entry above.
         make_nm("cccc-0003", "DupUuid", None, true, true),
         // Control/Bidi-only device AND UUID is skipped entirely.
-        make_nm("\u{200B}\x1b\u{FEFF}", "Ghost", Some("\u{202A}\x00"), true, true),
+        make_nm(
+            "\u{200B}\x1b\u{FEFF}",
+            "Ghost",
+            Some("\u{202A}\x00"),
+            true,
+            true,
+        ),
     ];
-    // Unique active keys: `if:wg0`, `if:wg1`, `uuid:cccc-0003`.
-    assert_eq!(count_active_vpn_tunnels(&wg, &nm), 3);
+    assert_eq!(count_active_vpn_tunnels(&wg, &nm), 5);
 }
 
 #[test]
-fn vpn_error_toasts_and_sanitize_handle_exact_cap_cjk_emoji_and_quote_symmetry() {
-    let err_fns: [NameCopyFn; 2] = [
-        format_autoconnect_error_toast,
-        format_tunnel_toggle_error_toast,
-    ];
-    let exact_err = "e".repeat(VPN_ERROR_MAX_CHARS);
-    let over_err = format!("{}{}", "x".repeat(VPN_ERROR_MAX_CHARS - 1), "隧道");
-    let cjk_emoji = "🔒办公节点连接超时";
-
-    for loc in LOCALES {
-        let exact_expected = format!(": {exact_err}");
-        let exact_zh_expected = format!("：{exact_err}");
-        for f in err_fns {
-            // Exact cap fits without ellipsis.
-            let exact_msg = f(&exact_err, loc);
-            assert!(!exact_msg.ends_with('…'));
-            match loc {
-                UiLocale::ZhCn => assert!(exact_msg.ends_with(&exact_zh_expected)),
-                UiLocale::EnUs => assert!(exact_msg.ends_with(&exact_expected)),
-            }
-
-            // Cap+1 with trailing multi-byte CJK never splits UTF-8 and preserves exact scalar cap.
-            let over_msg = f(&over_err, loc);
-            assert!(over_msg.ends_with('…'));
-            let sep = match loc {
-                UiLocale::ZhCn => '：',
-                UiLocale::EnUs => ':',
-            };
-            let detail = over_msg
-                .split_once(sep)
-                .map(|(_, rest)| rest.trim_start())
-                .unwrap_or("");
-            assert_eq!(detail.chars().count(), VPN_ERROR_MAX_CHARS);
-
-            // CJK + emoji payload passes through intact and clean.
-            let ce_msg = f(cjk_emoji, loc);
-            assert!(ce_msg.contains(cjk_emoji));
-            assert_clean_display(&ce_msg);
-        }
-
-        // Verify locale-specific quote delimiters stay balanced for toast & heading copy.
-        let (open_q, close_q) = match loc {
-            UiLocale::ZhCn => ('“', '”'),
-            UiLocale::EnUs => ('"', '"'),
-        };
-        let samples = [
-            format_autoconnect_toast("wg0", true, loc),
-            format_autoconnect_toast("wg0", false, loc),
-            format_tunnel_toggle_toast("wg0", true, loc),
-            format_tunnel_toggle_toast("wg0", false, loc),
-            format_disconnect_heading("wg0", loc),
-        ];
-        for s in samples {
-            assert!(s.contains(&format!("{open_q}wg0{close_q}")), "quote mismatch: {s:?}");
-            assert_clean_display(&s);
-        }
-    }
-
-    // Multi-byte CJK truncation right after a space trims the space before '…'.
-    assert_eq!(sanitize_vpn_display_text("办公 隧道", 4), "办公…");
-    assert_eq!(sanitize_vpn_or_dash("办公 隧道", 4), "办公…");
-    assert_eq!(sanitize_vpn_or_dash("  \u{3000}\u{00A0}\u{2003} ", 8), "—");
+fn plugin_session_on_an_uplink_never_masks_a_wireguard_device() {
+    let wg = [make_wg("same", "up")];
+    let mut plugin = make_nm("one", "A", Some("same"), true, true);
+    plugin.conn_type = "vpn".into();
+    let mut other = plugin.clone();
+    other.uuid = "two".into();
+    let mut ordinary = plugin.clone();
+    ordinary.conn_type = "tun".into();
+    ordinary.uuid = "unrelated".into();
+    assert_eq!(count_active_vpn_tunnels(&wg, &[plugin, other, ordinary]), 3);
 }

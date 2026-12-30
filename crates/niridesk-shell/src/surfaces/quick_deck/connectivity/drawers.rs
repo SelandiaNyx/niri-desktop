@@ -17,7 +17,7 @@ use niridesk_sys::text_sanitize::sanitize_single_line;
 use niridesk_sys::{BluetoothDeviceInfo, NetworkStatus};
 
 use super::ConnectivitySection;
-use crate::state::{ShellModel, UiEvent};
+use crate::state::{ShellModel, UiEvent, WifiCache, wifi_review_label};
 use crate::surfaces::clear_box_children;
 use crate::surfaces::quick_deck::{
     make_ellipsized_list_row, send_open_studio_card, set_accessible_tooltip, set_active_class,
@@ -38,6 +38,9 @@ fn set_user_content_class(widget: &impl IsA<gtk4::Widget>, is_user_content: bool
 fn append_drawer_caption(list_box: &gtk4::Box, text: &str) {
     let lbl = gtk4::Label::new(Some(text));
     lbl.add_css_class("nd-caption");
+    lbl.set_wrap(true);
+    lbl.set_max_width_chars(35);
+    lbl.set_xalign(0.0);
     lbl.set_halign(gtk4::Align::Start);
     list_box.append(&lbl);
 }
@@ -47,7 +50,8 @@ impl ConnectivitySection {
         let wifi_on = model
             .network_status
             .as_ref()
-            .is_some_and(|s| s.wifi_enabled);
+            .is_some_and(|s| s.wifi_enabled && s.wifi_hardware_enabled)
+            && model.wifi_cache != WifiCache::NoAdapter;
         set_active_class(&self.wifi_card, wifi_on);
         let has_ssid = model.network_status.as_ref().is_some_and(|s| {
             s.wifi_enabled
@@ -57,14 +61,28 @@ impl ConnectivitySection {
                     .is_some_and(|ssid| !sanitize_device_display_name(ssid).is_empty())
         });
         set_user_content_class(&self.wifi_subtitle, has_ssid);
-        let wifi_sub = format_wifi_tile_subtitle(model.network_status.as_ref(), loc);
+        let wifi_sub = if model.wifi_cache == WifiCache::NoAdapter {
+            tr(loc, "未检测到网卡", "No Wi-Fi adapter").into()
+        } else if model.wifi_cache == WifiCache::Unavailable {
+            tr(loc, "服务不可用", "Service unavailable").into()
+        } else {
+            format_wifi_tile_subtitle(model.network_status.as_ref(), loc)
+        };
         self.wifi_subtitle.set_text(&wifi_sub);
 
         let wifi_sig = {
             let mut h = DefaultHasher::new();
             loc.as_code().hash(&mut h);
             wifi_on.hash(&mut h);
+            model
+                .network_status
+                .as_ref()
+                .map(|s| s.wifi_hardware_enabled)
+                .hash(&mut h);
             model.wifi_scanning.hash(&mut h);
+            model.wifi_cache.hash(&mut h);
+            model.wifi_scan_failed.hash(&mut h);
+            model.wifi_scan_revision().hash(&mut h);
             model.wifi_aps.len().hash(&mut h);
             for ap in model.wifi_aps.iter().take(6) {
                 ap.ssid.hash(&mut h);
@@ -79,23 +97,42 @@ impl ConnectivitySection {
         self.wifi_sig.set(Some(wifi_sig));
         clear_box_children(&self.wifi_list_box);
 
-        if model.wifi_scanning {
-            append_drawer_caption(&self.wifi_list_box, tr(loc, "正在扫描…", "Scanning…"));
-        } else if !wifi_on {
-            append_drawer_caption(
-                &self.wifi_list_box,
-                tr(
-                    loc,
-                    "无线网络已关闭，开启后自动扫描周边热点",
-                    "Wi-Fi is turned off; enable it to scan networks",
-                ),
-            );
-        } else if model.wifi_aps.is_empty() {
-            append_drawer_caption(
-                &self.wifi_list_box,
-                tr(loc, "未发现无线热点", "No access points found"),
-            );
-        } else {
+        // A passive catalog is not proof that a fresh scan completed.
+        // Report incomplete results and outages independently from radio state.
+        let caption = match model.wifi_cache {
+            WifiCache::Unavailable => tr(loc, "网络服务不可用", "Network service unavailable"),
+            WifiCache::NoAdapter => tr(loc, "未检测到无线网卡", "No Wi-Fi adapter detected"),
+            _ if model.wifi_scanning => tr(loc, "正在扫描…", "Scanning…"),
+            WifiCache::Pending | WifiCache::StatusOnly => {
+                tr(loc, "正在读取缓存…", "Reading cached networks…")
+            }
+            _ if model
+                .network_status
+                .as_ref()
+                .is_some_and(|s| !s.wifi_hardware_enabled) =>
+            {
+                tr(loc, "无线硬件已锁定", "Wi-Fi is hardware blocked")
+            }
+            _ if !wifi_on => tr(loc, "无线网络已关闭", "Wi-Fi is off"),
+            _ if model.wifi_scan_failed => tr(
+                loc,
+                "扫描未确认，仅显示缓存",
+                "Scan unverified. Showing cached networks.",
+            ),
+            WifiCache::Read { partial: true, .. } => tr(
+                loc,
+                "仅显示部分缓存",
+                "Only part of the cache is available.",
+            ),
+            _ if model.wifi_aps.is_empty() => tr(loc, "缓存中没有热点", "No cached networks"),
+            _ => tr(
+                loc,
+                "缓存的热点 · 在设置中选择",
+                "Cached networks · Choose in Studio",
+            ),
+        };
+        append_drawer_caption(&self.wifi_list_box, caption);
+        if matches!(model.wifi_cache, WifiCache::Read { .. }) && wifi_on && !model.wifi_scanning {
             for ap in model.wifi_aps.iter().take(6) {
                 let clean_ssid = sanitize_device_display_name(&ap.ssid);
                 let pct = ap.signal_percent.min(100);
@@ -107,58 +144,55 @@ impl ConnectivitySection {
                 );
                 let b = make_ellipsized_list_row(&row_text);
                 b.add_css_class("nd-user-content");
+                if let Some(label) = b.child() {
+                    label.add_css_class("nd-user-content");
+                }
                 set_active_class(&b, ap.active);
-                let ssid = ap.ssid.clone();
-                let is_active = ap.active;
+                set_accessible_tooltip(&b, &wifi_review_label(loc, &ap.ssid));
                 let tx = self.ui_tx.clone();
+                // Duplicate SSIDs do not identify a device, hotspot or
+                // saved profile. Only Studio may bind a reviewed target.
                 b.connect_clicked(move |_| {
-                    if is_active {
-                        let _ = tx.send(UiEvent::DisconnectWifi);
-                    } else {
-                        let _ = tx.send(UiEvent::ConnectWifiSsid(ssid.clone()));
-                    }
+                    send_open_studio_card(&tx, StudioTab::NetworkRemote, "net-wifi");
                 });
                 self.wifi_list_box.append(&b);
             }
         }
 
-        let rescan_btn = gtk4::Button::with_label(if model.wifi_scanning {
-            tr(loc, "正在扫描…", "Scanning…")
-        } else {
-            tr(loc, "重新扫描", "Scan Again")
-        });
-        rescan_btn.add_css_class("nd-menu-row");
-        rescan_btn.set_cursor_from_name(Some("pointer"));
-        rescan_btn.set_sensitive(wifi_on && !model.wifi_scanning);
+        let scan = gtk4::Button::with_label(tr(loc, "扫描附近热点", "Scan nearby networks"));
+        scan.add_css_class("nd-menu-row");
+        scan.set_cursor_from_name(Some("pointer"));
+        let revision = model.wifi_scan_revision();
+        scan.set_sensitive(revision.is_some());
         set_accessible_tooltip(
-            &rescan_btn,
-            if !wifi_on {
+            &scan,
+            if revision.is_some() {
                 tr(
                     loc,
-                    "请先开启无线网络开关再扫描热点",
-                    "Turn on Wi-Fi first to scan networks",
+                    "使用无线网卡扫描附近热点",
+                    "Ask Wi-Fi adapters to scan nearby networks",
                 )
             } else if model.wifi_scanning {
-                tr(loc, "正在扫描周边无线热点", "Scanning nearby Wi-Fi networks")
+                tr(loc, "正在扫描…", "Scanning…")
             } else {
-                tr(loc, "重新扫描周边无线热点", "Rescan nearby Wi-Fi networks")
+                tr(
+                    loc,
+                    "暂时无法扫描，请在设置中查看网卡状态",
+                    "Scanning unavailable. Check adapters in Studio.",
+                )
             },
         );
-        {
-            let tx = self.ui_tx.clone();
-            rescan_btn.connect_clicked(move |_| {
-                let _ = tx.send(UiEvent::RefreshWifiScan);
-            });
-        }
-        self.wifi_list_box.append(&rescan_btn);
+        let tx = self.ui_tx.clone();
+        scan.connect_clicked(move |_| {
+            if let Some(revision) = revision {
+                let _ = tx.send(UiEvent::RefreshWifiScan(revision));
+            }
+        });
+        self.wifi_list_box.append(&scan);
     }
 
     pub(super) fn sync_bluetooth_drawer(&self, model: &ShellModel, loc: UiLocale) {
-        let bt_on = model
-            .bluetooth
-            .adapter
-            .as_ref()
-            .is_some_and(|a| a.powered);
+        let bt_on = model.bluetooth.adapter.as_ref().is_some_and(|a| a.powered);
         set_active_class(&self.bt_card, bt_on);
         let has_connected_dev = bt_on
             && model
@@ -292,5 +326,10 @@ pub(in crate::surfaces::quick_deck) fn format_bluetooth_device_row(
             }
         })
         .unwrap_or_default();
-    format!("{}{}{}", if dev.connected { "● " } else { "○ " }, name, bat_suffix)
+    format!(
+        "{}{}{}",
+        if dev.connected { "● " } else { "○ " },
+        name,
+        bat_suffix
+    )
 }

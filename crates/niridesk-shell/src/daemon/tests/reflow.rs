@@ -295,7 +295,8 @@ fn four_way_dock_edge_reflow_studio_mod_i_and_notification_rules_are_exact() {
             coord.borrow().quick_deck.expanded_section(),
             QuickDeckSection::Wifi
         );
-        assert!(coord.borrow().model.wifi_scanning);
+        // A rail click may read cached access points. It must never request a scan.
+        assert!(!coord.borrow().model.wifi_scanning);
 
         // Dragging volume updates slider without collapsing expanded Wi-Fi section
         handle_ui_event(&coord, UiEvent::SetVolumePercent(77));

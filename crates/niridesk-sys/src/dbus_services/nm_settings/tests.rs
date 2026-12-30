@@ -19,13 +19,12 @@ use super::types_and_encode::{
     NM_CONN_IFACE, NM_DEVICE_IFACE, NM_IFACE, NM_IP4_IFACE, NM_IP6_IFACE, NM_MUTATE_TIMEOUT,
     NM_PATH, NM_PROBE_TIMEOUT, NM_SETTINGS_IFACE, NM_SETTINGS_PATH,
     classify_nm_dbus_err, encode_ipv4_dns_u32, encode_ipv6_dns_bytes,
-    extract_address_data, extract_nameserver_data, is_uuid_or_path_active, is_valid_obj_path,
+    extract_address_data, extract_nameserver_data, is_valid_obj_path,
     nm_active_state_slug, nm_device_state_slug, nm_device_type_slug,
     validate_nm_connection_name_dbus, validate_nm_uuid,
 };
 
 type NmVariantMap = HashMap<String, OwnedVariant>;
-type ActiveEntry = (String, OwnedObjectPath);
 type SlugCase = (u32, &'static str);
 
 /// Canonical 17 Unicode Bidi override/isolate and invisible zero-width format characters.
@@ -113,7 +112,7 @@ fn nm_constants_and_bounds_satisfy_compile_time_invariants() {
 
 #[test]
 fn maps_nm_device_types_states_and_active_states_exhaustively() {
-    let type_cases: [SlugCase; 14] = [
+    let type_cases: [SlugCase; 15] = [
         (0, "other"),
         (1, "ethernet"),
         (2, "wifi"),
@@ -125,8 +124,9 @@ fn maps_nm_device_types_states_and_active_states_exhaustively() {
         (16, "tun"),
         (28, "other"),
         (29, "wireguard"),
-        (30, "loopback"),
+        (30, "wifi-p2p"),
         (31, "other"),
+        (32, "loopback"),
         (u32::MAX, "other"),
     ];
     for (code, expected) in type_cases {
@@ -268,15 +268,13 @@ fn classifies_nm_dbus_errors_and_validates_object_paths() {
 fn nm_uuid_validator_enforces_charset_length_and_control_rejection() {
     let valid_cases = [
         ("550e8400-e29b-41d4-a716-446655440000", "550e8400-e29b-41d4-a716-446655440000"),
-        ("  550e8400-e29b-41d4-a716-446655440000\t\n", "550e8400-e29b-41d4-a716-446655440000"),
-        ("a", "a"),
-        ("0-Z-", "0-Z-"),
+        ("550E8400-E29B-41D4-A716-446655440000","550E8400-E29B-41D4-A716-446655440000"),
     ];
     for (input, expected) in valid_cases {
         assert_eq!(validate_nm_uuid(input).unwrap(), expected, "input={input:?}");
     }
     let max_uuid = "a".repeat(64);
-    assert_eq!(validate_nm_uuid(&max_uuid).unwrap(), max_uuid);
+    assert!(validate_nm_uuid(&max_uuid).is_err());
     let over_uuid = "a".repeat(65);
     assert!(validate_nm_uuid(&over_uuid).is_err());
 
@@ -284,6 +282,9 @@ fn nm_uuid_validator_enforces_charset_length_and_control_rejection() {
         "",
         "   ",
         "-leading",
+        "a",
+        "0-Z-",
+        "  550e8400-e29b-41d4-a716-446655440000\t\n",
         "a/b",
         "a..b",
         "a_b",
@@ -376,17 +377,12 @@ fn nm_connection_name_validator_checks_bidi_controls_whitespace_and_utf8_byte_ca
 }
 
 #[test]
-fn active_delete_guard_handles_empty_uuid_case_path_and_non_match() {
-    let p1 = obj_path("/org/freedesktop/NetworkManager/Settings/1");
-    let p2 = obj_path("/org/freedesktop/NetworkManager/Settings/2");
-    let empty: Vec<ActiveEntry> = Vec::new();
-    assert!(!is_uuid_or_path_active(&empty, "550e8400-e29b-41d4-a716-446655440000", &p1));
-
-    let active: Vec<ActiveEntry> = vec![("550E8400-E29B-41D4-A716-446655440000".to_string(), p1.clone())];
-    assert!(is_uuid_or_path_active(&active, "550e8400-e29b-41d4-a716-446655440000", &p2));
-    assert!(is_uuid_or_path_active(&active, "other-uuid", &p1));
-    assert!(is_uuid_or_path_active(&active, "550e8400-e29b-41d4-a716-446655440000", &p1));
-    assert!(!is_uuid_or_path_active(&active, "other-uuid", &p2));
+fn exact_profile_paths_cannot_be_replaced_with_a_device_or_similar_object() {
+    use super::access::matches_path;
+    assert!(matches_path("/org/freedesktop/NetworkManager/Settings/1","Settings"));
+    for name in ["Devices/1","Settings/", "Settings/1/2","Settings/\u{200B}1","Settings/01x","ActiveConnection/4"] {
+        assert!(!matches_path(&format!("{NM_PATH}/{name}"),"Settings"));
+    }
 }
 
 #[test]

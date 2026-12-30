@@ -13,7 +13,7 @@
 mod hosts_actions;
 mod hosts_card;
 mod proxy_card;
-mod vpn_card;
+pub(super) mod vpn_card;
 
 pub(in crate::domains::network_remote) use self::hosts_card::build_hosts_card;
 #[cfg(test)]

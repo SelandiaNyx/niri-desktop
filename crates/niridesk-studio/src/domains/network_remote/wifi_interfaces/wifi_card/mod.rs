@@ -7,20 +7,17 @@ mod weak_widgets;
 
 #[cfg(test)]
 mod tests;
-
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+#[cfg(test)]
+mod widget_tests;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 
 use self::dns_section::build_interfaces_and_dns_section;
-use self::weak_widgets::{WeakWifiWidgets, render_net_state};
-pub(super) use self::weak_widgets::sanitize_nm_error_text;
+pub(super) use self::weak_widgets::{WeakWifiWidgets, sanitize_nm_error_text};
 use super::super::NetSyncHooks;
-use super::helpers::{NetUiRenderer, NetUiRendererSlot, NetUiRendererWeakSlot};
-use super::wifi_actions::{WifiControlsUi, wire_wifi_controls};
+use super::wifi_actions::WirelessCard;
 use crate::domains::{
     DomainCoordinator, build_list, build_list_row, build_section_card, configure_ellipsize,
     safe_icon, set_pointer,
@@ -36,20 +33,32 @@ pub(in crate::domains::network_remote) fn build_wifi_and_interfaces_card(
     sync_hooks: &NetSyncHooks,
     loc: UiLocale,
 ) -> gtk4::Box {
-    let suppress_nm_switch = Rc::new(Cell::new(false));
-
-    let (net_card, _net_actions, net_body) = build_section_card(
+    let (net_card, net_actions, net_body) = build_section_card(
         tr(loc, "无线网络与有线连接", "Wi-Fi & Wired Connections"),
         Some(tr(
             loc,
-            "控制 Wi-Fi 开关、扫描周围热点并查看有线链路及 VPN 隧道连接状态。",
-            "Control Wi-Fi radio, scan nearby wireless networks, and inspect wired and VPN status.",
+            "打开时仅查看网络缓存，扫描需手动发起。首次连接只在本次会话中使用。",
+            "View cached networks and scan on request. New connections last for one session.",
         )),
     );
 
     // Single borderless `.nd-list` unifying connection telemetry, Wi-Fi radio/scan controls, and
     // discovered hotspots (eliminates three-layer card -> subcard -> bordered-row nesting).
     let conn_list = build_list();
+    let refresh = gtk4::Button::with_label(tr(loc, "刷新", "Refresh"));
+    refresh.add_css_class("nd-pill-btn");
+    refresh.set_tooltip_text(Some(tr(
+        loc,
+        "重新读取网络缓存，不发起扫描",
+        "Read the cache without starting a scan",
+    )));
+    let undo = gtk4::Button::with_label(tr(loc, "撤销", "Undo"));
+    undo.add_css_class("nd-pill-btn");
+    undo.set_sensitive(false);
+    set_pointer(&refresh);
+    set_pointer(&undo);
+    net_actions.append(&undo);
+    net_actions.append(&refresh);
 
     // Row 0: Primary connection status & VPN badge
     let telemetry_strip = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
@@ -67,6 +76,7 @@ pub(in crate::domains::network_remote) fn build_wifi_and_interfaces_card(
     let net_primary_lbl = gtk4::Label::new(None);
     net_primary_lbl.add_css_class("nd-row-title");
     net_primary_lbl.set_halign(gtk4::Align::Start);
+    configure_ellipsize(&net_primary_lbl, 32);
 
     let net_sub_lbl = gtk4::Label::new(None);
     net_sub_lbl.add_css_class("nd-caption");
@@ -76,7 +86,7 @@ pub(in crate::domains::network_remote) fn build_wifi_and_interfaces_card(
     net_meta_col.append(&net_primary_lbl);
     net_meta_col.append(&net_sub_lbl);
 
-    let vpn_badge = gtk4::Label::new(Some(tr(loc, "VPN：待命", "VPN: Standby")));
+    let vpn_badge = gtk4::Label::new(Some(tr(loc, "尚未核实", "Not verified")));
     vpn_badge.add_css_class("nd-badge");
     vpn_badge.set_valign(gtk4::Align::Center);
 
@@ -85,7 +95,8 @@ pub(in crate::domains::network_remote) fn build_wifi_and_interfaces_card(
     telemetry_strip.append(&vpn_badge);
     conn_list.append(&telemetry_strip);
 
-    // Row 1: Wi-Fi Radio Switch + Scan icon button + Disconnect button
+    // A labelled active scan must look different from the passive
+    // refresh in the header, even without hovering for a tooltip.
     let wifi_init_on = initial
         .network_status
         .as_ref()
@@ -95,8 +106,8 @@ pub(in crate::domains::network_remote) fn build_wifi_and_interfaces_card(
         tr(loc, "Wi-Fi 无线开关", "Wi-Fi Radio"),
         Some(tr(
             loc,
-            "扫描周边热点，点击热点可连接已保存网络或输入密码认证",
-            "Scan nearby hotspots; select any network to connect or enter a passphrase",
+            "通过指定网卡连接。开关会影响全部无线网卡。",
+            "Connect using the selected adapter. The switch affects all Wi-Fi adapters.",
         )),
         false,
     );
@@ -105,9 +116,9 @@ pub(in crate::domains::network_remote) fn build_wifi_and_interfaces_card(
         .sensitive(initial.network_status.is_some() && !runtime.read_only_mode)
         .valign(gtk4::Align::Center)
         .build();
-    wifi_switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
-        wifi_ctrl_row.title.upcast_ref(),
-    ])]);
+    wifi_switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[wifi_ctrl_row
+        .title
+        .upcast_ref()])]);
     if runtime.read_only_mode {
         wifi_switch.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
     } else {
@@ -119,9 +130,13 @@ pub(in crate::domains::network_remote) fn build_wifi_and_interfaces_card(
     }
     set_pointer(&wifi_switch);
 
-    let scan_wifi_tip = tr(loc, "扫描周边 Wi-Fi 热点", "Scan nearby Wi-Fi networks");
-    let scan_wifi_btn = gtk4::Button::from_icon_name("view-refresh-symbolic");
-    scan_wifi_btn.add_css_class("nd-icon-btn");
+    let scan_wifi_tip = tr(
+        loc,
+        "用可用无线网卡扫描周边热点",
+        "Scan for networks on available Wi-Fi adapters",
+    );
+    let scan_wifi_btn = gtk4::Button::with_label(tr(loc, "扫描", "Scan"));
+    scan_wifi_btn.add_css_class("nd-pill-btn");
     scan_wifi_btn.set_valign(gtk4::Align::Center);
     scan_wifi_btn.set_tooltip_text(Some(scan_wifi_tip));
     scan_wifi_btn.update_property(&[gtk4::accessible::Property::Label(scan_wifi_tip)]);
@@ -156,18 +171,21 @@ pub(in crate::domains::network_remote) fn build_wifi_and_interfaces_card(
 
     let net_feedback_lbl = gtk4::Label::new(Some(tr(
         loc,
-        "点击任意无线热点可直接连接已保存网络或输入密码认证。",
-        "Select any wireless network to activate a saved profile or enter a passphrase.",
+        "选择接入点后，先核对是否已有配置。",
+        "Choose an access point to check for an existing profile.",
     )));
     net_feedback_lbl.add_css_class("nd-caption");
     net_feedback_lbl.set_halign(gtk4::Align::Start);
-    configure_ellipsize(&net_feedback_lbl, 92);
+    net_feedback_lbl.set_wrap(true);
+    net_feedback_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    net_feedback_lbl.set_xalign(0.0);
+    net_feedback_lbl.set_max_width_chars(72);
+    configure_ellipsize(&net_primary_lbl, 38);
+    configure_ellipsize(&net_sub_lbl, 44);
     net_body.append(&net_feedback_lbl);
 
     let iface_holder = build_interfaces_and_dns_section(&net_body, runtime, coord, sync_hooks, loc);
 
-    let render_net_slot: NetUiRendererSlot = Rc::new(RefCell::new(None));
-    let render_net_weak: NetUiRendererWeakSlot = Rc::downgrade(&render_net_slot);
     let weak_wifi = WeakWifiWidgets {
         hero_badge: hero_badge.downgrade(),
         net_primary_lbl: net_primary_lbl.downgrade(),
@@ -177,55 +195,21 @@ pub(in crate::domains::network_remote) fn build_wifi_and_interfaces_card(
         disconnect_btn: disconnect_wifi_btn.downgrade(),
         conn_list: conn_list.downgrade(),
         feedback_lbl: net_feedback_lbl.downgrade(),
+        scan: scan_wifi_btn.downgrade(),
+        undo: undo.downgrade(),
+        refresh: refresh.downgrade(),
     };
-    let render_net_ui: NetUiRenderer = {
-        let rt = runtime.clone();
-        let coord_c = coord.clone();
-        let suppress_nm = Rc::clone(&suppress_nm_switch);
-        let net_slot_w = render_net_weak.clone();
-        let hooks_c = sync_hooks.clone();
-        Rc::new(move |status_opt, aps| {
-            render_net_state(
-                &weak_wifi,
-                status_opt,
-                aps,
-                &rt,
-                &coord_c,
-                &suppress_nm,
-                &net_slot_w,
-                &hooks_c,
-                loc,
-            );
-        })
-    };
-    *render_net_slot.borrow_mut() = Some(Rc::clone(&render_net_ui));
-
-    {
-        let slot_clear = Rc::clone(&render_net_slot);
-        let hook_slot = Rc::clone(&sync_hooks.refresh_interfaces);
-        net_card.connect_destroy(move |_| {
-            *slot_clear.borrow_mut() = None;
-            *iface_holder.borrow_mut() = None;
-            *hook_slot.borrow_mut() = None;
-        });
-    }
-
-    render_net_ui(initial.network_status.as_ref(), &initial.wifi_aps);
-
-    wire_wifi_controls(
-        WifiControlsUi {
-            suppress_nm_switch: &suppress_nm_switch,
-            wifi_switch: &wifi_switch,
-            scan_wifi_btn: &scan_wifi_btn,
-            disconnect_wifi_btn: &disconnect_wifi_btn,
-            net_feedback_lbl: &net_feedback_lbl,
-            render_net_weak: &render_net_weak,
-        },
+    WirelessCard::wire(
         runtime,
         coord,
         sync_hooks,
+        weak_wifi,
+        &refresh,
+        initial.network_status.as_ref(),
         loc,
     );
-
+    net_card.connect_destroy(move |_| {
+        *iface_holder.borrow_mut() = None;
+    });
     net_card
 }

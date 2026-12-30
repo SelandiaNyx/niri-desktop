@@ -208,14 +208,14 @@ fn vpn_classifier_handles_precedence_operstate_case_counts_and_purity() {
     let nm_wifi = NmSavedConnection { name: "WiFi".into(), is_active: true, is_vpn_or_tunnel: false, ..Default::default() };
     for loc in UiLocale::ALL {
         let saved = classify_vpn_signal(&wg_inactive, std::slice::from_ref(&nm_wifi), loc);
-        assert_eq!(saved.badge_kind, BadgeKind::Neutral);
-        assert!(saved.badge_text.starts_with('3'), "badge={}", saved.badge_text);
+        assert_eq!(saved.badge_kind, BadgeKind::Warn);
+        assert!(!saved.badge_text.contains("Saved"));
         assert_pure_view(&saved, loc);
     }
 
-    // Case-insensitive "up" matches; 1 WG + 1 NM active deduplicates via `.max()` and prefers WG name.
+    // Only the exact NM-managed WireGuard netdev is counted once.
     let wg_up = WireGuardInterfaceInfo { interface: " wg0 ".into(), operstate: "uP".into(), ..Default::default() };
-    let nm_up = NmSavedConnection { name: " Office VPN ".into(), is_active: true, is_vpn_or_tunnel: true, ..Default::default() };
+    let nm_up = NmSavedConnection { name: " Office VPN ".into(), conn_type:"wireguard".into(), device:Some("wg0".into()), is_active: true, is_vpn_or_tunnel: true, ..Default::default() };
     let both = classify_vpn_signal(std::slice::from_ref(&wg_up), std::slice::from_ref(&nm_up), UiLocale::EnUs);
     assert_eq!(both.badge_kind, BadgeKind::Ok);
     assert_eq!(both.badge_text, "1 Active");
@@ -232,7 +232,7 @@ fn vpn_classifier_handles_precedence_operstate_case_counts_and_purity() {
     let nm_blank = NmSavedConnection { name: all_ws, is_active: true, is_vpn_or_tunnel: true, ..Default::default() };
     for loc in UiLocale::ALL {
         let fallback_loc = classify_vpn_signal(std::slice::from_ref(&wg_blank), std::slice::from_ref(&nm_blank), loc);
-        assert_eq!(fallback_loc.badge_kind, BadgeKind::Ok);
+        assert_eq!(fallback_loc.badge_kind, BadgeKind::Warn);
         assert_pure_view(&fallback_loc, loc);
     }
 
@@ -241,7 +241,7 @@ fn vpn_classifier_handles_precedence_operstate_case_counts_and_purity() {
         WireGuardInterfaceInfo { interface: "wg0".into(), operstate: "up".into(), ..Default::default() },
         WireGuardInterfaceInfo { interface: "wg1".into(), operstate: "UP".into(), ..Default::default() },
     ];
-    for (loc, expected_badge) in [(UiLocale::ZhCn, "2 在线"), (UiLocale::EnUs, "2 Active")] {
+    for (loc, expected_badge) in [(UiLocale::ZhCn, "已启用 2"), (UiLocale::EnUs, "2 Active")] {
         let multi = classify_vpn_signal(&wg_two, &[], loc);
         assert_eq!(multi.badge_kind, BadgeKind::Ok);
         assert_eq!(multi.badge_text, expected_badge);
@@ -437,7 +437,7 @@ fn vpn_classifier_handles_nm_only_active_inactive_saved_and_bidi_name() {
     for loc in UiLocale::ALL {
         let saved = classify_vpn_signal(&[], std::slice::from_ref(&nm_inactive), loc);
         assert_eq!(saved.badge_kind, BadgeKind::Neutral);
-        assert!(saved.badge_text.starts_with('1'), "badge={}", saved.badge_text);
+        assert_eq!(saved.badge_text, niridesk_design::tr(loc, "未启用", "Inactive"));
         assert_pure_view(&saved, loc);
     }
 
@@ -447,7 +447,7 @@ fn vpn_classifier_handles_nm_only_active_inactive_saved_and_bidi_name() {
         is_vpn_or_tunnel: true,
         ..Default::default()
     };
-    for (loc, expected_badge) in [(UiLocale::ZhCn, "1 在线"), (UiLocale::EnUs, "1 Active")] {
+    for (loc, expected_badge) in [(UiLocale::ZhCn, "已启用 1"), (UiLocale::EnUs, "1 Active")] {
         let active = classify_vpn_signal(&[], std::slice::from_ref(&nm_active), loc);
         assert_eq!(active.badge_kind, BadgeKind::Ok);
         assert_eq!(active.badge_text, expected_badge);

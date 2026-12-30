@@ -318,31 +318,30 @@ fn vpn_classifier_edge_cases_operstate_and_malformed_names() {
     }
     for inactive in [" up ", "up\0", "\u{202E}up", "down", "unknown", ""] {
         let view = classify_vpn_signal(&[mk_wg("wg9", inactive)], &[], UiLocale::EnUs);
-        assert_eq!((view.badge_kind, view.badge_text.as_str()), (BadgeKind::Neutral, "1 Saved"), "operstate={inactive:?}");
+        assert_eq!(view.badge_kind, if inactive=="down" { BadgeKind::Neutral } else { BadgeKind::Warn });
+        assert!(!view.badge_text.contains("Saved"));
     }
 
     // Active non-VPN NM connection must be ignored.
     let wifi_only = classify_vpn_signal(&[], &[mk_nm("HomeWiFi", true, false)], UiLocale::EnUs);
     assert_eq!((wifi_only.badge_kind, wifi_only.badge_text.as_str()), (BadgeKind::Neutral, "Inactive"));
 
-    // NOTE: `active_count = wg_active.len().max(nm_vpn_active.len())` avoids double-counting a
-    // WireGuard interface also tracked by NM, but reports "1 Active" even for 1 WG + 1 unrelated
-    // NM VPN.
+    // A plugin connection and an unrelated enabled interface both count.
     let one_each = classify_vpn_signal(&[mk_wg("wg0", "up")], &[mk_nm("CorpVPN", true, true)], UiLocale::EnUs);
-    assert_eq!((one_each.badge_text.as_str(), one_each.detail_text.as_str()), ("1 Active", "wg0"));
+    assert_eq!((one_each.badge_text.as_str(), one_each.detail_text.as_str()), ("2 Active", "Handshake unverified"));
 
     // Blank active WG falls through to active NM VPN name.
     let fallthrough = classify_vpn_signal(&[mk_wg("   ", "up")], &[mk_nm("  TunnelA  ", true, true)], UiLocale::EnUs);
     assert_eq!((fallthrough.detail_text.as_str(), fallthrough.detail_is_raw), ("TunnelA", true));
 
     let two_nm = classify_vpn_signal(&[], &[mk_nm("V1", true, true), mk_nm("V2", true, true)], UiLocale::ZhCn);
-    assert_eq!((two_nm.badge_text.as_str(), two_nm.detail_is_raw), ("2 在线", false));
+    assert_eq!((two_nm.badge_text.as_str(), two_nm.detail_is_raw), ("已启用 2", false));
     assert_eq!(validate_single_language_copy(UiLocale::ZhCn, &two_nm.detail_text), Ok(()));
 
     // Bidi/control-only WG interface falls back to localized tunnel text instead of raw garbage.
     let bidi_wg = classify_vpn_signal(&[mk_wg("\u{202E}\x07", "up")], &[], UiLocale::EnUs);
     assert!(!bidi_wg.detail_is_raw);
-    assert_eq!(bidi_wg.detail_text, "Encrypted tunnel up");
+    assert_eq!(bidi_wg.detail_text, "Check interfaces");
     let bidi_wg_fallthrough = classify_vpn_signal(&[mk_wg("\u{202E}\x07", "up")], &[mk_nm("\u{202E}Office\x07VPN", true, true)], UiLocale::EnUs);
     assert!(bidi_wg_fallthrough.detail_is_raw);
     assert_eq!(bidi_wg_fallthrough.detail_text, "OfficeVPN");

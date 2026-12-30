@@ -12,10 +12,10 @@ use std::time::Duration;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::net_advanced::ProxyProfile;
+use niridesk_sys::net_advanced::{ProxyProfile,profiles};
 use niridesk_sys::{
     EchoCancelStatus, TimerScope, list_systemd_timers, audio_profiles::probe_echo_cancel_configuration,
-    probe_nm_saved_connections, probe_wireguard_interfaces, SystemProxyConfig, SystemOpsError,
+    probe_wireguard_interfaces, SystemProxyConfig, SystemOpsError,
 };
 
 use super::models_and_classify::{
@@ -25,6 +25,15 @@ use super::models_and_classify::{
 use super::tile_widgets::{CockpitTileWidgets, apply_cockpit_tile_view, build_cockpit_tile};
 use crate::domains::{BadgeKind, DomainCoordinator};
 use crate::runtime::StudioRuntime;
+
+fn unavailable_tunnels(loc: UiLocale) -> CockpitSignalView {
+    CockpitSignalView {
+        badge_kind: BadgeKind::Warn,
+        badge_text: tr(loc, "未知", "Unknown").into(),
+        detail_text: tr(loc, "隧道状态未核实", "Tunnels unverified").into(),
+        detail_is_raw: false,
+    }
+}
 
 fn unavailable_proxy(loc: UiLocale) -> CockpitSignalView {
     CockpitSignalView {
@@ -116,22 +125,21 @@ pub(super) fn attach_cockpit_telemetry_strip(
     let ec_w = cockpit_of(CockpitSignal::EchoCancel);
     let timers_w = cockpit_of(CockpitSignal::ActiveTimers);
     coord.on_hydrated_once(move || {
-        // 1. VPN / WireGuard (`niridesk_sys::net_advanced`)
-        {
-            let tile_w = vpn_w;
+        // 1. Active objects only. Home never opens a saved VPN profile.
+        if rt_c.read_only_mode {
+            apply_cockpit_tile_view(&vpn_w, &unavailable_tunnels(loc));
+        } else {
             coord_c.spawn_scoped(
                 &rt_c,
                 async move {
-                    tokio::time::timeout(Duration::from_secs(4), async {
-                        tokio::join!(probe_wireguard_interfaces(), probe_nm_saved_connections())
-                    })
-                    .await
-                    .unwrap_or_default()
+                    match tokio::time::timeout(Duration::from_secs(4), async {
+                        tokio::join!(probe_wireguard_interfaces(), profiles::active_tunnels())
+                    }).await {
+                        Ok((Ok(wg), Ok(active))) => classify_vpn_signal(&wg, &active, loc),
+                        _ => unavailable_tunnels(loc),
+                    }
                 },
-                move |(wg_ifaces, nm_conns)| {
-                    let view = classify_vpn_signal(&wg_ifaces, &nm_conns, loc);
-                    apply_cockpit_tile_view(&tile_w, &view);
-                },
+                move |view| apply_cockpit_tile_view(&vpn_w, &view),
             );
         }
 

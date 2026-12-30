@@ -2,7 +2,8 @@
 //!
 //! Decomposed into cohesive submodules:
 //! - `startup`: Connection setup, SNI watcher, Polkit agent registration, and initial probes.
-//! - `net_bt_media`: Timeout-bounded NetworkManager, BlueZ, Logind inhibit, and MPRIS controls.
+//! - `network`: Serialized NetworkManager status and explicit scans.
+//! - `net_bt_media`: Timeout-bounded BlueZ, Logind inhibit, and MPRIS controls.
 //! - `tray_power_polkit`: Timeout-bounded SNI/DBusMenu actions, power dispatch, and Polkit auth.
 //! - `notif_relay`: Bounded FIFO `NotificationIdTracker` and notification relay task.
 //! - `tests`: FIFO eviction/sync-tag cleanup and OSD Bidi/control sanitization tests.
@@ -21,12 +22,13 @@ use std::time::Duration;
 
 use niridesk_sys::{
     BluetoothSnapshot, BluezClient, InhibitGuard, LogindManager, MprisController,
-    NetworkManagerClient, PolkitAgentRegistration, PowerProfilesClient,
+    PolkitAgentRegistration, PowerProfilesClient,
 };
 use tokio::sync::{mpsc, watch};
 
 use crate::state::UiEvent;
 
+mod network;
 mod net_bt_media;
 mod notif_relay;
 mod startup;
@@ -42,7 +44,7 @@ pub(super) const SNI_ACTION_TIMEOUT: Duration = Duration::from_secs(4);
 pub(super) struct DbusBridge {
     pub(super) dbus_notif_conn: Option<zbus::Connection>,
     pub(super) sni_conn: Option<zbus::Connection>,
-    pub(super) nm_client: Option<NetworkManagerClient>,
+    pub(super) nm_client: Option<network::NetworkFeed>,
     pub(super) bluez_client: Option<BluezClient>,
     pub(super) latest_bt_tx: watch::Sender<Option<BluetoothSnapshot>>,
     pub(super) latest_bt_rx: watch::Receiver<Option<BluetoothSnapshot>>,

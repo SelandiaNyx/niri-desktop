@@ -1,7 +1,7 @@
 //! Pure unit tests for `daemon::ui_events::system_and_tray` helper logic (no GTK display).
 //!
 //! ## What This File Owns
-//! - Single-locale Wi-Fi auth prompt formatting edge cases (Bidi/controls/Unicode ws/long SSIDs).
+//! - Single-locale Wi-Fi review hint formatting edge cases (Bidi/controls/Unicode ws/long SSIDs).
 //! - Saturating tray item count conversion boundaries and monotonicity.
 //! - Studio `app_id` ASCII case-insensitive matching and rejection of lookalikes/padding/controls.
 //! - Polkit cancel cookie precedence, Unicode whitespace trimming, and fallback invariants.
@@ -14,7 +14,7 @@ use niridesk_design::{CornerProfile, find_preset};
 use niridesk_ipc::{PerfMode, UiLocale};
 
 use super::power_and_polkit::{is_studio_app_id, resolve_polkit_cancel_cookie};
-use super::radio_and_modes::wifi_needs_auth_label;
+use crate::state::wifi_review_label;
 use super::tray_and_calendar::clamp_tray_item_count;
 use crate::daemon::STUDIO_APP_ID;
 use crate::state::next_archetype_preset_id;
@@ -57,50 +57,50 @@ fn unicode_test_tables_satisfy_expected_counts_and_predicates() {
 }
 
 #[test]
-fn wifi_needs_auth_label_formats_clean_single_locale() {
+fn wifi_review_label_formats_clean_single_locale() {
     assert_eq!(
-        wifi_needs_auth_label(UiLocale::ZhCn, "Home-5G"),
-        "连接 Home-5G 需要密码，请在 Studio 网络页输入"
+        wifi_review_label(UiLocale::ZhCn, "Home-5G"),
+        "请在设置中重新选择 · Home-5G"
     );
     assert_eq!(
-        wifi_needs_auth_label(UiLocale::EnUs, "Home-5G"),
-        "Home-5G requires a password — open Studio Network"
+        wifi_review_label(UiLocale::EnUs, "Home-5G"),
+        "Select again in Studio · Home-5G"
     );
-    assert!(!contains_cjk(&wifi_needs_auth_label(UiLocale::EnUs, "Home-5G")));
+    assert!(!contains_cjk(&wifi_review_label(UiLocale::EnUs, "Home-5G")));
 }
 
 #[test]
-fn wifi_needs_auth_label_handles_empty_unicode_and_special_ssids() {
+fn wifi_review_label_handles_empty_unicode_and_special_ssids() {
     assert_eq!(
-        wifi_needs_auth_label(UiLocale::ZhCn, ""),
-        "连接  需要密码，请在 Studio 网络页输入"
+        wifi_review_label(UiLocale::ZhCn, ""),
+        "请在设置中重新选择"
     );
     assert_eq!(
-        wifi_needs_auth_label(UiLocale::EnUs, ""),
-        " requires a password — open Studio Network"
+        wifi_review_label(UiLocale::EnUs, ""),
+        "Select again in Studio"
     );
 
     let unicode_ssid = "Café-5G 🌐";
     assert_eq!(
-        wifi_needs_auth_label(UiLocale::ZhCn, unicode_ssid),
-        "连接 Café-5G 🌐 需要密码，请在 Studio 网络页输入"
+        wifi_review_label(UiLocale::ZhCn, unicode_ssid),
+        "请在设置中重新选择 · Café-5G 🌐"
     );
-    let en_unicode = wifi_needs_auth_label(UiLocale::EnUs, unicode_ssid);
+    let en_unicode = wifi_review_label(UiLocale::EnUs, unicode_ssid);
     assert_eq!(
         en_unicode,
-        "Café-5G 🌐 requires a password — open Studio Network"
+        "Select again in Studio · Café-5G 🌐"
     );
     assert!(!contains_cjk(&en_unicode));
 
     let special_ssid = "a'b\"c&d$e%f\\g/../;rm";
-    assert!(wifi_needs_auth_label(UiLocale::ZhCn, special_ssid).contains(special_ssid));
-    let en_special = wifi_needs_auth_label(UiLocale::EnUs, special_ssid);
+    assert!(wifi_review_label(UiLocale::ZhCn, special_ssid).contains(special_ssid));
+    let en_special = wifi_review_label(UiLocale::EnUs, special_ssid);
     assert!(en_special.contains(special_ssid));
     assert!(!contains_cjk(&en_special));
 }
 
 #[test]
-fn wifi_needs_auth_label_sanitizes_bidi_controls_ws_and_keeps_long_ssids() {
+fn wifi_review_label_sanitizes_bidi_controls_ws_and_keeps_long_ssids() {
     for ch in ALL_17_BIDI
         .iter()
         .copied()
@@ -108,27 +108,27 @@ fn wifi_needs_auth_label_sanitizes_bidi_controls_ws_and_keeps_long_ssids() {
         .chain(all_65_controls())
     {
         let ssid = format!("ap{ch}5g");
-        let zh = wifi_needs_auth_label(UiLocale::ZhCn, &ssid);
-        let en = wifi_needs_auth_label(UiLocale::EnUs, &ssid);
+        let zh = wifi_review_label(UiLocale::ZhCn, &ssid);
+        let en = wifi_review_label(UiLocale::EnUs, &ssid);
         let expected = if ch.is_whitespace() { "ap 5g" } else { "ap5g" };
-        assert_eq!(zh, format!("连接 {expected} 需要密码，请在 Studio 网络页输入"), "{ch:?}");
-        assert_eq!(en, format!("{expected} requires a password — open Studio Network"), "{ch:?}");
+        assert_eq!(zh, format!("请在设置中重新选择 · {expected}"), "{ch:?}");
+        assert_eq!(en, format!("Select again in Studio · {expected}"), "{ch:?}");
         assert!(!contains_cjk(&en), "CJK leaked into EnUs for {ch:?}");
     }
 
     let spoof = "  \u{202E}Cafe\r\n\tFree\x1b[31m\0\u{2066}  ";
     assert_eq!(
-        wifi_needs_auth_label(UiLocale::ZhCn, spoof),
-        "连接 Cafe Free[31m 需要密码，请在 Studio 网络页输入"
+        wifi_review_label(UiLocale::ZhCn, spoof),
+        "请在设置中重新选择 · Cafe Free[31m"
     );
     assert_eq!(
-        wifi_needs_auth_label(UiLocale::EnUs, spoof),
-        "Cafe Free[31m requires a password — open Studio Network"
+        wifi_review_label(UiLocale::EnUs, spoof),
+        "Select again in Studio · Cafe Free[31m"
     );
 
     let long_ssid = "网络📶".repeat(512);
-    let zh_long = wifi_needs_auth_label(UiLocale::ZhCn, &long_ssid);
-    let en_long = wifi_needs_auth_label(UiLocale::EnUs, &long_ssid);
+    let zh_long = wifi_review_label(UiLocale::ZhCn, &long_ssid);
+    let en_long = wifi_review_label(UiLocale::EnUs, &long_ssid);
     assert!(zh_long.contains(&long_ssid));
     assert!(en_long.contains(&long_ssid));
     assert!(zh_long.len() > long_ssid.len());
@@ -440,22 +440,22 @@ fn archetype_preset_cycle_advances_across_all_three_corner_profiles() {
 }
 
 #[test]
-fn wifi_needs_auth_label_preserves_combining_marks_and_non_cjk_scripts() {
+fn wifi_review_label_preserves_combining_marks_and_non_cjk_scripts() {
     let combining = "Cafe\u{0301}-5G";
     assert_eq!(
-        wifi_needs_auth_label(UiLocale::ZhCn, combining),
-        "连接 Cafe\u{0301}-5G 需要密码，请在 Studio 网络页输入"
+        wifi_review_label(UiLocale::ZhCn, combining),
+        "请在设置中重新选择 · Cafe\u{0301}-5G"
     );
-    let en = wifi_needs_auth_label(UiLocale::EnUs, combining);
-    assert_eq!(en, "Cafe\u{0301}-5G requires a password — open Studio Network");
+    let en = wifi_review_label(UiLocale::EnUs, combining);
+    assert_eq!(en, "Select again in Studio · Cafe\u{0301}-5G");
     assert!(!contains_cjk(&en));
 
     let cyrillic = "Домашняя\u{202E}-WiFi\x07";
     assert_eq!(
-        wifi_needs_auth_label(UiLocale::EnUs, cyrillic),
-        "Домашняя-WiFi requires a password — open Studio Network"
+        wifi_review_label(UiLocale::EnUs, cyrillic),
+        "Select again in Studio · Домашняя-WiFi"
     );
-    assert!(!contains_cjk(&wifi_needs_auth_label(UiLocale::EnUs, cyrillic)));
+    assert!(!contains_cjk(&wifi_review_label(UiLocale::EnUs, cyrillic)));
 }
 
 #[test]

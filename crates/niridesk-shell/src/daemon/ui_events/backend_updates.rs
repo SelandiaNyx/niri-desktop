@@ -109,12 +109,12 @@ pub(super) fn handle_backend_update_event(
         UiEvent::NetworkUpdated {
             status,
             access_points,
+            cache,
+            scan,
         } => {
             {
                 let mut guard = rc_coord.borrow_mut();
-                guard.model.network_status = status;
-                guard.model.wifi_aps = access_points;
-                guard.model.wifi_scanning = false;
+                guard.model.receive_wifi(status, access_points, cache, scan);
                 guard.rail.sync_from_model(&guard.model);
                 guard.stage_rail_dirty = true;
                 if guard.is_quick_deck_open() {

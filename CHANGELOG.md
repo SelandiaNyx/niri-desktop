@@ -5,6 +5,12 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Wireless connections and tunnels
+
+- Review saved wired, wireless and tunnel connections in Studio. Verify the device and live state before offering undo. Changing autoconnect keeps other settings intact. The irreversible delete action has been removed.
+- Scan on request. Confirm roaming separately for unpinned networks. New connections are temporary and limited to the selected access point, device and account. An encrypted connection can obtain a one-time answer from Studio without placing the password in the profile.
+- The quick panel opens Studio for network changes. WireGuard counters come from public network interface attributes. No peer or key dump is requested.
+
 ### Local configuration recovery and desktop preferences
 
 - Review selected Niri changes before restoring them. Each intermediate configuration must validate. Keep a private recovery record of verified writes and support restoring a removed backup before permanent deletion.

@@ -20,78 +20,55 @@ use niridesk_sys::{
 use super::cockpit_types::CockpitSignalView;
 use crate::domains::BadgeKind;
 
-/// Classify live WireGuard + NetworkManager VPN state into a crisp cockpit indicator.
+/// Count interface and activation state, never claim a valid handshake or
+/// a saved profile count. Kernel names are case-sensitive. A plugin VPN
+/// on the same uplink as another tunnel is still its own connection.
 pub fn classify_vpn_signal(
     wg_ifaces: &[WireGuardInterfaceInfo],
     nm_conns: &[NmSavedConnection],
     loc: UiLocale,
 ) -> CockpitSignalView {
-    let wg_active: Vec<&WireGuardInterfaceInfo> = wg_ifaces
-        .iter()
-        .filter(|w| w.operstate.eq_ignore_ascii_case("up"))
-        .collect();
-    let nm_vpn_saved: Vec<&NmSavedConnection> = nm_conns
-        .iter()
-        .filter(|c| c.is_vpn_or_tunnel)
-        .collect();
-    let nm_vpn_active: Vec<&&NmSavedConnection> =
-        nm_vpn_saved.iter().filter(|c| c.is_active).collect();
-
-    let active_count = wg_active.len().max(nm_vpn_active.len());
-    let saved_count = nm_vpn_saved.len().max(wg_ifaces.len());
-
-    if active_count > 0 {
-        let badge_text = match loc {
-            UiLocale::ZhCn => format!("{active_count} 在线"),
-            UiLocale::EnUs => format!("{active_count} Active"),
+    let mut active = Vec::new();
+    let mut wg = std::collections::BTreeSet::new();
+    let mut unknown = false;
+    for device in wg_ifaces {
+        if device.operstate.eq_ignore_ascii_case("down") { continue }
+        let name = sanitize_single_line(&device.interface, 48);
+        if !device.operstate.eq_ignore_ascii_case("up") || name.is_empty() {
+            unknown = true;
+        } else if wg.insert(name.clone()) {
+            active.push(name);
+        }
+    }
+    for row in nm_conns.iter().filter(|row| row.is_active && row.is_vpn_or_tunnel) {
+        if row.conn_type == "wireguard"
+            && row.device.as_deref().is_some_and(|name| wg.contains(name)) {
+            continue;
+        }
+        active.push(sanitize_single_line(&row.name, 80));
+    }
+    let count = active.len();
+    if count == 0 {
+        let (badge_kind, badge, detail) = if unknown {
+            (BadgeKind::Warn, tr(loc, "未知", "Unknown"), tr(loc,"请检查接口","Check interfaces"))
+        } else {
+            (BadgeKind::Neutral, tr(loc,"未启用","Inactive"), tr(loc,"未发现活动隧道","No active tunnels"))
         };
-        if active_count == 1 {
-            if let Some(wg) = wg_active.first() {
-                let clean = sanitize_single_line(&wg.interface, usize::MAX);
-                if !clean.is_empty() {
-                    return CockpitSignalView {
-                        badge_kind: BadgeKind::Ok,
-                        badge_text,
-                        detail_text: clean,
-                        detail_is_raw: true,
-                    };
-                }
-            }
-            if let Some(nm) = nm_vpn_active.first() {
-                let clean = sanitize_single_line(&nm.name, usize::MAX);
-                if !clean.is_empty() {
-                    return CockpitSignalView {
-                        badge_kind: BadgeKind::Ok,
-                        badge_text,
-                        detail_text: clean,
-                        detail_is_raw: true,
-                    };
-                }
-            }
-        }
-        CockpitSignalView {
-            badge_kind: BadgeKind::Ok,
-            badge_text,
-            detail_text: tr(loc, "加密隧道运行中", "Encrypted tunnel up").to_string(),
-            detail_is_raw: false,
-        }
-    } else if saved_count > 0 {
-        CockpitSignalView {
-            badge_kind: BadgeKind::Neutral,
-            badge_text: match loc {
-                UiLocale::ZhCn => format!("{saved_count} 已保存"),
-                UiLocale::EnUs => format!("{saved_count} Saved"),
-            },
-            detail_text: tr(loc, "未连接 · 点击启用", "Disconnected · Open").to_string(),
-            detail_is_raw: false,
-        }
-    } else {
-        CockpitSignalView {
-            badge_kind: BadgeKind::Neutral,
-            badge_text: tr(loc, "未启用", "Inactive").to_string(),
-            detail_text: tr(loc, "暂无隧道配置", "No tunnels saved").to_string(),
-            detail_is_raw: false,
-        }
+        return CockpitSignalView {
+            badge_kind, badge_text: badge.into(), detail_text: detail.into(), detail_is_raw: false,
+        };
+    }
+    let show_name = count == 1 && !active[0].is_empty();
+    CockpitSignalView {
+        badge_kind: if unknown { BadgeKind::Warn } else { BadgeKind::Ok },
+        badge_text: match loc {
+            UiLocale::ZhCn => format!("已启用 {count}"),
+            UiLocale::EnUs => format!("{count} Active"),
+        },
+        detail_text: if show_name { active.remove(0) } else {
+            tr(loc, "未核实握手", "Handshake unverified").into()
+        },
+        detail_is_raw: show_name,
     }
 }
 

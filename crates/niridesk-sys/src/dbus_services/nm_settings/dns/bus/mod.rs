@@ -8,14 +8,19 @@ mod update;
 #[cfg(test)]
 mod tests;
 
+use super::super::access::{Server, matches_path, uuid_valid};
+#[cfg(test)]
+use super::super::types_and_encode::NM_BUS;
 use super::super::types_and_encode::{
-    MAX_NM_ACTIVE_CONNECTIONS, NM_ACTIVE_IFACE, NM_BUS, NM_DEVICE_IFACE, NM_IFACE, NM_PATH,
+    MAX_NM_ACTIVE_CONNECTIONS, NM_ACTIVE_IFACE, NM_DEVICE_IFACE, NM_IFACE, NM_PATH,
     validate_nm_connection_name_dbus,
 };
 use super::{DnsDevice, DnsIssue};
 use crate::dbus_services::passive::{Service, connect_local};
 use std::time::Duration;
-use zbus::{Connection, OwnedObjectPath, Proxy, fdo::DBusProxy};
+#[cfg(test)]
+use zbus::fdo::DBusProxy;
+use zbus::{Connection, OwnedObjectPath, Proxy};
 
 pub(super) const READ_TIMEOUT: Duration = Duration::from_secs(6);
 
@@ -65,22 +70,7 @@ pub(super) async fn discover() -> Result<Vec<DnsDevice>, DnsIssue> {
 
 impl<'a> Broker<'a> {
     pub(super) async fn open(connection: &'a Connection) -> Result<Self, DnsIssue> {
-        let service = Service::existing(connection, NM_BUS)
-            .await
-            .map_err(denied)?;
-        let bus = DBusProxy::new(connection).await.map_err(denied)?;
-        let id = bus.get_id().await.map_err(denied)?.to_string();
-        let owner = {
-            let nm = service.proxy(NM_PATH, NM_IFACE).await.map_err(denied)?;
-            let uid = bus
-                .get_connection_unix_user(nm.destination().clone())
-                .await
-                .map_err(denied)?;
-            if uid != 0 {
-                return Err(DnsIssue::Unavailable);
-            }
-            nm.destination().to_string()
-        };
+        let Server { service, id, owner } = Server::open(connection).await.map_err(denied)?;
         Ok(Self { service, id, owner })
     }
 
@@ -201,27 +191,4 @@ pub(super) fn unique(devices: &[DnsDevice]) -> Result<(), DnsIssue> {
         }
     }
     Ok(())
-}
-
-fn matches_path(path: &str, kind: &str) -> bool {
-    let Some(tail) = path
-        .strip_prefix(NM_PATH)
-        .and_then(|s| s.strip_prefix('/'))
-        .and_then(|s| s.strip_prefix(kind))
-        .and_then(|s| s.strip_prefix('/'))
-    else {
-        return false;
-    };
-    !tail.is_empty() && tail.len() <= 32 && tail.bytes().all(|b| b.is_ascii_digit())
-}
-
-fn uuid_valid(uuid: &str) -> bool {
-    uuid.len() == 36
-        && uuid.bytes().enumerate().all(|(i, b)| {
-            if matches!(i, 8 | 13 | 18 | 23) {
-                b == b'-'
-            } else {
-                b.is_ascii_hexdigit()
-            }
-        })
 }

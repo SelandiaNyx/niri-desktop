@@ -55,11 +55,8 @@ pub(super) async fn dispatch_backend_command(
         BackendCommand::SetNightLight { enabled, kelvin } => {
             rt.audio_disp.set_night_light(enabled, kelvin);
         }
-        BackendCommand::SetWifiEnabled(enabled) => rt.dbus.set_wifi_enabled(enabled).await,
-        BackendCommand::RequestWifiScan => rt.dbus.request_wifi_scan().await,
-        BackendCommand::ConnectWifi { ssid } => rt.dbus.connect_wifi(&ssid).await,
-        BackendCommand::DisconnectWifi => rt.dbus.disconnect_wifi().await,
-        BackendCommand::RefreshNetwork => rt.dbus.refresh_network().await,
+        BackendCommand::RequestWifiScan(revision) => rt.dbus.request_wifi_scan(revision),
+        BackendCommand::RefreshNetwork => rt.dbus.refresh_network(),
         BackendCommand::SetBluetoothPowered(powered) => {
             rt.dbus.set_bluetooth_powered(powered).await;
         }

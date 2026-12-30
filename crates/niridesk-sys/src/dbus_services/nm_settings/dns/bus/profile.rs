@@ -66,56 +66,8 @@ pub(in super::super) fn inspect_settings(
     DnsPolicy::read(map)
 }
 
-fn version_at_least(raw: &str, required: u32) -> bool {
-    let mut parts = raw.split('.');
-    let major = parts.next().and_then(|v| v.parse::<u32>().ok());
-    let minor = parts.next().and_then(|v| v.parse::<u32>().ok());
-    matches!((major,minor),(Some(1),Some(v)) if v>=required)
-}
-
-pub(in super::super) fn allowed(
-    rights: &HashMap<String, String>,
-    saved: Option<&NmSettingsMap>,
-) -> bool {
-    let permitted = |key: &str| matches!(rights.get(key).map(String::as_str), Some("yes" | "auth"));
-    let Some(map) = saved else {
-        return permitted("org.freedesktop.NetworkManager.network-control");
-    };
-    // Mirror NM's get_update_modify_permission. The DNS patch cannot
-    // change the ACL, so both permission lists must have the same size.
-    // A shared profile must never borrow the permission for a private one.
-    let Some(connection) = map.get("connection") else {
-        return false;
-    };
-    let count = if let Some(raw) = connection.get("permissions") {
-        let Some(users) = raw
-            .try_clone()
-            .ok()
-            .and_then(|v| Vec::<String>::try_from(v).ok())
-        else {
-            return false;
-        };
-        if users.len() > 512
-            || users.iter().any(|s| {
-                let Some(name) = s.strip_prefix("user:") else {
-                    return true;
-                };
-                let name = name.strip_suffix(':').unwrap_or(name);
-                name.is_empty() || name.contains(':') || name.chars().any(char::is_control)
-            })
-        {
-            return false;
-        }
-        users.len()
-    } else {
-        0
-    };
-    if count == 1 {
-        permitted("org.freedesktop.NetworkManager.settings.modify.own")
-    } else {
-        permitted("org.freedesktop.NetworkManager.settings.modify.system")
-    }
-}
+pub(in super::super) use super::super::super::access::allowed;
+use super::super::super::access::version_at_least;
 
 impl Broker<'_> {
     async fn addresses(&self, dev: &Proxy<'_>) -> Option<Effective> {

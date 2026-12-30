@@ -15,6 +15,8 @@
 //! - **Backward compatibility**: Re-exports every previously public symbol from `crate::state::*`.
 //! - **Explicitly does NOT touch**: Never performs GTK widget construction or blocking D-Bus I/O.
 
+mod wifi;
+pub(crate) use wifi::{WifiCache, wifi_review_label};
 mod brightness;
 pub(crate) use brightness::brightness_issue;
 mod clipboard_queue;

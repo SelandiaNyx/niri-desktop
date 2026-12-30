@@ -453,7 +453,7 @@ use tokio::net::UnixStream;
         assert_eq!(classify_nm_wifi_security(0, 0, 0), WifiSecurity::Open);
         assert_eq!(classify_nm_wifi_security(0x1, 0, 0), WifiSecurity::Wep);
         assert_eq!(classify_nm_wifi_security(0x2, 0, 0), WifiSecurity::Open);
-        assert_eq!(classify_nm_wifi_security(0x1, 0x100, 0), WifiSecurity::Wpa2);
+        assert_eq!(classify_nm_wifi_security(0x1, 0x100, 0), WifiSecurity::Wpa);
         assert_eq!(classify_nm_wifi_security(0x1, 0, 0x100), WifiSecurity::Wpa2);
         assert_eq!(classify_nm_wifi_security(0x1, 0x100, 0x400), WifiSecurity::Wpa3);
         assert_eq!(classify_nm_wifi_security(0x1, 0x200, 0x400), WifiSecurity::Enterprise);

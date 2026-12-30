@@ -1,11 +1,10 @@
-//! Timeout-bounded NetworkManager, BlueZ, systemd-logind inhibit, and MPRIS controls,
+//! Timeout-bounded BlueZ, systemd-logind inhibit, and MPRIS controls,
 //! plus Bidi-safe OSD media metadata sanitization.
 
 use std::time::Duration;
 
 use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
-use niridesk_sys::{BluetoothSnapshot, BluezClient, NetworkManagerClient};
-use tokio::sync::mpsc;
+use niridesk_sys::{BluetoothSnapshot, BluezClient};
 
 use super::{DBUS_OP_TIMEOUT, DbusBridge};
 use crate::state::UiEvent;
@@ -52,62 +51,6 @@ pub(super) fn sanitize_osd_text(raw: &str, max_chars: usize) -> String {
 }
 
 impl DbusBridge {
-    pub(in crate::backend) async fn set_wifi_enabled(&self, enabled: bool) {
-        if let Some(ref nm) = self.nm_client {
-            let _ = tokio::time::timeout(DBUS_OP_TIMEOUT, nm.set_wifi_enabled(enabled)).await;
-            publish_network_snapshot(nm, &self.ui_tx).await;
-        } else {
-            let _ = self.ui_tx.send(UiEvent::NetworkUpdated {
-                status: None,
-                access_points: Vec::new(),
-            });
-        }
-    }
-
-    pub(in crate::backend) async fn request_wifi_scan(&self) {
-        if let Some(ref nm) = self.nm_client {
-            let _ = tokio::time::timeout(DBUS_OP_TIMEOUT, nm.request_wifi_scan()).await;
-            publish_network_snapshot(nm, &self.ui_tx).await;
-        } else {
-            // Clear `wifi_scanning` cleanly when NetworkManager is absent (`iwd`/`systemd-networkd`).
-            let _ = self.ui_tx.send(UiEvent::NetworkUpdated {
-                status: None,
-                access_points: Vec::new(),
-            });
-        }
-    }
-
-    pub(in crate::backend) async fn connect_wifi(&self, ssid: &str) {
-        if let Some(ref nm) = self.nm_client {
-            match tokio::time::timeout(DBUS_OP_TIMEOUT, nm.connect_wifi(ssid, None)).await {
-                Ok(Ok(_)) => {}
-                Ok(Err(err)) => {
-                    tracing::debug!(?err, ssid, "QuickDeck open/saved Wi-Fi connect failed");
-                    let _ = self
-                        .ui_tx
-                        .send(UiEvent::WifiConnectNeedsAuth(ssid.to_string()));
-                }
-                Err(_) => {
-                    tracing::debug!(ssid, "QuickDeck Wi-Fi connect timed out");
-                }
-            }
-            publish_network_snapshot(nm, &self.ui_tx).await;
-        }
-    }
-
-    pub(in crate::backend) async fn disconnect_wifi(&self) {
-        if let Some(ref nm) = self.nm_client {
-            let _ = tokio::time::timeout(DBUS_OP_TIMEOUT, nm.disconnect_wifi()).await;
-            publish_network_snapshot(nm, &self.ui_tx).await;
-        }
-    }
-
-    pub(in crate::backend) async fn refresh_network(&self) {
-        if let Some(ref nm) = self.nm_client {
-            publish_network_snapshot(nm, &self.ui_tx).await;
-        }
-    }
-
     pub(in crate::backend) async fn set_bluetooth_powered(&self, powered: bool) {
         if let Some(ref bz) = self.bluez_client {
             let _ = tokio::time::timeout(DBUS_OP_TIMEOUT, bz.set_powered(powered)).await;
@@ -248,23 +191,4 @@ impl DbusBridge {
             let _ = self.ui_tx.send(UiEvent::MprisUpdated(track));
         }
     }
-}
-
-pub(super) async fn publish_network_snapshot(
-    nm: &NetworkManagerClient,
-    ui_tx: &mpsc::UnboundedSender<UiEvent>,
-) {
-    let status = tokio::time::timeout(DBUS_OP_TIMEOUT, nm.status())
-        .await
-        .ok()
-        .and_then(Result::ok);
-    let access_points = tokio::time::timeout(DBUS_OP_TIMEOUT, nm.list_access_points())
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default();
-    let _ = ui_tx.send(UiEvent::NetworkUpdated {
-        status,
-        access_points,
-    });
 }

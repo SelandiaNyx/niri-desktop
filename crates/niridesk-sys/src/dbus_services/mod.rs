@@ -40,11 +40,7 @@ pub use mpris_client::{
 pub use network_manager::{
     NetworkManagerClient, NetworkStatus, WifiAccessPoint, WifiSecurity, classify_nm_wifi_security,
 };
-pub use nm_settings::{
-    delete_nm_saved_connection_dbus, probe_nm_devices_dbus,
-    probe_nm_saved_connections_dbus, set_nm_connection_active_dbus,
-    set_nm_connection_autoconnect_dbus,
-};
+pub use nm_settings::probe_nm_devices_dbus;
 pub use polkit_agent::{
     POLKIT_AGENT_OBJECT_PATH, PolkitAgentEvent, PolkitAgentRegistration, PolkitAuthPrompt,
     PolkitHelperOutcome, authenticate_polkit_cookie, extract_polkit_usernames,

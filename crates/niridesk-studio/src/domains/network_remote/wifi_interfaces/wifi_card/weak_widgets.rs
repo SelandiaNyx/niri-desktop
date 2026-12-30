@@ -1,21 +1,13 @@
 //! Weak Wi-Fi controls and sanitized labels. DNS uses snapshots of an
 //! explicitly selected device and has its own generation and lifetime.
 
-use std::cell::Cell;
-use std::rc::Rc;
-
+use crate::domains::sanitize::is_bidi_or_invisible_format;
+use crate::domains::{BadgeKind, set_badge_state};
 use gtk4::glib;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{NetworkStatus,WifiAccessPoint};
-
-use super::super::super::NetSyncHooks;
-use super::super::helpers::NetUiRendererWeakSlot;
-use super::super::list_builders::rebuild_wifi_list;
-use crate::domains::sanitize::is_bidi_or_invisible_format;
-use crate::domains::{BadgeKind, DomainCoordinator, set_badge_state};
-use crate::runtime::StudioRuntime;
+use niridesk_sys::NetworkStatus;
 
 const MAX_NM_DISPLAY_CHARS: usize = 64;
 const MAX_NM_ERROR_CHARS: usize = 200;
@@ -73,7 +65,11 @@ pub(super) fn format_wifi_hardware_subtitle(
     match loc {
         UiLocale::ZhCn => format!(
             "无线硬件：{} · 可见热点：{} 个",
-            if hw_enabled { "已就绪" } else { "硬件锁定" },
+            if hw_enabled {
+                "已就绪"
+            } else {
+                "硬件锁定"
+            },
             ap_count
         ),
         UiLocale::EnUs => format!(
@@ -84,124 +80,100 @@ pub(super) fn format_wifi_hardware_subtitle(
     }
 }
 
-pub(super) struct WeakWifiWidgets {
-    pub(super) hero_badge: glib::WeakRef<gtk4::Label>,
-    pub(super) net_primary_lbl: glib::WeakRef<gtk4::Label>,
-    pub(super) net_sub_lbl: glib::WeakRef<gtk4::Label>,
-    pub(super) vpn_badge: glib::WeakRef<gtk4::Label>,
-    pub(super) wifi_switch: glib::WeakRef<gtk4::Switch>,
-    pub(super) disconnect_btn: glib::WeakRef<gtk4::Button>,
-    pub(super) conn_list: glib::WeakRef<gtk4::Box>,
-    pub(super) feedback_lbl: glib::WeakRef<gtk4::Label>,
+#[derive(Clone)]
+pub(in crate::domains::network_remote::wifi_interfaces) struct WeakWifiWidgets {
+    pub hero_badge: glib::WeakRef<gtk4::Label>,
+    pub net_primary_lbl: glib::WeakRef<gtk4::Label>,
+    pub net_sub_lbl: glib::WeakRef<gtk4::Label>,
+    pub vpn_badge: glib::WeakRef<gtk4::Label>,
+    pub wifi_switch: glib::WeakRef<gtk4::Switch>,
+    pub disconnect_btn: glib::WeakRef<gtk4::Button>,
+    pub conn_list: glib::WeakRef<gtk4::Box>,
+    pub feedback_lbl: glib::WeakRef<gtk4::Label>,
+    pub scan: glib::WeakRef<gtk4::Button>,
+    pub refresh: glib::WeakRef<gtk4::Button>,
+    pub undo: glib::WeakRef<gtk4::Button>,
 }
 
-// Single internal call site (`wifi_card::mod`); passes 9 distinct widget/status/runtime/hook handles directly.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn render_net_state(
-    w: &WeakWifiWidgets,
-    status_opt: Option<&NetworkStatus>,
-    aps: &[WifiAccessPoint],
-    rt: &StudioRuntime,
-    coord: &DomainCoordinator,
-    suppress_nm: &Rc<Cell<bool>>,
-    net_slot_w: &NetUiRendererWeakSlot,
-    hooks: &NetSyncHooks,
-    loc: UiLocale,
-) {
-    let (
-        Some(hero_badge),
-        Some(net_primary_lbl),
-        Some(net_sub_lbl),
-        Some(vpn_badge),
-        Some(wifi_switch),
-        Some(disconnect_btn),
-        Some(conn_list),
-        Some(feedback_lbl),
-    ) = (
-        w.hero_badge.upgrade(),
-        w.net_primary_lbl.upgrade(),
-        w.net_sub_lbl.upgrade(),
-        w.vpn_badge.upgrade(),
-        w.wifi_switch.upgrade(),
-        w.disconnect_btn.upgrade(),
-        w.conn_list.upgrade(),
-        w.feedback_lbl.upgrade(),
-    )
-    else {
-        return;
-    };
-
-    if let Some(st) = status_opt {
-        suppress_nm.set(true);
-        wifi_switch.set_sensitive(!rt.read_only_mode);
-        wifi_switch.set_active(st.wifi_enabled);
-        wifi_switch.set_state(st.wifi_enabled);
-        suppress_nm.set(false);
-        disconnect_btn.set_sensitive(!rt.read_only_mode && st.connected && st.wifi_enabled);
-
-        if st.connected {
-            net_primary_lbl.set_text(tr(loc, "主干互联网连接正常", "Internet Connection Active"));
-            set_badge_state(
-                &hero_badge,
-                BadgeKind::Ok,
-                tr(loc, "网络已连通", "Connected"),
-            );
-        } else {
-            net_primary_lbl.set_text(tr(loc, "当前未连接网络", "Network Disconnected"));
-            set_badge_state(&hero_badge, BadgeKind::Warn, tr(loc, "离线", "Offline"));
+impl WeakWifiWidgets {
+    pub fn mapped(&self) -> bool {
+        self.refresh.upgrade().is_some_and(|w| w.is_mapped())
+    }
+    pub fn lock(&self, locked: bool) {
+        if let Some(list) = self.conn_list.upgrade() {
+            list.set_sensitive(!locked);
         }
-
-        net_sub_lbl.set_text(&format_wifi_hardware_subtitle(
-            st.wifi_hardware_enabled,
-            aps.len(),
-            loc,
-        ));
-
-        if st.vpn_active {
-            set_badge_state(
-                &vpn_badge,
-                BadgeKind::Ok,
-                tr(loc, "VPN：已连接", "VPN: Active"),
-            );
-        } else {
-            set_badge_state(
-                &vpn_badge,
-                BadgeKind::Neutral,
-                tr(loc, "VPN：待命", "VPN: Standby"),
-            );
+        if let Some(btn) = self.refresh.upgrade() {
+            btn.set_sensitive(!locked);
         }
-    } else {
-        suppress_nm.set(true);
-        wifi_switch.set_active(false);
-        wifi_switch.set_state(false);
-        wifi_switch.set_sensitive(false);
-        suppress_nm.set(false);
-        disconnect_btn.set_sensitive(false);
-        set_badge_state(
-            &hero_badge,
-            BadgeKind::Warn,
-            tr(loc, "网络服务未连接", "NetworkManager Unavailable"),
-        );
-        net_primary_lbl.set_text(tr(
-            loc,
-            "未检测到 NetworkManager 服务",
-            "NetworkManager Unavailable",
-        ));
-        net_sub_lbl.set_text(tr(
-            loc,
-            "未连接到系统 NetworkManager D-Bus 服务，无法管理在线网络。",
-            "Not connected to NetworkManager system bus.",
-        ));
+        if locked && let Some(btn) = self.undo.upgrade() {
+            btn.set_sensitive(false);
+        }
     }
 
-    rebuild_wifi_list(
-        &conn_list,
-        aps,
-        rt,
-        &feedback_lbl,
-        coord,
-        net_slot_w,
-        hooks,
-        loc,
-    );
+    pub fn status(&self, st: Option<&NetworkStatus>, count: Option<usize>, loc: UiLocale) {
+        let (Some(hero), Some(primary), Some(secondary), Some(vpn)) = (
+            self.hero_badge.upgrade(),
+            self.net_primary_lbl.upgrade(),
+            self.net_sub_lbl.upgrade(),
+            self.vpn_badge.upgrade(),
+        ) else {
+            return;
+        };
+        primary.remove_css_class("nd-user-content");
+        let Some(st) = st else {
+            set_badge_state(
+                &hero,
+                BadgeKind::Warn,
+                tr(loc, "网络状态未知", "Network state unknown"),
+            );
+            set_badge_state(
+                &vpn,
+                BadgeKind::Warn,
+                tr(loc, "隧道状态未知", "Tunnel state unknown"),
+            );
+            primary.set_text(tr(loc, "未能读取网络状态", "Network state unavailable"));
+            secondary.set_text(tr(loc, "可刷新重试", "Refresh to try again"));
+            return;
+        };
+        let (kind, label) = if st.connected {
+            (BadgeKind::Ok, tr(loc, "网络已连接", "Network connected"))
+        } else if matches!(st.nm_state, 30 | 40) {
+            (
+                BadgeKind::Warn,
+                tr(loc, "连接正在切换", "Connection changing"),
+            )
+        } else {
+            (BadgeKind::Neutral, tr(loc, "未连接网络", "Disconnected"))
+        };
+        set_badge_state(&hero, kind, label);
+        if let Some(name) = st.active_ssid.as_deref() {
+            primary.add_css_class("nd-user-content");
+            primary.set_text(&sanitize_nm_display_name(name));
+        } else {
+            primary.set_text(label);
+        }
+        if let Some(count) = count {
+            secondary.set_text(&format_wifi_hardware_subtitle(
+                st.wifi_hardware_enabled,
+                count,
+                loc,
+            ));
+        } else {
+            secondary.set_text(tr(
+                loc,
+                "热点列表尚未核实",
+                "Access point list not verified",
+            ));
+        }
+        if st.vpn_active {
+            set_badge_state(&vpn, BadgeKind::Ok, tr(loc, "隧道已启用", "Tunnel active"));
+        } else {
+            set_badge_state(
+                &vpn,
+                BadgeKind::Neutral,
+                tr(loc, "未确认有活动隧道", "No confirmed tunnel"),
+            );
+        }
+    }
 }

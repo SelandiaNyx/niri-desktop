@@ -1,7 +1,7 @@
 //! Connectivity & Wireless Peripheral Batteries Section for `Quick Control Deck`.
 //!
 //! ## What This Module Owns
-//! - Bento Row 0 Wi-Fi toggle tile + inline SSID scanner/connector drawer (`drawers.rs`).
+//! - Bento Row 0 Wi-Fi review tile + inline access point cache and explicit scan (`drawers.rs`).
 //! - Bento Row 0 Bluetooth power tile + inline paired device connect/disconnect drawer (`drawers.rs`).
 //! - Glanceable Wireless Peripheral Batteries card (`wireless_batteries.rs`) displaying UPower,
 //!   kernel HID, BlueZ, and Razer `hidraw` peripheral battery levels with udev quick-fix CTA.
@@ -21,6 +21,8 @@ mod wireless_batteries;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wifi_tests;
 
 use std::cell::Cell;
 
@@ -88,7 +90,7 @@ impl ConnectivitySection {
             rev_dur,
             jump_icon,
             "net-wifi",
-            UiEvent::ToggleWifiRadio,
+            None,
             &ui_tx,
         );
         bento_grid.attach(&wifi.card, 0, 0, 1, 1);
@@ -98,7 +100,7 @@ impl ConnectivitySection {
             rev_dur,
             jump_icon,
             "net-bluetooth",
-            UiEvent::ToggleBluetoothPower,
+            Some(UiEvent::ToggleBluetoothPower),
             &ui_tx,
         );
         bento_grid.attach(&bt.card, 1, 0, 1, 1);
@@ -203,14 +205,14 @@ impl ConnectivitySection {
         self.wifi_title.set_text(tr(loc, "无线网络", "Wi-Fi"));
         set_accessible_tooltip(
             &self.wifi_toggle_btn,
-            tr(loc, "点击切换无线开关", "Click to toggle Wi-Fi"),
+            tr(loc, "在设置中管理无线网络", "Manage Wi-Fi in Studio"),
         );
         set_accessible_tooltip(
             &self.wifi_expand_btn,
             tr(
                 loc,
-                "展开或收起 Wi-Fi 热点扫描列表",
-                "Expand or collapse Wi-Fi network drawer",
+                "展开或收起无线热点缓存",
+                "Expand or collapse cached Wi-Fi networks",
             ),
         );
         set_accessible_tooltip(
@@ -283,7 +285,7 @@ fn build_connectivity_tile(
     rev_dur: u32,
     jump_icon: &str,
     studio_card_id: &'static str,
-    toggle_event: UiEvent,
+    toggle_event: Option<UiEvent>,
     ui_tx: &UnboundedSender<UiEvent>,
 ) -> ConnectivityTileWidgets {
     let card = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
@@ -306,7 +308,11 @@ fn build_connectivity_tile(
     {
         let tx = ui_tx.clone();
         toggle_btn.connect_clicked(move |_| {
-            let _ = tx.send(toggle_event.clone());
+            if let Some(event) = &toggle_event {
+                let _ = tx.send(event.clone());
+            } else {
+                send_open_studio_card(&tx, StudioTab::NetworkRemote, studio_card_id);
+            }
         });
     }
 

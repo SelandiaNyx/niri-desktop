@@ -6,9 +6,8 @@
 //!   for clipboard copy, and localized error/overflow formatters.
 //! - **Does NOT own**: GTK widget construction (`interface_list.rs`, `wifi_list.rs`) or async
 //!   NetworkManager actions (`wifi_row_actions.rs`).
-//! - **Safety**: Never apply [`sanitize_wifi_display_text`] to raw SSIDs passed to
-//!   `NetworkManagerClient::connect_wifi` or to raw IP addresses written to the clipboard. Pure,
-//!   zero `unsafe`, zero panicking paths.
+//! - **Safety**: Display strings never identify D-Bus objects. Failure copy only receives a fixed,
+//!   localized issue message. Address copying is separate from wireless authorization.
 
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
@@ -89,14 +88,18 @@ pub(super) fn extract_primary_ipv4(raw_addr: &str) -> String {
 
 /// Category for localized Wi-Fi action failure messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum WifiErrorKind {
+pub(in crate::domains::network_remote::wifi_interfaces) enum WifiErrorKind {
     Disconnect,
     OpenConnect,
     PskConnect,
 }
 
 /// Format a localized Wi-Fi error string with Bidi/control sanitization applied to backend output.
-pub(super) fn format_wifi_error(err: &str, kind: WifiErrorKind, locale: UiLocale) -> String {
+pub(in crate::domains::network_remote::wifi_interfaces) fn format_wifi_error(
+    err: &str,
+    kind: WifiErrorKind,
+    locale: UiLocale,
+) -> String {
     let safe_err = sanitize_wifi_display_text(err, WIFI_ERROR_MAX_CHARS);
     let detail = if safe_err.is_empty() {
         tr(locale, "未知错误", "Unknown error")
@@ -110,9 +113,9 @@ pub(super) fn format_wifi_error(err: &str, kind: WifiErrorKind, locale: UiLocale
         }
         (WifiErrorKind::OpenConnect, UiLocale::ZhCn) => format!("连接失败：{detail}"),
         (WifiErrorKind::OpenConnect, UiLocale::EnUs) => format!("Connection failed: {detail}"),
-        (WifiErrorKind::PskConnect, UiLocale::ZhCn) => format!("无线认证失败：{detail}"),
+        (WifiErrorKind::PskConnect, UiLocale::ZhCn) => format!("加密网络连接失败：{detail}"),
         (WifiErrorKind::PskConnect, UiLocale::EnUs) => {
-            format!("Authentication failed: {detail}")
+            format!("Secure connection failed: {detail}")
         }
     }
 }
@@ -124,7 +127,9 @@ pub(super) fn format_wifi_overflow_caption(extra: usize, locale: UiLocale) -> St
             format!("已按信号强度显示前 {MAX_VISIBLE_APS} 个热点，另有 {extra} 个较弱热点未展开。")
         }
         UiLocale::EnUs => {
-            format!("Showing strongest {MAX_VISIBLE_APS} networks (+{extra} more out of range/weaker).")
+            format!(
+                "Showing strongest {MAX_VISIBLE_APS} networks (+{extra} more out of range/weaker)."
+            )
         }
     }
 }

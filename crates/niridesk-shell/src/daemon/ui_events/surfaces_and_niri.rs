@@ -75,9 +75,7 @@ pub(super) fn handle_surface_and_niri_event(
                 let mut guard = rc_coord.borrow_mut();
                 match section {
                     QuickDeckSection::Wifi => {
-                        guard.model.wifi_scanning = true;
-                        guard.quick_deck.sync_from_model(&guard.model);
-                        guard.backend.send(BackendCommand::RequestWifiScan);
+                        guard.backend.send(BackendCommand::RefreshNetwork);
                     }
                     QuickDeckSection::Bluetooth => {
                         guard.backend.send(BackendCommand::RefreshBluetooth);
@@ -105,8 +103,7 @@ pub(super) fn handle_surface_and_niri_event(
                     guard.quick_deck.collapse_expanders();
                     match section {
                         QuickDeckSection::Wifi => {
-                            guard.model.wifi_scanning = true;
-                            guard.backend.send(BackendCommand::RequestWifiScan);
+                            guard.backend.send(BackendCommand::RefreshNetwork);
                         }
                         QuickDeckSection::Bluetooth => {
                             guard.backend.send(BackendCommand::RefreshBluetooth);

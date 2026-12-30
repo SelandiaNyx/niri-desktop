@@ -2,7 +2,7 @@
 //! live theme reload handlers for `daemon::ui_events::system_and_tray`.
 //!
 //! ## What This File Owns
-//! - Connectivity toggles/scans (`Wifi*`, `ToggleBluetooth*`, `Refresh*`, wireless batteries).
+//! - Passive Wi-Fi cache, explicit scans, BlueZ toggles and wireless batteries.
 //! - Performance mode transitions and `ApplyDesktopMode` forwarding to `ipc_dispatch`.
 //! - Do-Not-Disturb, idle inhibit, archetype cycling, dark/light toggle, and live theme reload.
 //!
@@ -18,75 +18,34 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use niridesk_ipc::{OsdPayload, UiLocale};
-use niridesk_sys::text_sanitize::sanitize_single_line;
+use niridesk_ipc::OsdPayload;
 
 use crate::daemon::ShellCoordinator;
 use crate::daemon::ipc_dispatch;
 use crate::daemon::theme_engine::schedule_deferred_theme_housekeeping;
 use crate::daemon::ui_events::performance;
-use crate::state::PerformanceOp;
+use crate::state::{PerformanceOp, QuickDeckSection};
 use crate::state::{BackendCommand, UiEvent, next_archetype_preset_id};
-
-pub(super) fn wifi_needs_auth_label(loc: UiLocale, ssid: &str) -> String {
-    // Strip untrusted AP Bidi overrides and C0/C1 controls (whitespace-first) before OSD display.
-    let clean = sanitize_single_line(ssid, usize::MAX);
-    match loc {
-        UiLocale::ZhCn => format!("连接 {clean} 需要密码，请在 Studio 网络页输入"),
-        UiLocale::EnUs => format!("{clean} requires a password — open Studio Network"),
-    }
-}
 
 pub(super) fn handle_radio_or_mode_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
     match ev {
-        UiEvent::WifiConnectNeedsAuth(ssid) => {
-            let guard = rc_coord.borrow();
-            let label = wifi_needs_auth_label(guard.model.locale(), &ssid);
-            guard.present_osd(&OsdPayload::Custom {
-                icon: "network-wireless-encrypted-symbolic".to_string(),
-                label,
-                progress: None,
-            });
+        UiEvent::RefreshWifiCache => {
+            rc_coord.borrow().backend.send(BackendCommand::RefreshNetwork);
         }
-        UiEvent::ToggleWifiRadio => {
+        UiEvent::RefreshWifiScan(revision) => {
             let mut guard = rc_coord.borrow_mut();
-            let cur = guard
-                .model
-                .network_status
-                .as_ref()
-                .is_none_or(|s| s.wifi_enabled);
-            let next = !cur;
-            if let Some(ref mut st) = guard.model.network_status {
-                st.wifi_enabled = next;
+            // A stale click after a service outage or during a scan
+            // never schedules a second request.
+            if !guard.is_quick_deck_open()
+                || guard.quick_deck.expanded_section() != QuickDeckSection::Wifi
+                || guard.model.wifi_scan_revision() != Some(revision)
+            {
+                return;
             }
-            if guard.is_quick_deck_open() {
-                guard.quick_deck.sync_from_model(&guard.model);
-            } else {
-                guard.quick_deck_dirty = true;
-            }
-            guard.backend.send(BackendCommand::SetWifiEnabled(next));
-        }
-        UiEvent::RefreshWifiScan => {
-            let mut guard = rc_coord.borrow_mut();
             guard.model.wifi_scanning = true;
-            if guard.is_quick_deck_open() {
-                guard.quick_deck.sync_from_model(&guard.model);
-            } else {
-                guard.quick_deck_dirty = true;
-            }
-            guard.backend.send(BackendCommand::RequestWifiScan);
-        }
-        UiEvent::ConnectWifiSsid(ssid) => {
-            rc_coord
-                .borrow()
-                .backend
-                .send(BackendCommand::ConnectWifi { ssid });
-        }
-        UiEvent::DisconnectWifi => {
-            rc_coord
-                .borrow()
-                .backend
-                .send(BackendCommand::DisconnectWifi);
+            guard.model.wifi_scan_failed = false;
+            guard.quick_deck.sync_from_model(&guard.model);
+            guard.backend.send(BackendCommand::RequestWifiScan(revision));
         }
         UiEvent::ToggleBluetoothPower => {
             let mut guard = rc_coord.borrow_mut();

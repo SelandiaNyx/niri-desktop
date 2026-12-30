@@ -1,36 +1,10 @@
 //! Shared NetworkManager state helpers, pure locale formatters, and list cleanup for
 //! `network_remote::wifi_interfaces`.
 
-use std::cell::RefCell;
-use std::rc::{Rc, Weak};
-
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{DnsPreset, NetworkManagerClient, NetworkStatus, WifiAccessPoint, WifiSecurity};
-
-pub(super) type NetUiRenderer = Rc<dyn Fn(Option<&NetworkStatus>, &[WifiAccessPoint])>;
-pub(super) type NetUiRendererSlot = Rc<RefCell<Option<NetUiRenderer>>>;
-pub(super) type NetUiRendererWeakSlot = Weak<RefCell<Option<NetUiRenderer>>>;
-
-/// Helper to read both status and visible AP list without masking D-Bus errors as offline/empty.
-pub(super) async fn fetch_nm_state_checked(
-    nm: &NetworkManagerClient,
-    fetch_aps: bool,
-) -> Result<(NetworkStatus, Vec<WifiAccessPoint>), String> {
-    let st = nm
-        .status()
-        .await
-        .map_err(|e| format!("NetworkManager status error: {e}"))?;
-    let aps = if fetch_aps && st.wifi_enabled {
-        nm.list_access_points()
-            .await
-            .map_err(|e| format!("Wi-Fi AP list error: {e}"))?
-    } else {
-        Vec::new()
-    };
-    Ok((st, aps))
-}
+use niridesk_sys::{DnsPreset,WifiSecurity};
 
 /// Locale-pure field prefixes for active interface rows (prevents CJK `：` leaking into `en_US`).
 pub(in crate::domains::network_remote) fn iface_label_prefixes(locale: UiLocale) -> (&'static str, &'static str, &'static str) {
@@ -109,6 +83,9 @@ pub(in crate::domains::network_remote) fn interface_kind_label(kind: &str, local
 
 pub(in crate::domains::network_remote) fn security_badge_str(sec: WifiSecurity, locale: UiLocale) -> &'static str {
     match (sec, locale) {
+        (WifiSecurity::Wpa,_) => tr(locale,"旧式个人加密","Legacy WPA"),
+        (WifiSecurity::Owe,_) => tr(locale,"增强开放网络","Enhanced Open"),
+        (WifiSecurity::Unsupported,_) => tr(locale,"未知安全方式","Unknown security"),
         (WifiSecurity::Open, UiLocale::ZhCn) => "开放网络",
         (WifiSecurity::Wep, UiLocale::ZhCn) => "基础加密",
         (WifiSecurity::Wpa2, UiLocale::ZhCn) => "个人加密",

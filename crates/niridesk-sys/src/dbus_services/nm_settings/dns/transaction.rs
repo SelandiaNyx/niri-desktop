@@ -52,7 +52,7 @@ pub(super) async fn inspect(target: &DnsDevice) -> Result<DnsReview, DnsIssue> {
 }
 
 pub(super) async fn apply(change: DnsChange) -> Result<DnsResult, DnsIssue> {
-    static WRITER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    use super::super::access::WRITER;
     let _writer = WRITER.try_lock().map_err(|_| DnsIssue::Busy)?;
     let connection = tokio::time::timeout(READ_TIMEOUT, bus::connect())
         .await

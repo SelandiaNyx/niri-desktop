@@ -42,6 +42,10 @@ pub(in crate::domains) struct NetSyncHooks {
     pub refresh_interfaces: VoidHook,
     pub refresh_profiles: VoidHook,
     pub refresh_vpn: VoidHook,
+    pub refresh_wifi: VoidHook,
+    // One accepted change across both views. This record contains only
+    // public metadata and a revision-bound inverse, never settings.
+    pub(super) profiles: Rc<super::wifi_interfaces::saved_profiles::History>,
 }
 
 fn trigger_hook(slot: &VoidHook) {
@@ -70,6 +74,8 @@ impl NetSyncHooks {
             refresh_interfaces: VoidHook::default(),
             refresh_profiles: VoidHook::default(),
             refresh_vpn: VoidHook::default(),
+            refresh_wifi: VoidHook::default(),
+            profiles: Rc::default(),
         }
     }
 
@@ -90,6 +96,7 @@ impl NetSyncHooks {
         clear_hook(&self.refresh_interfaces);
         clear_hook(&self.refresh_profiles);
         clear_hook(&self.refresh_vpn);
+        clear_hook(&self.refresh_wifi);
         self.hero_badge.set(None);
     }
 
@@ -103,6 +110,9 @@ impl NetSyncHooks {
 
     pub fn trigger_vpn(&self) {
         trigger_hook(&self.refresh_vpn);
+    }
+    pub fn trigger_wifi(&self) {
+        trigger_hook(&self.refresh_wifi);
     }
 }
 

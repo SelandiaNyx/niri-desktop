@@ -1,258 +1,167 @@
-//! Async NetworkManager action handlers for individual rows in Card `"net-profiles"`.
-//!
-//! - **Owns**: Wiring autoconnect toggle switches, connect/disconnect buttons (with destructive
-//!   confirmation when disconnecting an active profile), and guarded profile deletion buttons.
-//! - **Does NOT own**: Card lifecycle (`mod.rs`), row widget layout (`row.rs`), or pure string
-//!   sanitization (`format.rs`).
-//! - **Safety & fault-isolation boundaries**: Re-checks `read_only_mode` on every handler entry,
-//!   captures only `glib::WeakRef` widget handles inside async/confirmation closures (zero strong
-//!   widget cycles or stale-widget panics), passes raw `raw_uuid` strictly to NetworkManager D-Bus
-//!   APIs, renders only sanitized `display_name` and sanitized backend errors, and rolls back the
-//!   autoconnect switch state on D-Bus failure.
+//! One selected revision, one confirmation and one read-back. A visit or
+//! operation change invalidates pending dialogs. A dispatched commit still
+//! updates the shared undo record if its originating card becomes hidden.
+//! All NM operations run on the background runtime.
 
-use std::cell::Cell;
-use std::rc::{Rc, Weak};
-
-use gtk4::glib;
-use gtk4::prelude::*;
+use super::{Card, confirm::Details, format};
+use libadwaita::prelude::*;
 use niridesk_design::tr;
-use niridesk_ipc::UiLocale;
-use niridesk_sys::{
-    delete_nm_saved_connection, set_nm_connection_active, set_nm_connection_autoconnect,
-};
+use niridesk_sys::net_advanced::profiles::{Action, Change, Profile, Receipt};
 
-use super::super::super::NetSyncHooks;
-use super::format::{
-    PROFILE_NAME_MAX_CHARS, ProfileActionErrorKind, format_autoconnect_toast,
-    format_delete_heading, format_delete_toast, format_disconnect_heading, format_profile_error,
-    format_toggle_toast,
-};
-use crate::domains::sanitize::sanitize_single_line_optional;
-use crate::domains::{DomainCoordinator, confirm_destructive};
-use crate::runtime::StudioRuntime;
-
-/// Re-sanitize a profile display name via the shared canonical helper, falling back to the
-/// localized placeholder when nothing visible remains.
-fn sanitize_display_name(raw_display_name: &str, loc: UiLocale) -> String {
-    sanitize_single_line_optional(raw_display_name, PROFILE_NAME_MAX_CHARS)
-        .unwrap_or_else(|| tr(loc, "未命名配置", "Unnamed Profile").to_string())
+enum Request {
+    Change(Profile, Action),
+    Undo(Receipt),
 }
 
-/// Shared context cloned into each row's async action handlers.
-#[derive(Clone)]
-pub(super) struct ProfileActionContext {
-    pub(super) runtime: StudioRuntime,
-    pub(super) coord: DomainCoordinator,
-    pub(super) sync_hooks: NetSyncHooks,
-    pub(super) refresh_profiles: Weak<dyn Fn()>,
-    /// Raw NetworkManager connection UUID — passed verbatim to D-Bus mutators.
-    pub(super) raw_uuid: String,
-    /// Whitespace-first bounded Bidi-sanitized display name for headings and toasts.
-    pub(super) display_name: String,
-    pub(super) loc: UiLocale,
+#[derive(Clone, Copy)]
+struct Ticket {
+    epoch: u64,
+    revision: u64,
 }
 
-/// Wire the autoconnect `gtk4::Switch` with guarded rollback on D-Bus failure.
-pub(super) fn wire_autoconnect_switch(ac_sw: &gtk4::Switch, ctx: &ProfileActionContext) {
-    let syncing_ac = Rc::new(Cell::new(false));
-    let ctx_ac = ctx.clone();
+impl Ticket {
+    fn current(self, card: &Card) -> bool {
+        !card.runtime.read_only_mode
+            && card.mapped()
+            && card.epoch.get() == self.epoch
+            && card.hooks.profiles.revision.get() == self.revision
+    }
+}
 
-    ac_sw.connect_state_set(move |sw, want| {
-        if syncing_ac.get() {
-            return glib::Propagation::Proceed;
+impl Card {
+    /// A Wi-Fi row can carry an already selected saved profile and AP.
+    /// Reuse this exact dialog and receipt, never a second lookup by name.
+    pub(super) fn review_hotspot(&self, plan: Change) -> bool {
+        if !plan.profile().is_physical() || plan.wireless_target().is_none() {
+            return false;
         }
-        if ctx_ac.runtime.read_only_mode {
-            return glib::Propagation::Stop;
+        let Some(ticket) = self.begin() else {
+            return false;
+        };
+        self.hooks.profiles.busy.set(false);
+        self.set_sensitive(true);
+        self.present(ticket, plan, false);
+        true
+    }
+    fn begin(&self) -> Option<Ticket> {
+        let history = &self.hooks.profiles;
+        if !self.mapped() || self.runtime.read_only_mode || history.busy.replace(true) {
+            return None;
         }
-        sw.set_sensitive(false);
+        history.revision.set(history.revision.get().wrapping_add(1));
+        self.set_sensitive(false);
+        Some(Ticket {
+            epoch: self.advance(),
+            revision: history.revision.get(),
+        })
+    }
 
-        let sw_done_w = sw.downgrade();
-        let sync_done = Rc::clone(&syncing_ac);
-        let coord_done = ctx_ac.coord.clone();
-        let hooks_done = ctx_ac.sync_hooks.clone();
-        let ref_done = ctx_ac.refresh_profiles.clone();
-        let uuid_run = ctx_ac.raw_uuid.clone();
-        let loc = ctx_ac.loc;
-        let name_disp = sanitize_display_name(&ctx_ac.display_name, loc);
+    pub(super) fn request(&self, profile: Profile, action: Action) {
+        if let Some(why) = profile.restriction(action) {
+            self.notice(format::issue(self.loc, why));
+            return;
+        }
+        self.prepare(Request::Change(profile, action));
+    }
 
-        ctx_ac.coord.spawn_scoped(
-            &ctx_ac.runtime,
-            async move { set_nm_connection_autoconnect(&uuid_run, want).await },
-            move |res| {
-                let sw_opt = sw_done_w.upgrade();
-                if let Some(ref sw_done) = sw_opt {
-                    sw_done.set_sensitive(true);
+    pub(super) fn undo(&self) {
+        if !self.can_undo.get() {
+            return;
+        }
+        let history = self.hooks.profiles.undo.borrow().clone();
+        if let Some(previous) = history {
+            self.prepare(Request::Undo(previous));
+        }
+    }
+
+    fn refresh_cards(&self) {
+        self.hooks.trigger_profiles();
+        self.hooks.trigger_vpn();
+    }
+
+    fn prepare(&self, request: Request) {
+        let Some(ticket) = self.begin() else { return };
+        let undo = matches!(request, Request::Undo(_));
+        let loc = self.loc;
+        self.notice(tr(
+            loc,
+            "正在核对连接和权限…",
+            "Checking the connection and permissions…",
+        ));
+        let card = self.clone();
+        self.coord.spawn_scoped(
+            &self.runtime,
+            async move {
+                match request {
+                    Request::Change(profile, action) => profile.review(action).await,
+                    Request::Undo(receipt) => receipt.review_undo().await,
                 }
-                match res {
-                    Ok(()) => {
-                        if let Some(ref sw_done) = sw_opt {
-                            sync_done.set(true);
-                            sw_done.set_active(want);
-                            sw_done.set_state(want);
-                            sync_done.set(false);
-                        }
-                        coord_done.toast(&format_autoconnect_toast(&name_disp, want, loc));
-                        if let Some(rf) = ref_done.upgrade() {
-                            rf();
-                        }
-                        hooks_done.trigger_vpn();
+            },
+            move |result| {
+                card.hooks.profiles.busy.set(false);
+                if !ticket.current(&card) {
+                    card.refresh_cards();
+                    return;
+                }
+                card.set_sensitive(true);
+                match result {
+                    Ok(plan) => {
+                        card.notice("");
+                        card.present(ticket, plan, undo)
                     }
-                    Err(err) => {
-                        if let Some(ref sw_done) = sw_opt {
-                            sync_done.set(true);
-                            sw_done.set_active(!want);
-                            sw_done.set_state(!want);
-                            sync_done.set(false);
-                        }
-                        coord_done.toast(&format_profile_error(
-                            &err.to_string(),
-                            ProfileActionErrorKind::Autoconnect,
-                            loc,
-                        ));
+                    Err(why) => {
+                        card.hooks.profiles.outcome.set(Some(Err(why)));
+                        card.refresh_cards();
                     }
                 }
             },
         );
-        glib::Propagation::Stop
-    });
-}
+    }
 
-/// Wire the Connect / Disconnect button (confirming before disconnecting an active profile).
-pub(super) fn wire_toggle_button(
-    toggle_btn: &gtk4::Button,
-    want_up: bool,
-    ctx: &ProfileActionContext,
-) {
-    let ctx_tg = ctx.clone();
-
-    toggle_btn.connect_clicked(move |btn| {
-        if ctx_tg.runtime.read_only_mode {
+    fn present(&self, ticket: Ticket, plan: Change, undo: bool) {
+        let Some(parent) = self.refresh.upgrade() else {
             return;
-        }
-        let btn_run_w = btn.downgrade();
-        let ctx_run = ctx_tg.clone();
-        let do_toggle = move || {
-            if ctx_run.runtime.read_only_mode {
-                return;
-            }
-            if let Some(btn_run) = btn_run_w.upgrade() {
-                btn_run.set_sensitive(false);
-            }
-            let btn_done_w = btn_run_w.clone();
-            let coord_done = ctx_run.coord.clone();
-            let hooks_done = ctx_run.sync_hooks.clone();
-            let ref_done = ctx_run.refresh_profiles.clone();
-            let uuid_run = ctx_run.raw_uuid.clone();
-            let loc = ctx_run.loc;
-            let name_toast = sanitize_display_name(&ctx_run.display_name, loc);
-
-            ctx_run.coord.spawn_scoped(
-                &ctx_run.runtime,
-                async move { set_nm_connection_active(&uuid_run, want_up).await },
-                move |res| {
-                    if let Some(btn_done) = btn_done_w.upgrade() {
-                        btn_done.set_sensitive(true);
-                    }
-                    match res {
-                        Ok(()) => {
-                            coord_done.toast(&format_toggle_toast(&name_toast, want_up, loc));
-                            if let Some(rf) = ref_done.upgrade() {
-                                rf();
-                            }
-                            hooks_done.trigger_interfaces();
-                            hooks_done.trigger_vpn();
-                        }
-                        Err(err) => {
-                            coord_done.toast(&format_profile_error(
-                                &err.to_string(),
-                                ProfileActionErrorKind::Toggle,
-                                loc,
-                            ));
-                        }
-                    }
-                },
-            );
         };
-        if want_up {
-            do_toggle();
-        } else {
-            let loc = ctx_tg.loc;
-            let safe_heading_name = sanitize_display_name(&ctx_tg.display_name, loc);
-            let heading = format_disconnect_heading(&safe_heading_name, loc);
-            confirm_destructive(
-                Some(btn),
-                &heading,
-                tr(
-                    loc,
-                    "断开活跃连接可能导致 SSH 会话、下载或远程访问中断。是否继续？",
-                    "Disconnecting an active profile may interrupt SSH sessions, downloads, or remote access. Continue?",
-                ),
-                tr(loc, "断开连接", "Disconnect"),
-                do_toggle,
-            );
-        }
-    });
-}
-
-/// Wire the guarded Delete button with destructive confirmation.
-pub(super) fn wire_delete_button(del_btn: &gtk4::Button, ctx: &ProfileActionContext) {
-    let ctx_del = ctx.clone();
-
-    del_btn.connect_clicked(move |btn| {
-        if ctx_del.runtime.read_only_mode {
-            return;
-        }
-        let loc = ctx_del.loc;
-        let safe_heading_name = sanitize_display_name(&ctx_del.display_name, loc);
-        let heading = format_delete_heading(&safe_heading_name, loc);
-        let body = tr(
-            loc,
-            "删除后将移除该配置的连接参数与已保存密钥，若需恢复须重新配对或配置。是否继续？",
-            "Deleting removes this saved profile and its stored credentials. Continue?",
-        );
-        let accept = tr(loc, "确认删除", "Delete Profile");
-        let btn_run_w = btn.downgrade();
-        let ctx_bg = ctx_del.clone();
-
-        confirm_destructive(Some(btn), &heading, body, accept, move || {
-            if ctx_bg.runtime.read_only_mode {
-                return;
+        let (dialog, consent) = Details::from(&plan).dialog(self.loc, undo);
+        let view = self.clone();
+        self.prompt.bind(&dialog, None, move |response| {
+            let mut change = plan;
+            if response == "confirm" && ticket.current(&view) && consent.accept(&mut change) {
+                view.commit(change, undo);
             }
-            if let Some(btn_run) = btn_run_w.upgrade() {
-                btn_run.set_sensitive(false);
-            }
-            let btn_done_w = btn_run_w.clone();
-            let coord_done = ctx_bg.coord.clone();
-            let hooks_done = ctx_bg.sync_hooks.clone();
-            let ref_done = ctx_bg.refresh_profiles.clone();
-            let uuid_run = ctx_bg.raw_uuid.clone();
-            let name_disp = sanitize_display_name(&ctx_bg.display_name, loc);
-
-            ctx_bg.coord.spawn_scoped(
-                &ctx_bg.runtime,
-                async move { delete_nm_saved_connection(&uuid_run).await },
-                move |res| {
-                    if let Some(btn_done) = btn_done_w.upgrade() {
-                        btn_done.set_sensitive(true);
-                    }
-                    match res {
-                        Ok(()) => {
-                            coord_done.toast(&format_delete_toast(&name_disp, loc));
-                            if let Some(rf) = ref_done.upgrade() {
-                                rf();
-                            }
-                            hooks_done.trigger_vpn();
-                        }
-                        Err(err) => {
-                            coord_done.toast(&format_profile_error(
-                                &err.to_string(),
-                                ProfileActionErrorKind::Delete,
-                                loc,
-                            ));
-                        }
-                    }
-                },
-            );
         });
-    });
+        dialog.present(Some(&parent));
+    }
+
+    fn commit(&self, change: Change, undo: bool) {
+        let Some(_ticket) = self.begin() else { return };
+        let loc = self.loc;
+        self.notice(tr(loc, "正在应用并核实结果…", "Applying and verifying…"));
+        let action = change.action();
+        let card = self.clone();
+        self.coord.spawn_scoped(
+            &self.runtime,
+            async move { change.apply().await },
+            move |result| {
+                let history = &card.hooks.profiles;
+                history.busy.set(false);
+                let outcome = match result {
+                    Ok(receipt) => {
+                        let updated = receipt.revision_changed_on_connect();
+                        *history.undo.borrow_mut() = (!undo).then_some(receipt);
+                        Ok((action, updated))
+                    }
+                    Err(why) => Err(why),
+                };
+                // Show the result on whichever card is currently visible,
+                // without applying an old snapshot to the new visit.
+                history.outcome.set(Some(outcome));
+                card.refresh_cards();
+                if !matches!(action, Action::Automatic(_)) {
+                    card.hooks.trigger_interfaces();
+                    card.hooks.trigger_wifi();
+                }
+            },
+        );
+    }
 }

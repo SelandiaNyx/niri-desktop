@@ -39,12 +39,8 @@ pub enum BackendCommand {
         kelvin: u32,
     },
 
-    SetWifiEnabled(bool),
-    RequestWifiScan,
-    ConnectWifi {
-        ssid: String,
-    },
-    DisconnectWifi,
+    // Only the explicit scan button may issue an active request.
+    RequestWifiScan(u64),
     RefreshNetwork,
 
     SetBluetoothPowered(bool),

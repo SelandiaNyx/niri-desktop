@@ -1,4 +1,4 @@
-//! Unit Tests for `net_advanced` (NM Profiles, WireGuard Dump/Sysfs, Proxy Drop-in & `/etc/hosts`).
+//! Unit Tests for `net_advanced` (NM Profiles, WireGuard netdev status, Proxy Drop-in & `/etc/hosts`).
 
 use std::env;
 use std::fs;

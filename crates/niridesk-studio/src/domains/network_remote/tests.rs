@@ -56,10 +56,7 @@ fn wg_iface(name: &str, operstate: &str) -> WireGuardInterfaceInfo {
     WireGuardInterfaceInfo {
         interface: name.into(),
         operstate: operstate.into(),
-        listen_port: Some(51820),
-        public_key: None,
-        peers: Vec::new(),
-        telemetry_limited: true,
+        traffic: None,
     }
 }
 
@@ -91,6 +88,9 @@ fn wifi_security_badge_formats_all_variants_in_both_locales() {
         (WifiSecurity::Wpa2, "个人加密", "WPA2"),
         (WifiSecurity::Wpa3, "增强加密", "WPA3-SAE"),
         (WifiSecurity::Enterprise, "企业认证", "802.1X"),
+        (WifiSecurity::Wpa, "旧式个人加密", "Legacy WPA"),
+        (WifiSecurity::Owe, "增强开放网络", "Enhanced Open"),
+        (WifiSecurity::Unsupported, "未知安全方式", "Unknown security"),
     ];
     for (sec, zh, en) in expected {
         let got_zh = wifi_interfaces::security_badge_str(sec, UiLocale::ZhCn);
@@ -242,8 +242,8 @@ fn domain5_subtabs_dns_vpn_proxy_hosts_and_remote_copy_pass_audit() {
             ),
             tr(
                 ipc_loc,
-                "当前未检测到活跃的 WireGuard 内核接口。",
-                "No active WireGuard kernel interfaces detected.",
+                "未找到内核 WireGuard 接口。",
+                "No kernel WireGuard interfaces.",
             ),
             tr(
                 ipc_loc,
@@ -453,7 +453,7 @@ fn vpn_active_count_uses_deduplicated_union_across_kernel_wg_and_nm_profiles() {
     // wg0 (kernel + NM) counts once, plus tun0 (OpenVPN) -> 2 active tunnels.
     assert_eq!(vpn_proxy_hosts::count_active_vpn_tunnels(&wg, &nm), 2);
 
-    // Case-insensitivity & whitespace trimming across kernel WG and NM devices/UUIDs.
+    // Device names preserve case. UUID spellings ignore case.
     let wg_mixed = vec![
         wg_iface("  WG0  ", "UP"),
         wg_iface("wg-down", "down"),
@@ -469,16 +469,16 @@ fn vpn_active_count_uses_deduplicated_union_across_kernel_wg_and_nm_profiles() {
         nm_conn(" dddd-1 ", "no-dev-dup", "vpn", Some("   "), true, true),
         nm_conn("   ", "no-dev-empty-uuid", "vpn", None, true, true),
     ];
-    // Active unique set: `if:wg0` and `uuid:dddd-1` -> 2.
+    // WG0 and wg0 are separate kernel interface names, plus one VPN.
     assert_eq!(
         vpn_proxy_hosts::count_active_vpn_tunnels(&wg_mixed, &nm_mixed),
-        2
+        3
     );
 
     // All 19 non-control Unicode WS chars trim cleanly so kernel WG & NM dedupe to 1.
     for ws in NON_CONTROL_UNICODE_WS {
         let wg_ws = vec![wg_iface(&format!("{ws}wg0{ws}"), "up")];
-        let nm_ws = vec![nm_conn("1", "wg0", "wireguard", Some("WG0"), true, true)];
+        let nm_ws = vec![nm_conn("1", "wg0", "wireguard", Some("wg0"), true, true)];
         assert_eq!(
             vpn_proxy_hosts::count_active_vpn_tunnels(&wg_ws, &nm_ws),
             1,
@@ -488,7 +488,7 @@ fn vpn_active_count_uses_deduplicated_union_across_kernel_wg_and_nm_profiles() {
     }
 
     // All 17 Bidi/invisible chars and all 65 C0+C1 controls are stripped or trimmed before
-    // ASCII lowercasing so poisoned names like `"wg0\u{200B}"` still deduplicate against `"wg0"`.
+    // display counting so poisoned names like `"wg0\u{200B}"` still deduplicate against `"wg0"`.
     for ch in CANONICAL_17_BIDI {
         let wg_bidi = vec![wg_iface(&format!("wg0{ch}"), "up")];
         let nm_clean = vec![nm_conn("1", "wg0", "wireguard", Some("wg0"), true, true)];

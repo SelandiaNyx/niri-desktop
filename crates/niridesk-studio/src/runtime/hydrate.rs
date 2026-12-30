@@ -168,28 +168,20 @@ pub(super) async fn hydrate_all_domains_async(
     };
 
     let net_fut = async {
+        // Initial hydration only needs status. A mapped Wi-Fi card owns
+        // both its AP catalog and the lifetime of any reviewed action.
         let Ok(Ok(nm)) = tokio::time::timeout(
             Duration::from_millis(600),
             NetworkManagerClient::connect_system(),
         )
         .await
         else {
-            return (None, Vec::new());
+            return None;
         };
-        let status = tokio::time::timeout(Duration::from_millis(600), nm.status())
+        tokio::time::timeout(Duration::from_millis(600), nm.status())
             .await
             .ok()
-            .and_then(Result::ok);
-        let aps = if status.as_ref().is_some_and(|s| s.wifi_enabled) {
-            tokio::time::timeout(Duration::from_millis(600), nm.list_access_points())
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        (status, aps)
+            .and_then(Result::ok)
     };
 
     let bt_fut = async {
@@ -317,7 +309,7 @@ pub(super) async fn hydrate_all_domains_async(
         (daemon_online, daemon_pid, shell_snapshot),
         (niri_version, niri_outputs, primary_output_name),
         audio_snapshot,
-        (network_status, wifi_aps),
+        network_status,
         bluetooth,
         ppd_profile,
         (telemetry, top_cpu_procs),
@@ -345,7 +337,6 @@ pub(super) async fn hydrate_all_domains_async(
     data.primary_output_name = primary_output_name;
     data.audio_snapshot = audio_snapshot;
     data.network_status = network_status;
-    data.wifi_aps = wifi_aps;
     data.bluetooth = bluetooth;
     data.ppd_profile = ppd_profile;
     data.telemetry = telemetry;

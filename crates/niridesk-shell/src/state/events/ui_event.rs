@@ -77,13 +77,11 @@ pub enum UiEvent {
     ToggleNightLight,
     SetNightLight { enabled: bool, kelvin: Option<u32> },
     ShowOsd(OsdPayload),
-    WifiConnectNeedsAuth(String),
 
-    // Connectivity
-    ToggleWifiRadio,
-    RefreshWifiScan,
-    ConnectWifiSsid(String),
-    DisconnectWifi,
+    // Shell can refresh the cache or ask for a scan. Radio changes and
+    // connections require a freshly bound Studio review, never an SSID.
+    RefreshWifiCache,
+    RefreshWifiScan(u64),
     ToggleBluetoothPower,
     RefreshBluetooth,
     ToggleBluetoothDevice { object_path: String, connect: bool },
@@ -218,6 +216,8 @@ pub enum UiEvent {
     NetworkUpdated {
         status: Option<NetworkStatus>,
         access_points: Vec<WifiAccessPoint>,
+        cache: crate::state::WifiCache,
+        scan: Option<bool>,
     },
     BluetoothUpdated(BluetoothSnapshot),
     WirelessBatteriesUpdated(WirelessBatterySnapshot),

@@ -3,7 +3,7 @@
 //! `/etc/hosts` custom entry management via `# BEGIN NIRIDESK HOSTS` .. `# END NIRIDESK HOSTS`.
 //!
 //! - **Submodule layout**:
-//!   - `nm_and_wg`: `NmSavedConnection` helpers/D-Bus wrappers and WireGuard dump/sysfs probes.
+//!   - `nm_and_wg`: Display records and key-free kernel status. Profiles require a separate review.
 //!   - `proxy`: Isolated `$XDG_CONFIG_HOME/environment.d/60-niridesk-proxy.conf` validator & writer.
 //!   - `hosts`: Lossless `# BEGIN NIRIDESK HOSTS` .. `# END NIRIDESK HOSTS` `/etc/hosts` patcher & Polkit apply.
 //! - **Does NOT own**: Basic Wi-Fi scan/connect or Bluetooth D-Bus (`dbus_services.rs`),
@@ -57,12 +57,10 @@ pub use hosts::{
     probe_etc_hosts_entries_at, validate_custom_host_entry, validate_hosts_hostname,
     validate_hosts_ip,
 };
+pub use crate::dbus_services::nm_settings::profiles;
 pub use nm_and_wg::{
-    NmSavedConnection, WireGuardInterfaceInfo, WireGuardPeerInfo, build_nmcli_autoconnect_args,
-    build_nmcli_connection_toggle_args, build_nmcli_delete_args, delete_nm_saved_connection,
-    merge_wireguard_probes, parse_nmcli_connections, parse_wg_show_dump, probe_nm_saved_connections,
-    probe_wireguard_interfaces, probe_wireguard_sysfs_in, set_nm_connection_active,
-    set_nm_connection_autoconnect, validate_nm_profile_name, validate_nm_uuid,
+    NmSavedConnection, WireGuardInterfaceInfo, parse_nmcli_connections,
+    probe_wireguard_interfaces, probe_wireguard_sysfs_in, validate_nm_profile_name, validate_nm_uuid,
 };
 pub use proxy::{
     ProxyProfile, ProxyReview, SystemProxyConfig, apply_system_proxy_config, apply_system_proxy_config_at,

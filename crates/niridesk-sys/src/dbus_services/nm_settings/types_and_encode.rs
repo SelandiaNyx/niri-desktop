@@ -41,7 +41,8 @@ pub(super) fn nm_device_type_slug(device_type: u32) -> &'static str {
         14 => "generic",
         16 => "tun",
         29 => "wireguard",
-        30 => "loopback",
+        30 => "wifi-p2p",
+        32 => "loopback",
         _ => "other",
     }
 }
@@ -108,17 +109,10 @@ pub(super) fn is_valid_obj_path(path: &OwnedObjectPath) -> bool {
 }
 
 pub(super) fn validate_nm_uuid(uuid: &str) -> Result<&str, SystemOpsError> {
-    let clean = uuid.trim();
-    if clean.is_empty()
-        || clean.len() > 64
-        || clean.starts_with('-')
-        || !clean.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-    {
-        return Err(SystemOpsError::Validation(format!(
-            "invalid NetworkManager connection UUID: {uuid:?}"
-        )));
+    if !super::access::uuid_valid(uuid) {
+        return Err(SystemOpsError::Validation("invalid NetworkManager connection UUID".into()));
     }
-    Ok(clean)
+    Ok(uuid)
 }
 
 pub(super) fn validate_nm_connection_name_dbus(name: &str) -> Result<&str, SystemOpsError> {
@@ -139,16 +133,6 @@ pub(super) fn validate_nm_connection_name_dbus(name: &str) -> Result<&str, Syste
         )));
     }
     Ok(trimmed)
-}
-
-pub(super) fn is_uuid_or_path_active(
-    active_entries: &[(String, OwnedObjectPath)],
-    uuid: &str,
-    conn_path: &OwnedObjectPath,
-) -> bool {
-    active_entries
-        .iter()
-        .any(|(u, p)| u.eq_ignore_ascii_case(uuid) || p == conn_path)
 }
 
 pub(super) fn extract_address_data(list: Vec<HashMap<String, OwnedVariant>>) -> Vec<String> {
