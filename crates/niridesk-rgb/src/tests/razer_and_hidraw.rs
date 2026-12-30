@@ -1,11 +1,11 @@
 //! Unit tests for `niridesk-rgb` HID report descriptor parsing, synthetic sysfs probing, hidraw
 //! safety guards, Razer HyperSpeed protocol handling, and CLI dry-run self-test paths.
 
+use niridesk_fs::transaction::PrivateStage;
 use std::fs;
 use std::time::Duration;
 
 use super::super::*;
-use super::make_temp_dir;
 
 /// Exact 36-byte report descriptor captured read-only from host `/sys/class/hidraw/hidraw5/device/report_descriptor` (`0cf2:7750`).
 const HOST_ENE_MS_ARGB_DESC: [u8; 36] = [
@@ -85,7 +85,8 @@ fn parses_real_host_report_descriptors_accurately() {
 
 #[test]
 fn probe_synthetic_sysfs_matches_all_three_host_devices() {
-    let root = make_temp_dir("probe");
+    let root_guard = PrivateStage::in_runtime("probe").unwrap();
+    let root = root_guard.path().to_owned();
     let sysfs = root.join("sys_hidraw");
     let dev = root.join("dev");
     fs::create_dir_all(&sysfs).unwrap();
@@ -125,13 +126,12 @@ fn probe_synthetic_sysfs_matches_all_three_host_devices() {
     assert_eq!(devices[2].driver, KnownDriver::RazerDeathAdderV3HyperSpeed);
     assert!(devices[2].is_control_interface);
     assert_eq!(devices[2].interface_number, Some(0));
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
 fn hidraw_device_refuses_regular_files_and_symlinks() {
-    let dir = make_temp_dir("hidraw-safety");
+    let dir_guard = PrivateStage::in_runtime("hidraw-safety").unwrap();
+    let dir = dir_guard.path().to_owned();
     let regular = dir.join("fake-hidraw0");
     fs::write(&regular, b"not-a-chardev").unwrap();
     let link = dir.join("link-hidraw0");
@@ -153,14 +153,13 @@ fn hidraw_device_refuses_regular_files_and_symlinks() {
         HidrawDevice::open_read_write(&link),
         Err(RgbError::HidIo { .. })
     ));
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn probe_bounds_oversized_report_descriptor_safely() {
     assert_eq!(HIDRAW_MAX_FEATURE_REPORT_LEN, 16_383);
-    let root = make_temp_dir("probe-cap");
+    let root_guard = PrivateStage::in_runtime("probe-cap").unwrap();
+    let root = root_guard.path().to_owned();
     let sysfs = root.join("sys_hidraw");
     let dev = root.join("dev");
     let hdir = sysfs.join("hidraw9/device");
@@ -177,8 +176,6 @@ fn probe_bounds_oversized_report_descriptor_safely() {
     let devices = probe_hidraw_devices_from(&sysfs, &dev, false).unwrap();
     assert_eq!(devices.len(), 1);
     assert!(devices[0].report_descriptor.is_none());
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]

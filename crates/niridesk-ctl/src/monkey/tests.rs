@@ -90,9 +90,7 @@ async fn malformed_ipc_fuzz_rejects_all_bad_frames_and_keeps_ping_healthy() {
 #[tokio::test]
 async fn malformed_ipc_fuzz_catches_permissive_server_accepting_trailing_garbage() {
     // Spawn a deliberately buggy raw Unix server that ignores headers/trailing bytes and replies Pong.
-    let temp_dir = std::env::temp_dir().join(format!("niridesk-ctl-permissive-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&temp_dir);
-    fs::create_dir_all(&temp_dir).unwrap();
+    let temp_dir = niridesk_fs::sockets::SocketWorkspace::new().unwrap();
     let sock_path = temp_dir.join("buggy.sock");
     let listener = bind_unix_listener(&sock_path).await.unwrap();
 
@@ -146,7 +144,8 @@ async fn malformed_ipc_fuzz_catches_permissive_server_accepting_trailing_garbage
     let out = run_malformed_ipc_fuzz(&cfg, &mut client, &mut latency).await.expect("fuzz completes");
 
     srv.abort();
-    let _ = fs::remove_dir_all(&temp_dir);
+    let _ = srv.await;
+
 
     assert!(
         !out.failures.is_empty(),
@@ -403,9 +402,8 @@ async fn mock_daemon_rail_style_mirrors_island_namespaces_and_cli_formatting() {
 
 #[test]
 fn write_report_atomic_enforces_0600_rejects_symlinks_and_supports_legacy_json() {
-    let temp_dir = std::env::temp_dir().join(format!("niridesk-ctl-report-sec-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&temp_dir);
-    fs::create_dir_all(&temp_dir).unwrap();
+    let fixture = niridesk_fs::transaction::PrivateStage::in_runtime("report").unwrap();
+    let temp_dir = fixture.path();
 
     // Legacy JSON lacking Wave 3B additive fields MUST still deserialize cleanly.
     let legacy_json = r#"{"passed":true,"seed":1,"rounds":1,"daemon_pid_initial":100,"daemon_pid_final":100,"baseline_rss_kib":1024,"final_rss_kib":1024,"rss_delta_kib":0,"baseline_open_fds":10,"final_open_fds":10,"fd_delta":0,"total_operations":5,"total_duration_ms":1,"overall_latency":{"count":5,"min_us":10,"mean_us":20,"p50_us":20,"p95_us":30,"p99_us":40,"max_us":40},"dbus_notifications_sent":0,"dbus_notifications_closed":0,"presets_exercised":[],"corner_profiles_exercised":[],"gtk_warnings":[],"thresholds":{"max_rss_delta_kib":24576,"max_fd_delta":4,"max_p95_latency_us":8000,"max_p99_latency_us":16000,"max_single_stall_us":50000},"stages":[],"failures":[]}"#;
@@ -433,8 +431,6 @@ fn write_report_atomic_enforces_0600_rejects_symlinks_and_supports_legacy_json()
         build_clipboard_fuzz_corpus(&mut rng_a, 1),
         build_clipboard_fuzz_corpus(&mut rng_b, 1)
     );
-
-    let _ = fs::remove_dir_all(&temp_dir);
 }
 
 #[tokio::test]
@@ -555,9 +551,7 @@ fn decode_frame_from_slice_enforces_exact_header_and_size_bounds() {
 
 #[tokio::test]
 async fn malformed_ipc_fuzz_flags_silent_eof_on_oversized_header() {
-    let temp_dir = std::env::temp_dir().join(format!("niridesk-ctl-silent-eof-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&temp_dir);
-    fs::create_dir_all(&temp_dir).unwrap();
+    let temp_dir = niridesk_fs::sockets::SocketWorkspace::new().unwrap();
     let sock_path = temp_dir.join("silent.sock");
     let listener = bind_unix_listener(&sock_path).await.unwrap();
 
@@ -610,7 +604,8 @@ async fn malformed_ipc_fuzz_flags_silent_eof_on_oversized_header() {
     let out = run_malformed_ipc_fuzz(&cfg, &mut client, &mut latency).await.expect("fuzz completes");
 
     srv.abort();
-    let _ = fs::remove_dir_all(&temp_dir);
+    let _ = srv.await;
+
 
     assert!(
         !out.failures.is_empty(),

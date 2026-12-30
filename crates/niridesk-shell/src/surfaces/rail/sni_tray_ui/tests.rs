@@ -1,14 +1,12 @@
 //! Unit tests for `sni_tray_ui` standalone menu placement geometry, icon path safety guards,
 //! signature hashing, and Bidi/control/whitespace text sanitization.
 //!
-//! Zero-GTK-display test boundary: uses RAII temporary directories keyed by PID + monotonic
-//! `AtomicU64` sequence and never mutates process environment or host paths.
+//! Tests use private stages without a display, environment changes, or host paths.
 
 use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::symlink;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 
 use niridesk_ipc::{DockEdge, UiLocale};
 use niridesk_sys::{SniIconPixmap, SniItemCategory, SniItemSnapshot, SniItemStatus, SniToolTip};
@@ -39,31 +37,7 @@ fn all_65_c0_c1_controls() -> impl Iterator<Item = char> {
         .chain('\u{0080}'..='\u{009F}')
 }
 
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "niridesk-sni-{tag}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp test dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 
 #[test]
 fn standalone_tray_menu_uses_crisp_bridge_gap_centers_on_icon_and_clamps_to_monitor() {
@@ -276,7 +250,7 @@ fn rejects_path_traversal_and_unsafe_icon_lookup_names() {
         );
     }
 
-    let root = TempDirGuard::new("traversal");
+    let root = PrivateStage::in_runtime("traversal").unwrap();
     let theme_dir = root.path().join("theme");
     fs::create_dir_all(&theme_dir).unwrap();
     fs::write(root.path().join("escape.svg"), "<svg/>").unwrap();
@@ -292,7 +266,7 @@ fn rejects_path_traversal_and_unsafe_icon_lookup_names() {
 
 #[test]
 fn find_icon_in_theme_path_extension_priority_subdirs_and_negative_cache() {
-    let root = TempDirGuard::new("theme-lookup");
+    let root = PrivateStage::in_runtime("theme-lookup").unwrap();
     let theme_dir = root.path().join("theme");
     let sub_dir = theme_dir.join("16x16");
     let xpm_only_sub = theme_dir.join("xpm-sub");
@@ -337,7 +311,7 @@ fn find_icon_in_theme_path_extension_priority_subdirs_and_negative_cache() {
 
 #[test]
 fn safe_absolute_icon_file_checks_extensions_traversal_and_special_names() {
-    let root = TempDirGuard::new("abs-ext");
+    let root = PrivateStage::in_runtime("abs-ext").unwrap();
     let svg_file = root.path().join("icon.svg");
     let png_file = root.path().join("icon.PNG");
     let xpm_file = root.path().join("icon.xpm");
@@ -398,7 +372,7 @@ fn safe_absolute_icon_file_checks_extensions_traversal_and_special_names() {
 
 #[test]
 fn should_register_icon_theme_path_enforces_cap_dedup_and_dir_checks() {
-    let root = TempDirGuard::new("theme-cap");
+    let root = PrivateStage::in_runtime("theme-cap").unwrap();
     let regular_file = root.path().join("not-a-dir.svg");
     fs::write(&regular_file, "<svg/>").unwrap();
 
@@ -429,7 +403,7 @@ fn should_register_icon_theme_path_enforces_cap_dedup_and_dir_checks() {
 
 #[test]
 fn safe_absolute_icon_file_validates_symlink_targets_chains_cycles_and_non_files() {
-    let root = TempDirGuard::new("symlink-ext");
+    let root = PrivateStage::in_runtime("symlink-ext").unwrap();
 
     let regular_png = root.path().join("regular.png");
     let target_svg = root.path().join("real.svg");

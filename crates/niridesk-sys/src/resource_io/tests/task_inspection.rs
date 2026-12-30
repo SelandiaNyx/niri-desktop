@@ -26,7 +26,7 @@ fn inspect(root: &Path) -> OpenFdBreakdown {
 #[test]
 fn only_selected_task_tables_and_owned_socket_ids_are_used() {
     let tmp = TempRoot::new("task-namespace");
-    let root = &tmp.0;
+    let root = tmp.path();
     let pid = root.join("77");
     fs::create_dir_all(root.join("net")).unwrap();
     fs::create_dir_all(pid.join("fd")).unwrap();
@@ -61,13 +61,13 @@ fn only_selected_task_tables_and_owned_socket_ids_are_used() {
 #[test]
 fn ambiguous_malformed_or_excessive_records_leave_socket_unresolved() {
     let tmp = TempRoot::new("task-ambiguous");
-    let pid = tmp.0.join("77");
+    let pid = tmp.path().join("77");
     fs::create_dir_all(pid.join("net")).unwrap();
     fs::create_dir_all(pid.join("fd")).unwrap();
     symlink("socket:[901]", pid.join("fd/4")).unwrap();
     fs::write(pid.join("net/tcp"), SOCKET).unwrap();
     fs::write(pid.join("net/udp"), DECOY).unwrap();
-    assert!(inspect(&tmp.0).resolved_sockets.is_empty());
+    assert!(inspect(tmp.path()).resolved_sockets.is_empty());
     fs::remove_file(pid.join("net/udp")).unwrap();
     for bad in [
         format!("{SOCKET}{DECOY}"),
@@ -79,7 +79,7 @@ fn ambiguous_malformed_or_excessive_records_leave_socket_unresolved() {
         format!("{SOCKET}{}", " ".repeat(1024 * 1024)),
     ] {
         fs::write(pid.join("net/tcp"), bad).unwrap();
-        let summary = inspect(&tmp.0);
+        let summary = inspect(tmp.path());
         assert_eq!(summary.sockets, 1);
         assert!(summary.resolved_sockets.is_empty());
         assert!(summary.entries[0].socket.is_none());
@@ -89,11 +89,11 @@ fn ambiguous_malformed_or_excessive_records_leave_socket_unresolved() {
 #[test]
 fn complete_zero_io_and_an_empty_fd_directory_differ_from_unreadable_data() {
     let tmp = TempRoot::new("task-io-validity");
-    let pid = tmp.0.join("77");
+    let pid = tmp.path().join("77");
     let path = pid.join("io");
     fs::create_dir_all(pid.join("fd")).unwrap();
     fs::write(&path, IO).unwrap();
-    let valid = inspect_process_resources_in(77, &tmp.0);
+    let valid = inspect_process_resources_in(77, tmp.path());
     assert_eq!(
         valid.io,
         ProcessIoAccess::Available(ProcessIoCounters::default())
@@ -114,18 +114,18 @@ fn complete_zero_io_and_an_empty_fd_directory_differ_from_unreadable_data() {
     ] {
         fs::write(&path, bad).unwrap();
         assert_eq!(
-            inspect_process_resources_in(77, &tmp.0).io,
+            inspect_process_resources_in(77, tmp.path()).io,
             ProcessIoAccess::NotFound
         );
     }
 
     fs::write(pid.join("fd/1"), "closed").unwrap();
     assert_eq!(
-        inspect_process_resources_in(77, &tmp.0).fds,
+        inspect_process_resources_in(77, tmp.path()).fds,
         ProcessFdAccess::NotFound
     );
     symlink("pipe:[42]", pid.join("fd/2")).unwrap();
-    let partial = inspect(&tmp.0);
+    let partial = inspect(tmp.path());
     assert_eq!((partial.scanned_total, partial.pipes), (1, 1));
     assert!(partial.truncated);
 }

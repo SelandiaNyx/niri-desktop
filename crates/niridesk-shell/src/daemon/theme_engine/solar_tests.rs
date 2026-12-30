@@ -1,6 +1,7 @@
 //! Solar scheduler race and application checks. The GTK fixture owns an ephemeral
 //! coordinator and uses memory storage and disconnected backends exclusively.
 
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 use super::*;
 use gio::prelude::*;
 use gtk4::prelude::*;
@@ -15,9 +16,10 @@ use crate::state::{ShellModel, UiEvent};
 
 #[test]
 fn atomic_editor_replacing_schedule_with_equal_mtime_is_observed() {
-    use std::os::unix::fs::DirBuilderExt;
-    let path = std::env::temp_dir().join(format!("nd-solar-same-time-{}", std::process::id()));
-    fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+
+    let path_guard = PrivateStage::in_runtime("nd-solar-same-time").unwrap();
+    let path = path_guard.path().to_owned();
+
     let file = path.join("day-night-schedule.json");
     let mut state = DayNightSchedulerState::default();
     let morning = DayNightSchedule::FixedClock {
@@ -36,7 +38,6 @@ fn atomic_editor_replacing_schedule_with_equal_mtime_is_observed() {
     fs::File::open(&file).unwrap().set_modified(stamp).unwrap();
     assert!(state.sync_from_disk(&path));
     assert_eq!(state.schedule(), later);
-    fs::remove_dir_all(&path).unwrap();
 }
 
 #[test]

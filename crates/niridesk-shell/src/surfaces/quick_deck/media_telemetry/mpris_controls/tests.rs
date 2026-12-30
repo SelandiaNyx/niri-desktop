@@ -8,11 +8,8 @@
 //!   `sanitize_mpris_labels`.
 //! - Existing GTK-thread lifecycle test validating transport routing, art generation invalidation,
 //!   and unmapped timer suppression (skips gracefully when no display is available).
-//! - Safety boundaries: zero `env::set_var`, zero hardcoded host paths, and RAII `TempDir`
-//!   (PID + `AtomicU64`) cleanup.
+//! - Each artwork fixture owns a private stage. Tests never set process environment variables.
 
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use gtk4::prelude::*;
@@ -75,30 +72,7 @@ const fn is_strictly_ascending_chars<const N: usize>(chars: [char; N]) -> bool {
     true
 }
 
-static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TestTempDir {
-    path: PathBuf,
-}
-
-impl TestTempDir {
-    fn new(prefix: &str) -> Self {
-        let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "niridesk_{prefix}_{}_{seq}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).expect("create isolated test tempdir");
-        Self { path }
-    }
-}
-
-impl Drop for TestTempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 
 fn c0_del_c1_controls() -> impl Iterator<Item = char> {
     ('\u{0000}'..='\u{001F}')
@@ -278,8 +252,8 @@ fn format_mpris_time_and_elapsed_total_handle_bounds_and_hours() {
 
 #[test]
 fn validate_local_art_path_rejects_remote_malformed_traversal_bidi_and_dirs() {
-    let tmp = TestTempDir::new("mpris_art_test");
-    let dir_as_png = tmp.path.join("folder.png");
+    let tmp = PrivateStage::in_runtime("mpris_art_test").unwrap();
+    let dir_as_png = tmp.path().join("folder.png");
     std::fs::create_dir_all(&dir_as_png).expect("create directory with .png suffix");
 
     // Accepted regular files across all 7 allowed image extensions (case-insensitive) and spaces.
@@ -293,12 +267,12 @@ fn validate_local_art_path_rejects_remote_malformed_traversal_bidi_and_dirs() {
         "g.avif",
         "cover art.png",
     ] {
-        let file = tmp.path.join(name);
+        let file = tmp.path().join(name);
         std::fs::write(&file, b"stub").expect("write stub art file");
         let encoded = name.replace(' ', "%20");
-        let url = format!("file://{}/{encoded}", tmp.path.to_string_lossy());
+        let url = format!("file://{}/{encoded}", tmp.path().to_string_lossy());
         assert_eq!(validate_local_art_path(&url), Some(file.clone()), "accept {url}");
-        let local_url = format!("file://localhost/{}/{encoded}", tmp.path.to_string_lossy().trim_start_matches('/'));
+        let local_url = format!("file://localhost/{}/{encoded}", tmp.path().to_string_lossy().trim_start_matches('/'));
         assert_eq!(validate_local_art_path(&local_url), Some(file), "accept {local_url}");
     }
 
@@ -314,14 +288,14 @@ fn validate_local_art_path_rejects_remote_malformed_traversal_bidi_and_dirs() {
             .collect::<String>();
         let pct_url = format!(
             "file://{}/art_{encoded}.png",
-            tmp.path.to_string_lossy()
+            tmp.path().to_string_lossy()
         );
         assert!(
             validate_local_art_path(&pct_url).is_none(),
             "should reject percent-encoded {ch:?}: {pct_url}"
         );
         if ch != '\0' && ch != '/' {
-            let real_hostile = tmp.path.join(format!("art_{ch}.png"));
+            let real_hostile = tmp.path().join(format!("art_{ch}.png"));
             if std::fs::write(&real_hostile, b"stub").is_ok() {
                 let raw_url = format!("file://{}", real_hostile.to_string_lossy());
                 assert!(
@@ -375,8 +349,8 @@ fn validate_local_art_path_rejects_remote_malformed_traversal_bidi_and_dirs() {
 
     #[cfg(unix)]
     {
-        let target = tmp.path.join("a.png");
-        let link = tmp.path.join("symlink_art.png");
+        let target = tmp.path().join("a.png");
+        let link = tmp.path().join("symlink_art.png");
         std::os::unix::fs::symlink(&target, &link).expect("create symlink");
         let link_url = format!("file://{}", link.to_string_lossy());
         assert!(validate_local_art_path(&link_url).is_none(), "symlink must be rejected");

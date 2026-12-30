@@ -11,13 +11,11 @@
 //!
 //! Explicit non-responsibilities / isolation:
 //! - Complementary to `surfaces::power::tests`, which covers widget/hotkey integration.
-//! - Zero GTK/GLib dependencies, zero `env::set_var`, zero hardcoded host paths; uses a clean
-//!   RAII `TempDir` keyed by PID + `AtomicU64`.
+//! - Private stages isolate executable fixtures without changing the process environment.
 
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use niridesk_ipc::UiLocale;
@@ -44,37 +42,24 @@ const UNICODE_WHITESPACE_CHARS: [char; 18] = [
     '\u{2007}', '\u{2008}',
 ];
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 
-struct TempDir(PathBuf);
+struct TempDir(PrivateStage);
 
 impl TempDir {
     fn new(label: &str) -> Self {
-        let id = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "niridesk-inhibitors-test-{label}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
+        Self(PrivateStage::in_runtime(label).unwrap())
     }
 
-    fn path(&self) -> &Path {
-        &self.0
+    fn path(&self) -> &std::path::Path {
+        self.0.path()
     }
 
     fn write_script(&self, name: &str, body: &str, mode: u32) -> PathBuf {
-        let path = self.0.join(name);
+        let path = self.path().join(name);
         fs::write(&path, body).expect("write stub script");
         fs::set_permissions(&path, fs::Permissions::from_mode(mode)).expect("chmod stub");
         path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 

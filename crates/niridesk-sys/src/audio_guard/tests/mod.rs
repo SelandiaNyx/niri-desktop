@@ -10,7 +10,6 @@ mod wine_and_rollback;
 
 use std::fs;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 
@@ -48,19 +47,6 @@ pub(super) fn has_tmp_siblings(dir: &Path) -> bool {
     entries
         .filter_map(Result::ok)
         .any(|e| e.file_name().to_string_lossy().contains(".niridesk-tmp-"))
-}
-
-pub(super) fn unique_tmp_dir(tag: &str) -> std::path::PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let tmp = std::env::temp_dir().join(format!(
-        "niridesk-audio-guard-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
-    use std::os::unix::fs::DirBuilderExt;
-    fs::DirBuilder::new().mode(0o700).create(&tmp).unwrap();
-    tmp
 }
 
 pub(super) fn usb_node(props: serde_json::Value, params: serde_json::Value) -> serde_json::Value {

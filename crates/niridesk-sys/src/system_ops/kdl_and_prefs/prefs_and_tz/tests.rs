@@ -8,14 +8,11 @@
 
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{
     AppearanceConfigFile, DefaultAppRole, LanguageConfigFile, is_valid_iana_timezone,
     set_default_app,
 };
-use crate::fs_safe::private_runtime_or_temp_dir;
 use crate::system_ops::SystemOpsError;
 
 const ALL_17_BIDI_CHARS: [char; 17] = [
@@ -39,30 +36,17 @@ fn all_65_control_chars() -> Vec<char> {
         .collect()
 }
 
-pub(super) struct TempDir {
-    path: PathBuf,
-}
+use crate::fs_safe::transaction::PrivateStage;
+
+pub(super) struct TempDir(PrivateStage);
 
 impl TempDir {
-    pub(super) fn new(prefix: &str) -> Self {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-        let base = private_runtime_or_temp_dir("niridesk-prefs-tz-tests")
-            .expect("allocate private test root");
-        let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let path = base.join(format!("{prefix}-{}-{seq}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create isolated test dir");
-        Self { path }
+    pub(super) fn new(label: &str) -> Self {
+        Self(PrivateStage::in_runtime(label).unwrap())
     }
 
-    pub(super) fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+    pub(super) fn path(&self) -> &std::path::Path {
+        self.0.path()
     }
 }
 

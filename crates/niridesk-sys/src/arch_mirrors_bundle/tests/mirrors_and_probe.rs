@@ -1,8 +1,8 @@
 //! Session isolation, rejected URLs and symlink archive guards. Mirror
 //! transactions and mocked response checks live in workspace.rs.
+use crate::fs_safe::transaction::PrivateStage;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-
 
 use crate::db::sha256_hex;
 use crate::system_ops::current_unix_ms;
@@ -20,11 +20,11 @@ use super::super::user_env_dropin::{
 use super::super::{
     BUNDLE_FORMAT_VERSION, BUNDLE_MANIFEST_FILENAME, SystemOpsError,
 };
-use super::unique_tmp_dir;
 
 #[test]
 fn user_session_env_validates_keys_values_atomic_0600_and_isolates_proxy_file() {
-    let tmp = unique_tmp_dir("user-env");
+    let tmp_guard = PrivateStage::in_runtime("user-env").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     let env_dir = tmp.join("environment.d");
     fs::create_dir_all(&env_dir).unwrap();
     let proxy_file = env_dir.join("60-niridesk-proxy.conf");
@@ -78,13 +78,12 @@ fn user_session_env_validates_keys_values_atomic_0600_and_isolates_proxy_file() 
     save_user_env_vars_at(&user_file, &[]).unwrap();
     assert!(!user_file.exists());
     assert_eq!(fs::read_to_string(&proxy_file).unwrap(), proxy_orig);
-
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[tokio::test]
 async fn bundle_import_rejects_symlink_archive_via_nofollow() {
-    let tmp = unique_tmp_dir("bundle-symlink");
+    let tmp_guard = PrivateStage::in_runtime("bundle-symlink").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     let dst_roots = PortableBundleRoots {
         niri_dir: tmp.join("dst/niri"),
         xdg_config_dir: tmp.join("dst/config"),
@@ -131,7 +130,6 @@ async fn bundle_import_rejects_symlink_archive_via_nofollow() {
         matches!(err, SystemOpsError::PermissionDenied(_)),
         "expected PermissionDenied for symlink archive, got {err:?}"
     );
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]

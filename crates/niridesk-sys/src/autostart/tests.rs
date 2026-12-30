@@ -1,33 +1,25 @@
 //! Unit tests for XDG autostart merging/localization/masking and firewall/maintenance command safety.
 
-use std::env;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::apps_and_store::parse_desktop_entry_str;
-use crate::system_ops::{SystemOpsError, current_unix_ms};
+use crate::system_ops::SystemOpsError;
 
 use super::*;
 
 struct TempAutostartDirs {
-    root: PathBuf,
+    root: crate::fs_safe::transaction::PrivateStage,
     system_dir: PathBuf,
     user_dir: PathBuf,
 }
 
 impl TempAutostartDirs {
     fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(1);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = env::temp_dir().join(format!(
-            "niridesk-autostart-test-{label}-{}-{}-{seq}",
-            std::process::id(),
-            current_unix_ms()
-        ));
-        let system_dir = root.join("etc/xdg/autostart");
-        let user_dir = root.join("home/.config/autostart");
+        let root = crate::fs_safe::transaction::PrivateStage::in_runtime(label).unwrap();
+        let system_dir = root.path().join("etc/xdg/autostart");
+        let user_dir = root.path().join("home/.config/autostart");
         fs::create_dir_all(&system_dir).unwrap();
         fs::create_dir_all(&user_dir).unwrap();
         Self {
@@ -35,12 +27,6 @@ impl TempAutostartDirs {
             system_dir,
             user_dir,
         }
-    }
-}
-
-impl Drop for TempAutostartDirs {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
     }
 }
 
@@ -244,7 +230,7 @@ X-GNOME-Autostart-enabled=false
     // 6. Enable new DesktopAppEntry & then disable user-only entry without removing it
     // The app action reopens the winning launcher. A fabricated descriptor
     // pointing into /usr/share would depend on the host's installed package.
-    let launchers = dirs.root.join("applications");
+    let launchers = dirs.root.path().join("applications");
     fs::create_dir(&launchers).unwrap();
     let launcher = launchers.join("Alacritty.desktop");
     let desktop = "[Desktop Entry]\nType=Application\nName=Alacritty\nName[zh_CN]=Alacritty 终端\nIcon=Alacritty\nExec=alacritty\nTerminal=false\n";
@@ -362,7 +348,7 @@ fn autostart_reexports_roundtrip_symlink_and_only_show_in_preservation()
     assert!(updated.contains("X-GNOME-Autostart-enabled=true"));
 
     // Symlink target protection prevents masking override from overwriting another file.
-    let victim = dirs.root.join("victim.desktop");
+    let victim = dirs.root.path().join("victim.desktop");
     fs::write(&victim, "keep")?;
     fs::remove_file(&user_file)?;
     symlink(&victim, &user_file)?;

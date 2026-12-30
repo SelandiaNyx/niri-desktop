@@ -4,10 +4,10 @@
 //! - **Does NOT own**: Flatpak permission overrides and validator tests (see `flatpak_overrides.rs`).
 //! - **Safety boundary**: Zero host mutations; temp directories are cleaned up at the end of each test.
 
+use crate::fs_safe::transaction::PrivateStage;
 use std::fs;
 
 use super::super::*;
-use super::make_temp_dir;
 
 #[test]
 fn docker_podman_json_parsers_and_log_sanitizer_handle_real_shapes() {
@@ -84,7 +84,8 @@ Wayland display:\twayland-1
     assert!(!stopped.session_running);
     assert!(!stopped.container_running);
 
-    let tmp = make_temp_dir("niridesk-wd-icons");
+    let tmp_guard = PrivateStage::in_runtime("wd-icons").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     let icon_file = tmp.join("com.bilibili.azurlane.png");
     fs::write(&icon_file, b"PNG").unwrap();
 
@@ -111,8 +112,6 @@ packageName: ;rm -rf /
     assert_eq!(apps[1].icon_path.as_deref(), Some(icon_file.as_path()));
     // INFO-only app sorts after LAUNCHER apps
     assert_eq!(apps[2].package_name, "com.google.android.googlequicksearchbox");
-
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]
@@ -314,7 +313,8 @@ fn waydroid_scanner_handles_edge_cases_dedup_caps_and_non_file_icons() {
     assert!(huge.len() > 4 * 1024 * 1024);
     assert!(parse_waydroid_app_list_output(&huge, None).is_empty());
 
-    let tmp = make_temp_dir("niridesk-wd-edge-icons");
+    let tmp_guard = PrivateStage::in_runtime("wd-edge-icons").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     // A directory named `<pkg>.png` must NOT resolve as an icon file.
     let dir_icon = tmp.join("com.example.diricon.png");
     assert!(fs::create_dir_all(&dir_icon).is_ok());
@@ -372,6 +372,4 @@ fn waydroid_scanner_handles_edge_cases_dedup_caps_and_non_file_icons() {
         assert_eq!(s.program, "waydroid");
         assert_eq!(s.args, vec!["app", "launch", "com.example.app"]);
     }
-
-    let _ = fs::remove_dir_all(&tmp);
 }

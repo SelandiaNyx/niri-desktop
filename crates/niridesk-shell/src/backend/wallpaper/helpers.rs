@@ -230,8 +230,8 @@ pub(in crate::backend) fn dispatch_wallpaper_render_action(
 
 #[cfg(test)]
 mod tests {
+    use niridesk_sys::fs_safe::transaction::PrivateStage;
     use std::fs;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     use niridesk_sys::{WallpaperKind, WallpaperLibrarySnapshot, WallpaperStateFile};
 
@@ -283,14 +283,8 @@ mod tests {
         assert!(resolve_wallpaper_item_from_disk("", &state).is_none());
         assert!(resolve_wallpaper_item_from_disk("   ", &state).is_none());
 
-        let dir = std::env::temp_dir().join(format!(
-            "niridesk-wp-resolve-test-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
-        fs::create_dir_all(&dir).unwrap();
+        let dir_guard = PrivateStage::in_runtime("wp-resolve-test").unwrap();
+        let dir = dir_guard.path().to_owned();
 
         let missing = dir.join("nope.png");
         assert!(resolve_wallpaper_item_from_disk(missing.to_str().unwrap(), &state).is_none());
@@ -321,6 +315,5 @@ mod tests {
             .expect("resolve library hit");
         assert_eq!(hit.title, "FromLibrary");
 
-        let _ = fs::remove_dir_all(&dir);
     }
 }

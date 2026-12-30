@@ -15,7 +15,7 @@ use super::TempDirGuard;
 async fn ssh_agent_ed25519_sk_socket_and_env_dropin_roundtrip() {
     let td = TempDirGuard::new("ssh");
     let mut vault = PasskeyVaultStore::create_with_passphrase(
-        &td.0.join("passkeys.vault"),
+        &td.path().join("passkeys.vault"),
         b"pw",
         MasterKeyBackend::Argon2idPassphrase,
         KdfParams::fast_test(),
@@ -49,7 +49,7 @@ async fn ssh_agent_ed25519_sk_socket_and_env_dropin_roundtrip() {
     );
 
     // Live UnixStream round-trip via SshAgentServer
-    let sock_path = td.0.join("agent.sock");
+    let sock_path = td.path().join("agent.sock");
     let vault_arc = Arc::new(Mutex::new(vault));
     let verify_arc = Arc::new(Mutex::new(|_: &SshSignRequestContext| {
         SshUserVerifyOutcome::Approved
@@ -102,25 +102,25 @@ async fn ssh_agent_ed25519_sk_socket_and_env_dropin_roundtrip() {
     assert!(!sock_path.exists());
 
     // Isolated environment.d drop-in round-trip
-    assert!(!is_ssh_agent_env_dropin_enabled_in(&td.0));
-    write_ssh_agent_env_dropin_in(&td.0, true).unwrap();
-    assert!(is_ssh_agent_env_dropin_enabled_in(&td.0));
-    write_ssh_agent_env_dropin_in(&td.0, false).unwrap();
-    assert!(!is_ssh_agent_env_dropin_enabled_in(&td.0));
+    assert!(!is_ssh_agent_env_dropin_enabled_in(td.path()));
+    write_ssh_agent_env_dropin_in(td.path(), true).unwrap();
+    assert!(is_ssh_agent_env_dropin_enabled_in(td.path()));
+    write_ssh_agent_env_dropin_in(td.path(), false).unwrap();
+    assert!(!is_ssh_agent_env_dropin_enabled_in(td.path()));
 }
 
 #[test]
 fn hw_probe_synthetic_tpm_hid_fido_only() {
     let td = TempDirGuard::new("hw");
-    let tpm_dir = td.0.join("tpm/tpm0");
+    let tpm_dir = td.path().join("tpm/tpm0");
     fs::create_dir_all(&tpm_dir).unwrap();
     fs::write(tpm_dir.join("tpm_version_major"), "2\n").unwrap();
-    let (present, accessible) = probe_tpm2_in(&td.0.join("tpm"), &td.0.join("nope0"), &td.0.join("nope1"));
+    let (present, accessible) = probe_tpm2_in(&td.path().join("tpm"), &td.path().join("nope0"), &td.path().join("nope1"));
     assert!(present);
     assert!(!accessible);
 
     // Synthetic FIDO2 HID descriptor (Usage Page 0xF1D0)
-    let fido_dev = td.0.join("hidraw/hidraw3/device");
+    let fido_dev = td.path().join("hidraw/hidraw3/device");
     fs::create_dir_all(&fido_dev).unwrap();
     fs::write(fido_dev.join("report_descriptor"), [0x06, 0xD0, 0xF1, 0x09, 0x01, 0xA1, 0x01]).unwrap();
     fs::write(
@@ -128,7 +128,7 @@ fn hw_probe_synthetic_tpm_hid_fido_only() {
         "HID_ID=0003:00001050:00000407\nHID_NAME=Yubico YubiKey FIDO+CCID\n",
     )
     .unwrap();
-    let devs = scan_fido_hid_devices_in(&td.0.join("hidraw"));
+    let devs = scan_fido_hid_devices_in(&td.path().join("hidraw"));
     assert_eq!(devs.len(), 1);
     assert_eq!(devs[0].vendor_id, 0x1050);
     assert_eq!(devs[0].product_id, 0x0407);
@@ -138,15 +138,15 @@ fn hw_probe_synthetic_tpm_hid_fido_only() {
 #[test]
 fn ssh_agent_env_dropin_rejects_symlinks_on_read_and_remove() {
     let td = TempDirGuard::new("ssh-dropin-sym");
-    let env_dir = td.0.join("environment.d");
+    let env_dir = td.path().join("environment.d");
     fs::create_dir_all(&env_dir).unwrap();
-    let real = td.0.join("real-target.conf");
+    let real = td.path().join("real-target.conf");
     fs::write(&real, "SSH_AUTH_SOCK=%t/niridesk-ssh-agent.sock\n").unwrap();
     let sym = env_dir.join("62-niridesk-ssh-agent.conf");
     std::os::unix::fs::symlink(&real, &sym).unwrap();
 
-    assert!(!is_ssh_agent_env_dropin_enabled_in(&td.0));
-    let err = write_ssh_agent_env_dropin_in(&td.0, false).unwrap_err();
+    assert!(!is_ssh_agent_env_dropin_enabled_in(td.path()));
+    let err = write_ssh_agent_env_dropin_in(td.path(), false).unwrap_err();
     match err {
         PasskeyError::Io(io_err) => assert_eq!(io_err.kind(), std::io::ErrorKind::InvalidInput),
         other => panic!("expected InvalidInput Io error, got {other:?}"),
@@ -158,7 +158,7 @@ fn ssh_agent_env_dropin_rejects_symlinks_on_read_and_remove() {
 fn bidi_control_sanitization_cose_crv_duplicate_cbor_and_failed_sign_count_guards() {
     let td = TempDirGuard::new("sec-audit");
     let mut vault = PasskeyVaultStore::create_with_passphrase(
-        &td.0.join("passkeys.vault"),
+        &td.path().join("passkeys.vault"),
         b"pw",
         MasterKeyBackend::Argon2idPassphrase,
         KdfParams::fast_test(),
@@ -346,8 +346,8 @@ fn cbor_bounds_canonical_ordering_truncations_and_cose_edges() {
 #[test]
 fn vault_malformed_truncated_symlink_and_kdf_bounds_envelopes() {
     let td = TempDirGuard::new("vault-edges");
-    let vault_path = td.0.join("passkeys.vault");
-    let bad_path = td.0.join("bad.vault");
+    let vault_path = td.path().join("passkeys.vault");
+    let bad_path = td.path().join("bad.vault");
     let kdf = KdfParams::fast_test();
     let b64 = &base64::engine::general_purpose::STANDARD;
 
@@ -402,7 +402,7 @@ fn vault_malformed_truncated_symlink_and_kdf_bounds_envelopes() {
     check_mut(|e| e.backend = MasterKeyBackend::Tpm2, false);
 
     // Symlinked vault refused on both read_public_index and open_with_passphrase
-    let sym_path = td.0.join("sym.vault");
+    let sym_path = td.path().join("sym.vault");
     std::os::unix::fs::symlink(&vault_path, &sym_path).unwrap();
     assert!(matches!(PasskeyVaultStore::read_public_index(&sym_path), Err(PasskeyError::Validation(_))));
     assert!(matches!(PasskeyVaultStore::open_with_passphrase(&sym_path, b"pw-valid"), Err(PasskeyError::Validation(_))));
@@ -417,14 +417,14 @@ fn vault_malformed_truncated_symlink_and_kdf_bounds_envelopes() {
     assert!(matches!(PasskeyVaultStore::import_encrypted_backup(&serde_json::to_vec(&bk_json).unwrap(), b"bk-pw"), Err(PasskeyError::TamperedVault)));
 
     // Config store round-trip and corrupt/symlink fallback
-    let cfg_path = td.0.join("passkey-config.json");
+    let cfg_path = td.path().join("passkey-config.json");
     assert_eq!(load_passkey_config(&cfg_path), PasskeyVaultConfig::default());
     let custom = PasskeyVaultConfig { ssh_agent_enabled: true, unlock_latch_secs: 60, preferred_backend: MasterKeyBackend::Argon2idPassphrase };
     save_passkey_config(&cfg_path, &custom).unwrap();
     assert_eq!(load_passkey_config(&cfg_path), custom);
     fs::write(&cfg_path, b"{corrupt").unwrap();
     assert_eq!(load_passkey_config(&cfg_path), PasskeyVaultConfig::default());
-    let (cfg_sym, cfg_real) = (td.0.join("cfg-sym.json"), td.0.join("cfg-real.json"));
+    let (cfg_sym, cfg_real) = (td.path().join("cfg-sym.json"), td.path().join("cfg-real.json"));
     save_passkey_config(&cfg_real, &custom).unwrap();
     std::os::unix::fs::symlink(&cfg_real, &cfg_sym).unwrap();
     assert_eq!(load_passkey_config(&cfg_sym), PasskeyVaultConfig::default());

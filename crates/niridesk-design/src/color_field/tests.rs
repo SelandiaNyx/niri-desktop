@@ -2,8 +2,6 @@
 //! variant/preset ID parsing, seed tuning, dual-polarity synthesis, and cache integration.
 
 use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 use crate::contrast::{Rgb, WCAG_AA_NORMAL, WCAG_AAA_NORMAL};
@@ -38,32 +36,7 @@ fn all_65_controls() -> Vec<char> {
     out
 }
 
-/// RAII temporary directory isolated by PID + monotonic atomic counter.
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let path = std::env::temp_dir().join(format!("{prefix}-{pid}-{id}"));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp test dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &std::path::Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
+use niridesk_fs::transaction::PrivateStage;
 
 fn base_request(seed: Rgb, variant: DynamicVariant, mode: ColorMode) -> DynamicThemeRequest {
     DynamicThemeRequest {
@@ -568,7 +541,7 @@ fn extreme_eye_care_and_tuning_matrix_stays_monotonic_and_finite() {
 
 #[test]
 fn cached_color_field_handles_miss_hit_corrupt_cache_and_missing_image() {
-    let tmp = TempDir::new("niridesk-cf-test");
+    let tmp = PrivateStage::in_runtime("niridesk-cf-test").unwrap();
     let cache_dir = tmp.path().join("cache");
     let img_path = tmp.path().join("sample.bin");
     fs::write(&img_path, b"synthetic-wallpaper-bytes-v1").expect("write synthetic image");

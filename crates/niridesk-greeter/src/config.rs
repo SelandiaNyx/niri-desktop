@@ -243,8 +243,8 @@ pub fn load_greeter_config(opts: &GreeterConfigOptions) -> GreeterVisualConfig {
 
 #[cfg(test)]
 mod tests {
+    use niridesk_sys::fs_safe::transaction::PrivateStage;
     use std::fs;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     use niridesk_design::WCAG_AAA_NORMAL;
 
@@ -252,13 +252,8 @@ mod tests {
 
     #[test]
     fn missing_config_dir_falls_back_safely_to_wcag_aaa_default_theme() {
-        let missing = env::temp_dir().join(format!(
-            "niridesk-greeter-nonexistent-{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let fixture = PrivateStage::in_runtime("greeter-absent").unwrap();
+        let missing = fixture.path().join("missing");
         let cfg = load_greeter_config(&GreeterConfigOptions {
             config_dir: Some(missing),
             locale_override: Some(UiLocale::EnUs),
@@ -279,15 +274,8 @@ mod tests {
 
     #[test]
     fn custom_config_dir_loads_synced_appearance_language_and_greeter_json() {
-        let dir = env::temp_dir().join(format!(
-            "niridesk-greeter-cfg-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).unwrap();
+        let dir_guard = PrivateStage::in_runtime("greeter-cfg").unwrap();
+        let dir = dir_guard.path().to_owned();
         fs::write(
             dir.join("appearance.json"),
             r#"{"preset":"niridesk_architectural","color_mode":"dark","opacity":0.90}"#,
@@ -311,7 +299,6 @@ mod tests {
         assert_eq!(cfg.default_user.as_deref(), Some("alice"));
         assert_eq!(cfg.default_session.as_deref(), Some("niri-session"));
 
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -323,15 +310,8 @@ mod tests {
             GREETER_BG_TARGET_PATH
         );
         assert_eq!(SUPPORTED_IMAGE_EXTS.last(), Some(&"bmp"));
-        let dir = env::temp_dir().join(format!(
-            "greeter-fallback-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir(&dir).unwrap();
+        let dir_guard = PrivateStage::in_runtime("greeter-fallback").unwrap();
+        let dir = dir_guard.path().to_owned();
         let managed = dir.join(Path::new(GREETER_BG_TARGET_PATH).file_name().unwrap());
         let image = Bitmap::from_pixels(Size::new(1, 1).unwrap(), &[1, 2, 3], 3, 3).unwrap();
         fs::write(&managed, image.bytes()).unwrap();
@@ -350,6 +330,6 @@ mod tests {
         fs::write(&explicit, b"readable").unwrap();
         options.wallpaper_override = Some(explicit.clone());
         assert_eq!(load_greeter_config(&options).wallpaper_path, Some(explicit));
-        fs::remove_dir_all(dir).unwrap();
+
     }
 }

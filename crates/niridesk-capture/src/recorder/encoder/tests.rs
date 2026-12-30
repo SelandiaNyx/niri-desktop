@@ -7,9 +7,9 @@ use std::fs;
 use std::io::{self, Read};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::process::CommandExt;
+use niridesk_fs::transaction::PrivateStage;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -53,32 +53,6 @@ fn all_control_chars_65() -> Vec<char> {
     }
     assert_eq!(out.len(), 65);
     out
-}
-
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// RAII temporary directory scoped by PID + monotonic sequence number.
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "niridesk-rec-enc-test-{tag}-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
 }
 
 fn base_spec(backend: HardwareEncoderBackend, encoder: &str) -> FfmpegRecordSpec {
@@ -174,9 +148,9 @@ fn cli_enums_parse_roundtrip_and_reject_invalid_inputs() {
 
 #[test]
 fn discovers_render_node_dynamically_preferring_boot_vga() {
-    let tmp = TempDir::new("drm");
-    let dri = tmp.path.join("dri");
-    let sys = tmp.path.join("drm");
+    let tmp = PrivateStage::in_runtime("encoder-drm").unwrap();
+    let dri = tmp.path().join("dri");
+    let sys = tmp.path().join("drm");
     fs::create_dir_all(&dri).unwrap();
     fs::create_dir_all(sys.join("renderD128/device")).unwrap();
     fs::create_dir_all(sys.join("renderD129/device")).unwrap();
@@ -194,14 +168,14 @@ fn discovers_render_node_dynamically_preferring_boot_vga() {
 
 #[test]
 fn render_node_discovery_handles_missing_empty_driver_symlink_and_overflow() {
-    let tmp = TempDir::new("drm-edge");
+    let tmp = PrivateStage::in_runtime("encoder-drm-edge").unwrap();
     assert_eq!(
-        discover_render_node_in(&tmp.path.join("missing-dri"), &tmp.path.join("missing-sys")),
+        discover_render_node_in(&tmp.path().join("missing-dri"), &tmp.path().join("missing-sys")),
         None
     );
 
-    let dri = tmp.path.join("dri");
-    let sys = tmp.path.join("drm");
+    let dri = tmp.path().join("dri");
+    let sys = tmp.path().join("drm");
     fs::create_dir_all(&dri).unwrap();
     assert_eq!(discover_render_node_in(&dri, &sys), None);
 
@@ -211,7 +185,7 @@ fn render_node_discovery_handles_missing_empty_driver_symlink_and_overflow() {
     assert_eq!(discover_render_node_in(&dri, &sys), None);
 
     // Overflowing/non-numeric suffixes sort as u32::MAX after valid numeric nodes.
-    let fake_driver_dir = tmp.path.join("drivers/i915");
+    let fake_driver_dir = tmp.path().join("drivers/i915");
     fs::create_dir_all(&fake_driver_dir).unwrap();
     fs::create_dir_all(sys.join("renderD99999999999999999999/device")).unwrap();
     fs::create_dir_all(sys.join("renderDfoo/device")).unwrap();
@@ -232,9 +206,9 @@ fn render_node_discovery_handles_missing_empty_driver_symlink_and_overflow() {
 
 #[test]
 fn render_node_discovery_numeric_order_and_empty_uevent_driver() {
-    let tmp = TempDir::new("drm-num");
-    let dri = tmp.path.join("dri");
-    let sys = tmp.path.join("drm");
+    let tmp = PrivateStage::in_runtime("encoder-drm-num").unwrap();
+    let dri = tmp.path().join("dri");
+    let sys = tmp.path().join("drm");
     fs::create_dir_all(&dri).unwrap();
     fs::create_dir_all(sys.join("renderD99/device")).unwrap();
     fs::create_dir_all(sys.join("renderD128/device")).unwrap();
@@ -604,16 +578,16 @@ fn recorder_env_guards_and_path_lookup_reject_dot_segments() {
     assert!(!is_safe_wayland_display(OsStr::new(".")));
     assert!(!is_safe_wayland_display(OsStr::new("..")));
 
-    let tmp = TempDir::new("dot-path");
-    let bin_dir = tmp.path.join("bin");
+    let tmp = PrivateStage::in_runtime("encoder-dot-path").unwrap();
+    let bin_dir = tmp.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
     let fake = bin_dir.join("fake-ffmpeg");
     fs::write(&fake, "#!/bin/sh\n").unwrap();
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
 
-    let dot_sub = format!("{}/./bin", tmp.path.display());
-    let dotdot_sub = format!("{}/bin/../bin", tmp.path.display());
-    let dot_end = format!("{}/.", tmp.path.display());
+    let dot_sub = format!("{}/./bin", tmp.path().display());
+    let dotdot_sub = format!("{}/bin/../bin", tmp.path().display());
+    let dot_end = format!("{}/.", tmp.path().display());
     let bad_only = format!("{dot_sub}:{dotdot_sub}:{dot_end}");
     assert_eq!(resolve_bin_in_path_env("fake-ffmpeg", OsStr::new(&bad_only)), None);
     let mixed = format!("{dot_sub}:{dotdot_sub}:{}", bin_dir.display());

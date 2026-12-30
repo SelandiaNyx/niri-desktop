@@ -1,3 +1,4 @@
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 use niridesk_design::validate_single_language_copy;
     use niridesk_ipc::{ShellSurface, StudioTab, SurfaceAction};
     use niridesk_sys::{StateStore, UserDesktopState, eval_omni_expression};
@@ -527,14 +528,8 @@ use niridesk_design::validate_single_language_copy;
     fn decode_icon_bitmap_from_path_handles_valid_png_and_missing_files() {
         use super::list_rendering::decode_icon_bitmap_from_path;
 
-        let dir = std::env::temp_dir().join(format!(
-            "niridesk-omni-icon-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir_guard = PrivateStage::in_runtime("omni-icon-test").unwrap();
+        let dir = dir_guard.path().to_owned();
         let png_path = dir.join("icon.png");
         let pb = gdk4::gdk_pixbuf::Pixbuf::new(
             gdk4::gdk_pixbuf::Colorspace::Rgb,
@@ -557,7 +552,6 @@ use niridesk_design::validate_single_language_copy;
         let missing_path = dir.join("does-not-exist.png");
         assert!(decode_icon_bitmap_from_path(&missing_path).is_none());
 
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -645,5 +639,3 @@ use niridesk_design::validate_single_language_copy;
             48
         );
     }
-
-

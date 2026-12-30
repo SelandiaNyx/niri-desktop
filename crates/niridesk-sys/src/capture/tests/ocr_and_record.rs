@@ -1,6 +1,7 @@
 //! Tesseract OCR language/input-size safety guards and screen recorder
 //! argument, configuration, and controller tests.
 
+use crate::fs_safe::transaction::PrivateStage;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -9,7 +10,7 @@ use super::super::ocr_and_color::{
     MAX_OCR_PNG_INPUT_BYTES, MAX_TESSERACT_LANG_SPEC_LEN, is_safe_tesseract_lang_spec,
 };
 use super::super::*;
-use super::{ALL_17_BIDI, unique_test_dir};
+use super::ALL_17_BIDI;
 
 #[test]
 fn builds_native_recorder_args_and_resolves_tesseract_language_fallback() {
@@ -59,14 +60,8 @@ fn builds_native_recorder_args_and_resolves_tesseract_language_fallback() {
 
 #[test]
 fn screen_recorder_config_rejects_symlink_and_oversize_files() {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let tmp = std::env::temp_dir().join(format!(
-        "niridesk-rec-cfg-strict-{}-{nanos}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&tmp).expect("create temp dir");
+    let tmp_guard = PrivateStage::in_runtime("rec-cfg-strict").unwrap();
+    let tmp = tmp_guard.path().to_owned();
 
     let real = tmp.join("real.json");
     let cfg = ScreenRecorderConfig {
@@ -90,7 +85,6 @@ fn screen_recorder_config_rejects_symlink_and_oversize_files() {
         ScreenRecorderConfig::load_from(&big),
         ScreenRecorderConfig::default()
     );
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[test]
@@ -366,8 +360,8 @@ fn recorder_enums_audio_matrix_and_config_edge_cases() {
         assert_eq!(args[idx + 1], expected_audio);
     }
 
-    let tmp = unique_test_dir("rec-edge");
-    fs::create_dir_all(&tmp).expect("create rec temp dir");
+    let tmp_guard = PrivateStage::in_runtime("rec-edge").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     assert_eq!(
         ScreenRecorderConfig::load_from(&tmp.join("missing.json")),
         ScreenRecorderConfig::default()
@@ -391,8 +385,6 @@ fn recorder_enums_audio_matrix_and_config_edge_cases() {
         ScreenRecorderConfig::default().save_to(&sym),
         Err(CaptureError::Io(err)) if err.kind() == std::io::ErrorKind::PermissionDenied
     ));
-
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[tokio::test]

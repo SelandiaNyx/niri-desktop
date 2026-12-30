@@ -1,17 +1,13 @@
 //! Unit tests for `wallpaper_engine::state` fit-mode math, display sanitizers, models,
 //! per-output overrides, playlist ops, scene properties, and bounded persistence.
 
-use std::env;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 
 use serde_json::json;
 
 use super::*;
-
-static SEQ: AtomicU64 = AtomicU64::new(1);
 
 const BIDI_CHARS: [char; 17] = [
     '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}',
@@ -33,32 +29,7 @@ fn all_65_controls() -> Vec<char> {
         .collect()
 }
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let path = env::temp_dir().join(format!(
-            "niridesk-wp-state-{tag}-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create isolated temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
+use crate::fs_safe::transaction::PrivateStage;
 
 #[test]
 fn fit_mode_parse_roundtrip_aliases_and_lwe_scaling() {
@@ -397,7 +368,7 @@ fn per_output_precedence_pruning_and_invalid_connector_guards_work() {
 
 #[test]
 fn persistence_bom_symlink_rejection_private_mode_favorites_and_roots() {
-    let dir = TempDir::new("persist");
+    let dir = PrivateStage::in_runtime("persist").unwrap();
     let state_path = dir.path().join("nested/wallpaper.json");
 
     // Missing file returns default cleanly.

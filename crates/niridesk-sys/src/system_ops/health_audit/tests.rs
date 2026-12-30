@@ -1,10 +1,9 @@
 //! Unit and integration tests for `health_audit` (7-layer audit purity, guard preservation
 //! during factory reset, `.pacnew`/`.pacsave`/KDL/session-env checks, and THP parser).
 
-use std::env;
+use crate::fs_safe::transaction::PrivateStage;
 use std::fs;
 
-use super::super::current_unix_ms;
 use super::gpu_vaapi::evaluate_gpu_vaapi_layer;
 use super::types_and_guards::{
     join_niri_guard_validations, parse_transparent_hugepage_mode, validate_kdl_structural_syntax,
@@ -15,11 +14,8 @@ use std::path::PathBuf;
 
 #[tokio::test]
 async fn seven_layer_health_audit_and_factory_defaults_preserve_guards() {
-    let tmp = env::temp_dir().join(format!(
-        "niridesk-audit-{}-{}",
-        std::process::id(),
-        current_unix_ms()
-    ));
+    let tmp_guard = PrivateStage::in_runtime("audit").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     let niri_dir = tmp.join("niri");
     let state_dir = tmp.join("state");
     fs::create_dir_all(niri_dir.join("conf")).unwrap();
@@ -109,18 +105,13 @@ async fn seven_layer_health_audit_and_factory_defaults_preserve_guards() {
         monitor_guard,
         "fallback monitor.kdl must be 100% preserved"
     );
-
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[tokio::test]
 async fn deep_audit_checks_pacnew_window_rules_and_session_env_dropins() {
-    let tmp = env::temp_dir().join(format!(
-        "niridesk-deep-audit-{}-{}",
-        std::process::id(),
-        current_unix_ms()
-    ));
-    let _ = fs::remove_dir_all(&tmp);
+    let tmp_guard = PrivateStage::in_runtime("deep-audit").unwrap();
+    let tmp = tmp_guard.path().to_owned();
+
     let niri_dir = tmp.join("niri");
     let xdg_dir = tmp.join("xdg");
     let etc_dir = tmp.join("etc");
@@ -234,8 +225,6 @@ async fn deep_audit_checks_pacnew_window_rules_and_session_env_dropins() {
     assert!(l7_broken.detail_en.contains("custom-window-rules.kdl"));
     assert!(l7_broken.detail_en.contains("60-niridesk-proxy.conf"));
     assert!(l7_broken.detail_en.contains("61-niridesk-user-env.conf"));
-
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]
@@ -394,13 +383,8 @@ fn evaluate_gpu_vaapi_layer_covers_intel_amd_nvidia_nouveau_virtio_and_empty() {
 
 #[tokio::test]
 async fn join_niri_guard_validations_validates_four_plus_targets_without_dropping() {
-    let tmp = env::temp_dir().join(format!(
-        "niridesk-join-guards-{}-{}",
-        std::process::id(),
-        current_unix_ms()
-    ));
-    let _ = fs::remove_dir_all(&tmp);
-    fs::create_dir_all(&tmp).unwrap();
+    let tmp_guard = PrivateStage::in_runtime("join-guards").unwrap();
+    let tmp = tmp_guard.path().to_owned();
 
     let labels: [&'static str; 5] = [
         "custom-window-rules.kdl",
@@ -429,8 +413,6 @@ async fn join_niri_guard_validations_validates_four_plus_targets_without_droppin
     );
     let returned_labels: Vec<&str> = results.iter().map(|(l, _)| *l).collect();
     assert_eq!(returned_labels, labels);
-
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]

@@ -5,18 +5,18 @@ use super::*;
 
 #[test]
 fn greeter_wallpaper_validation_covers_formats_magic_and_symlinks() {
-    let tmp = TempFixtureDir::new("acct-greeter-wp");
+    let tmp = PrivateStage::in_runtime("acct-greeter-wp").unwrap();
 
-    let png = tmp.0.join("ok.png");
+    let png = tmp.path().join("ok.png");
     fs::write(&png, b"\x89PNG\r\n\x1a\n").expect("write minimal 8-byte png");
-    let jpg = tmp.0.join("ok.JPG");
+    let jpg = tmp.path().join("ok.JPG");
     fs::write(&jpg, b"\xff\xd8\xff").expect("write minimal 3-byte jpg");
-    let jpeg = tmp.0.join("ok.JpEg");
+    let jpeg = tmp.path().join("ok.JpEg");
     fs::write(&jpeg, b"\xff\xd8\xff\xe0\x00\x10JFIF").expect("write jpeg");
-    let webp = tmp.0.join("ok.WeBp");
+    let webp = tmp.path().join("ok.WeBp");
     fs::write(&webp, b"RIFF\x00\x00\x00\x00WEBP").expect("write minimal 12-byte webp");
     // Malicious-looking shell metacharacters in a regular filename must still work safely.
-    let weird = tmp.0.join("my 'wall' & $100%.pNg");
+    let weird = tmp.path().join("my 'wall' & $100%.pNg");
     fs::write(&weird, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").expect("write weird-name png");
 
     for valid in [&png, &jpg, &jpeg, &webp, &weird] {
@@ -26,14 +26,14 @@ fn greeter_wallpaper_validation_covers_formats_magic_and_symlinks() {
     }
 
     // Symlink (live and dangling) must be rejected as PermissionDenied.
-    let link = tmp.0.join("link.png");
+    let link = tmp.path().join("link.png");
     std::os::unix::fs::symlink(&png, &link).expect("create symlink");
     assert!(matches!(
         validate_greeter_wallpaper_source(&link),
         Err(SystemOpsError::PermissionDenied(_))
     ));
-    let dangling = tmp.0.join("dangling.png");
-    std::os::unix::fs::symlink(tmp.0.join("gone.png"), &dangling).expect("create dangling link");
+    let dangling = tmp.path().join("dangling.png");
+    std::os::unix::fs::symlink(tmp.path().join("gone.png"), &dangling).expect("create dangling link");
     assert!(matches!(
         validate_greeter_wallpaper_source(&dangling),
         Err(SystemOpsError::PermissionDenied(_))
@@ -48,7 +48,7 @@ fn greeter_wallpaper_validation_covers_formats_magic_and_symlinks() {
         ("spoofed.webp", b"not-a-real-webp-file".as_slice()),
         ("empty.jpg", b"".as_slice()),
     ] {
-        let p = tmp.0.join(name);
+        let p = tmp.path().join(name);
         fs::write(&p, bytes).expect("write bad magic fixture");
         assert!(
             matches!(
@@ -64,7 +64,7 @@ fn greeter_wallpaper_validation_covers_formats_magic_and_symlinks() {
     let nul_path = Path::new(OsStr::from_bytes(b"bad\0name.png"));
     assert!(validate_greeter_wallpaper_source(nul_path).is_err());
     for ch in BIDI_AND_FORMAT_17 {
-        let p = tmp.0.join(format!("bad{ch}.png"));
+        let p = tmp.path().join(format!("bad{ch}.png"));
         assert!(
             validate_greeter_wallpaper_source(&p).is_err(),
             "expected wallpaper path with Bidi U+{:04X} to be rejected",
@@ -72,7 +72,7 @@ fn greeter_wallpaper_validation_covers_formats_magic_and_symlinks() {
         );
     }
     for ch in control_chars_65() {
-        let p = tmp.0.join(format!("bad{ch}.png"));
+        let p = tmp.path().join(format!("bad{ch}.png"));
         assert!(
             validate_greeter_wallpaper_source(&p).is_err(),
             "expected wallpaper path with control U+{:04X} to be rejected",
@@ -81,24 +81,24 @@ fn greeter_wallpaper_validation_covers_formats_magic_and_symlinks() {
     }
 
     // Missing extension, unsupported extension, directory, missing file.
-    let no_ext = tmp.0.join("noext");
+    let no_ext = tmp.path().join("noext");
     fs::write(&no_ext, b"\x89PNG\r\n\x1a\n").expect("write noext");
     assert!(validate_greeter_wallpaper_source(&no_ext).is_err());
-    let bad_ext = tmp.0.join("bad.svg");
+    let bad_ext = tmp.path().join("bad.svg");
     fs::write(&bad_ext, b"<svg/>").expect("write svg");
     assert!(validate_greeter_wallpaper_source(&bad_ext).is_err());
-    assert!(validate_greeter_wallpaper_source(&tmp.0).is_err());
-    assert!(validate_greeter_wallpaper_source(&tmp.0.join("missing.png")).is_err());
+    assert!(validate_greeter_wallpaper_source(tmp.path()).is_err());
+    assert!(validate_greeter_wallpaper_source(&tmp.path().join("missing.png")).is_err());
 
     // Exact 128 MiB size boundary via sparse file (`set_len` allocates zero data blocks).
-    let at_limit = tmp.0.join("at_limit.png");
+    let at_limit = tmp.path().join("at_limit.png");
     let mut f = fs::File::create(&at_limit).expect("create at_limit");
     std::io::Write::write_all(&mut f, b"\x89PNG\r\n\x1a\n").expect("write magic");
     f.set_len(MAX_GREETER_WALLPAPER_BYTES)
         .expect("set exact limit");
     assert!(validate_greeter_wallpaper_source(&at_limit).is_ok());
 
-    let over_limit = tmp.0.join("over_limit.png");
+    let over_limit = tmp.path().join("over_limit.png");
     let f2 = fs::File::create(&over_limit).expect("create over_limit");
     f2.set_len(MAX_GREETER_WALLPAPER_BYTES + 1)
         .expect("set over limit");
@@ -118,7 +118,7 @@ fn greeter_wallpaper_validation_covers_formats_magic_and_symlinks() {
         ("webp_named.jpg", b"RIFF\x00\x00\x00\x00WEBP".as_slice()),
         ("webp_named.jpeg", b"RIFF\x00\x00\x00\x00WEBP".as_slice()),
     ] {
-        let mismatch = tmp.0.join(name);
+        let mismatch = tmp.path().join(name);
         fs::write(&mismatch, bytes).expect("write mismatched image");
         assert!(
             matches!(
@@ -139,13 +139,13 @@ fn greeter_wallpaper_validation_covers_formats_magic_and_symlinks() {
 #[test]
 fn validate_opened_wallpaper_file_rechecks_fd_size_bounds() {
     use std::io::Write;
-    let tmp = TempFixtureDir::new("acct-fd-size");
+    let tmp = PrivateStage::in_runtime("acct-fd-size").unwrap();
     for (name, len, expect_ok) in [
         ("empty.png", 0_u64, false),
         ("exact.png", MAX_GREETER_WALLPAPER_BYTES, true),
         ("over.png", MAX_GREETER_WALLPAPER_BYTES + 1, false),
     ] {
-        let p = tmp.0.join(name);
+        let p = tmp.path().join(name);
         let mut f = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -172,13 +172,13 @@ fn validate_opened_wallpaper_file_rechecks_fd_size_bounds() {
 #[test]
 fn greeter_sources_reject_ancestor_symlinks_and_aliases() {
     use std::os::unix::fs::symlink;
-    let dir = TempFixtureDir::new("greeter-source");
-    let image = dir.0.join("source.jpg");
+    let dir = PrivateStage::in_runtime("greeter-source").unwrap();
+    let image = dir.path().join("source.jpg");
     std::fs::write(&image, b"\xff\xd8\xff").unwrap();
-    symlink(&dir.0, dir.0.join("other")).unwrap();
-    assert!(read_source(&dir.0.join("other/source.jpg")).is_err());
-    std::fs::hard_link(&image, dir.0.join("alias.jpg")).unwrap();
+    symlink(dir.path(), dir.path().join("other")).unwrap();
+    assert!(read_source(&dir.path().join("other/source.jpg")).is_err());
+    std::fs::hard_link(&image, dir.path().join("alias.jpg")).unwrap();
     assert!(read_source(&image).is_err());
     assert!(read_source(Path::new("relative.jpg")).is_err());
-    assert!(read_source(&dir.0.join("other/../source.jpg")).is_err());
+    assert!(read_source(&dir.path().join("other/../source.jpg")).is_err());
 }

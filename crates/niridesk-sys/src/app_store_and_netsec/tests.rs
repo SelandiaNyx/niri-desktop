@@ -1,46 +1,21 @@
 //! Isolated Unit Test Suite for `app_store_and_netsec` (`catalog_store`, `repo_upgrade`,
 //! `firewall_ports`, and `account_greeter`).
 //!
-//! - **What this file owns**: Temporary RAII directory fixture (`TempDirGuard`) and deterministic
+//! - **What this file owns**: Isolated `PrivateStage` fixtures and deterministic
 //!   unit/async guardrail tests exercising all parsers, Polkit argument builders, input validators,
 //!   and non-privileged read-only probes.
 //! - **Explicitly does NOT touch**: Production host state, `/etc`, `/var/lib/pacman`, or `pkexec`
 //!   elevation prompts.
 
 use std::collections::HashSet;
-use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::Path;
 
 use crate::system_ops::SystemOpsError;
 
 use super::*;
 
-pub(super) struct TempDirGuard(pub(super) PathBuf);
-
-impl TempDirGuard {
-    pub(super) fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(1);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir = env::temp_dir().join(format!(
-            "niridesk-appstore-netsec-{label}-{}-{nanos}-{seq}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use crate::fs_safe::transaction::PrivateStage;
 
 #[test]
 fn curated_app_store_catalog_and_local_pacman_dir_probe_work() {
@@ -108,13 +83,13 @@ fn curated_app_store_catalog_and_local_pacman_dir_probe_work() {
     assert!(!catalog.iter().find(|e| e.package_name == "gimp").unwrap().installed);
 
     // Verify zero-spawn `/var/lib/pacman/local` directory scanner parses hyphenated names cleanly.
-    let tmp = TempDirGuard::new("pacman-local");
-    fs::create_dir_all(tmp.0.join("firefox-162.0.1-2")).unwrap();
-    fs::create_dir_all(tmp.0.join("gpu-screen-recorder-r1329.ab12-1")).unwrap();
-    fs::create_dir_all(tmp.0.join("libreoffice-fresh-26.2.1-1")).unwrap();
-    fs::write(tmp.0.join("ALPM_DB_VERSION"), "9\n").unwrap();
+    let tmp = PrivateStage::in_runtime("pacman-local").unwrap();
+    fs::create_dir_all(tmp.path().join("firefox-162.0.1-2")).unwrap();
+    fs::create_dir_all(tmp.path().join("gpu-screen-recorder-r1329.ab12-1")).unwrap();
+    fs::create_dir_all(tmp.path().join("libreoffice-fresh-26.2.1-1")).unwrap();
+    fs::write(tmp.path().join("ALPM_DB_VERSION"), "9\n").unwrap();
 
-    let probed = probe_curated_app_store_in(&tmp.0);
+    let probed = probe_curated_app_store_in(tmp.path());
     assert!(probed.iter().find(|e| e.package_name == "firefox").unwrap().installed);
     assert!(
         probed
@@ -437,24 +412,24 @@ sample-user:x:1000:1000:Sample User,Room 42:/home/sample-user:/usr/bin/fish
         vec!["chsh", "-s", "/usr/bin/fish", "sample-user"]
     );
 
-    let tmp = TempDirGuard::new("greeter-wp");
-    let bad_ext = tmp.0.join("script.sh");
+    let tmp = PrivateStage::in_runtime("greeter-wp").unwrap();
+    let bad_ext = tmp.path().join("script.sh");
     fs::write(&bad_ext, b"#!/bin/sh\necho hi\n").unwrap();
     assert!(validate_greeter_wallpaper_source(&bad_ext).is_err());
 
-    let empty_png = tmp.0.join("empty.png");
+    let empty_png = tmp.path().join("empty.png");
     fs::write(&empty_png, b"").unwrap();
     assert!(validate_greeter_wallpaper_source(&empty_png).is_err());
 
-    let spoofed_png = tmp.0.join("spoofed.png");
+    let spoofed_png = tmp.path().join("spoofed.png");
     fs::write(&spoofed_png, b"#!/bin/sh\necho not-a-png\n").unwrap();
     assert!(validate_greeter_wallpaper_source(&spoofed_png).is_err());
 
-    assert!(validate_greeter_wallpaper_source(&tmp.0).is_err());
+    assert!(validate_greeter_wallpaper_source(tmp.path()).is_err());
 
-    let good_webp = tmp.0.join("backdrop.WEBP");
+    let good_webp = tmp.path().join("backdrop.WEBP");
     fs::write(&good_webp, b"RIFF\x00\x00\x00\x00WEBP").unwrap();
-    let link_webp = tmp.0.join("link.webp");
+    let link_webp = tmp.path().join("link.webp");
     std::os::unix::fs::symlink(&good_webp, &link_webp).unwrap();
     assert!(matches!(
         validate_greeter_wallpaper_source(&link_webp),
@@ -466,26 +441,26 @@ sample-user:x:1000:1000:Sample User,Room 42:/home/sample-user:/usr/bin/fish
 
 #[test]
 fn probes_listening_ports_from_mock_proc_without_ss() {
-    let tmp = TempDirGuard::new("niridesk-proc-ports");
-    fs::create_dir_all(tmp.0.join("net")).unwrap();
-    fs::create_dir_all(tmp.0.join("4242/fd")).unwrap();
-    fs::write(tmp.0.join("4242/comm"), "demo-srv\n").unwrap();
-    let _ = std::os::unix::fs::symlink("socket:[99991]", tmp.0.join("4242/fd/3"));
+    let tmp = PrivateStage::in_runtime("niridesk-proc-ports").unwrap();
+    fs::create_dir_all(tmp.path().join("net")).unwrap();
+    fs::create_dir_all(tmp.path().join("4242/fd")).unwrap();
+    fs::write(tmp.path().join("4242/comm"), "demo-srv\n").unwrap();
+    let _ = std::os::unix::fs::symlink("socket:[99991]", tmp.path().join("4242/fd/3"));
     fs::write(
-        tmp.0.join("net/tcp"),
+        tmp.path().join("net/tcp"),
         "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
          0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 99991 1 0 100 0\n\
          1: 00000000:0050 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 12345 1 0 100 0\n",
     )
     .unwrap();
     fs::write(
-        tmp.0.join("net/udp"),
+        tmp.path().join("net/udp"),
         "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
          0: 00000000:14E9 00000000:0000 07 00000000:00000000 00:00000000 00000000   100        0 55555 2 0 0\n",
     )
     .unwrap();
 
-    let ports = super::firewall_ports::probe_listening_ports_in(&tmp.0);
+    let ports = super::firewall_ports::probe_listening_ports_in(tmp.path());
     assert_eq!(ports.len(), 3);
     assert_eq!(ports[0].port, 80);
     assert_eq!(ports[0].proto, "tcp");

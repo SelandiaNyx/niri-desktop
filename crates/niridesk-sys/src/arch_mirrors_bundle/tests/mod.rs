@@ -13,19 +13,3 @@ mod bundle_paths;
 mod bundle_review;
 mod mirror_and_env;
 mod mirrors_and_probe;
-
-use std::env;
-use std::fs;
-use std::os::unix::fs::DirBuilderExt;
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-pub(super) fn unique_tmp_dir(tag: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let p = env::temp_dir().join(format!("niridesk-{tag}-{}-{nanos}", std::process::id()));
-    // Never adopt or delete a pre-existing path, even for a throwaway archive.
-    fs::DirBuilder::new().mode(0o700).create(&p).unwrap();
-    p
-}

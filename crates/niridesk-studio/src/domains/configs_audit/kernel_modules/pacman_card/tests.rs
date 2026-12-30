@@ -2,14 +2,15 @@
 //! invokes a package tool. Explicit GTK markers distinguish real widget
 //! coverage on a private display from display-free test environments.
 
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 use super::{state::explanation, *};
 use niridesk_design::validate_single_language_copy;
 use niridesk_sys::{ConfigFilesManager, SystemOpsError};
 use std::{
     fs,
     io::ErrorKind,
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    os::unix::fs::PermissionsExt,
+    time::Duration,
 };
 
 #[test]
@@ -64,15 +65,9 @@ fn wait_for_review(v: &View) {
 
 #[test]
 fn package_options_fixture_bilingual_review_revalidation_and_lifetime() {
-    let root = std::env::temp_dir().join(format!(
-        "nd-settings-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let root_guard = PrivateStage::in_runtime("nd-settings").unwrap();
+    let root = root_guard.path().to_owned();
+
     let config = root.join("pacman.conf");
     let manager = ConfigFilesManager::new(root.join("niri"), root.join("xdg"), root.join("backup"))
         .with_etc_root(&root);
@@ -187,5 +182,4 @@ fn package_options_fixture_bilingual_review_revalidation_and_lifetime() {
         }
     });
     assert_eq!(fs::read_to_string(&config).unwrap(), original);
-    fs::remove_dir_all(root).unwrap();
 }

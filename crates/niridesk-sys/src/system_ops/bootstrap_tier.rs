@@ -125,23 +125,10 @@ pub fn load_bootstrap_profile(state_dir: &Path) -> Option<BootstrapProfileRecord
 
 #[cfg(test)]
 mod tests {
+    use crate::fs_safe::transaction::PrivateStage;
     use super::*;
     use std::fs;
     use std::os::unix::fs::symlink;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn make_temp_dir(tag: &str) -> std::path::PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!(
-            "niridesk-bootstrap-tier-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp dir");
-        dir
-    }
 
     #[test]
     fn parses_canonical_tiers_and_legacy_aliases() {
@@ -178,7 +165,8 @@ mod tests {
 
     #[test]
     fn loader_handles_valid_missing_corrupt_and_symlink() {
-        let dir = make_temp_dir("loader");
+        let dir_guard = PrivateStage::in_runtime("loader").unwrap();
+        let dir = dir_guard.path().to_owned();
         assert_eq!(load_bootstrap_profile(&dir), None);
 
         let file = dir.join(BOOTSTRAP_PROFILE_FILENAME);
@@ -199,7 +187,8 @@ mod tests {
         fs::write(&file, "not json").expect("write corrupt");
         assert_eq!(load_bootstrap_profile(&dir), None);
 
-        let link_dir = make_temp_dir("symlink");
+        let link_dir_guard = PrivateStage::in_runtime("symlink").unwrap();
+        let link_dir = link_dir_guard.path().to_owned();
         fs::write(&file, r#"{"profile":"lite"}"#).expect("write target");
         symlink(&file, link_dir.join(BOOTSTRAP_PROFILE_FILENAME)).expect("create symlink");
         assert_eq!(load_bootstrap_profile(&link_dir), None);
@@ -230,7 +219,5 @@ mod tests {
             None
         );
 
-        let _ = fs::remove_dir_all(&dir);
-        let _ = fs::remove_dir_all(&link_dir);
     }
 }

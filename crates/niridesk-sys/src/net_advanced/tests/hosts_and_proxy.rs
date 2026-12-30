@@ -1,9 +1,9 @@
 //! System proxy `environment.d` drop-in and lossless `/etc/hosts` marker-patch tests.
 
+use crate::fs_safe::transaction::PrivateStage;
 use std::fs;
 
 use super::super::*;
-use super::unique_tmp_dir;
 
 #[test]
 fn validates_writes_reads_and_isolates_proxy_environment_d_dropin() {
@@ -44,7 +44,8 @@ fn validates_writes_reads_and_isolates_proxy_environment_d_dropin() {
     assert!(validate_no_proxy_list("bad host").is_err());
     assert!(validate_no_proxy_list("localhost\nEVIL=1").is_err());
 
-    let tmp = unique_tmp_dir("proxy");
+    let tmp_guard = PrivateStage::in_runtime("proxy").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     let env_dir = tmp.join("environment.d");
     fs::create_dir_all(&env_dir).unwrap();
     let sibling = env_dir.join("10-user-custom.conf");
@@ -96,8 +97,6 @@ fn validates_writes_reads_and_isolates_proxy_environment_d_dropin() {
         )
         .is_err()
     );
-
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]
@@ -172,7 +171,8 @@ fn lossless_hosts_marker_patch_and_read_only_probes() {
     assert!(patch_etc_hosts_block(&broken, &entries).is_err());
 
     // Probe the isolated fixture and reject a symlink to it
-    let tmp = unique_tmp_dir("hosts");
+    let tmp_guard = PrivateStage::in_runtime("hosts").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     let hosts_tmp = tmp.join("hosts");
     fs::write(&hosts_tmp, &patched).unwrap();
     let snap = probe_etc_hosts_entries_at(&hosts_tmp).unwrap();
@@ -190,13 +190,12 @@ fn lossless_hosts_marker_patch_and_read_only_probes() {
     assert!(niridesk_config::hosts::validate_change(Some(base_hosts),Some(&patched)).is_ok());
     assert!(niridesk_config::hosts::validate_change(Some(&patched),Some(base_hosts)).is_ok());
     assert!(niridesk_config::hosts::validate_change(Some(&patched),None).is_err());
-
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]
 fn rejects_symlinked_proxy_dropin_on_read() {
-    let tmp = unique_tmp_dir("proxy-symlink");
+    let tmp_guard = PrivateStage::in_runtime("proxy-symlink").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     let env_dir = tmp.join("environment.d");
     fs::create_dir_all(&env_dir).unwrap();
 
@@ -229,8 +228,6 @@ fn rejects_symlinked_proxy_dropin_on_read() {
     let target_intact = fs::read_to_string(&real_target)
         .unwrap()
         .contains("HTTP_PROXY=http://127.0.0.1:7890\n");
-
-    let _ = fs::remove_dir_all(&tmp);
 
     assert!(regular.enabled);
     assert_eq!(regular.http_proxy, "http://127.0.0.1:7890");
@@ -296,7 +293,8 @@ fn proxy_url_no_proxy_and_dropin_codec_cover_edge_cases() {
         http_proxy: "http://127.0.0.1:7890".into(), no_proxy: "bad host".into(), ..Default::default()
     }).is_err());
 
-    let tmp = unique_tmp_dir("proxy-edge");
+    let tmp_guard = PrivateStage::in_runtime("proxy-edge").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     let target = tmp.join("60-niridesk-proxy.conf");
     let missing = probe_system_proxy_config_at(&target);
     assert!(!missing.enabled);
@@ -304,7 +302,7 @@ fn proxy_url_no_proxy_and_dropin_codec_cover_edge_cases() {
     assert!(apply_system_proxy_config_at(&target, &missing).is_ok());
     apply_system_proxy_config_at(&target, &SystemProxyConfig { enabled: true, http_proxy: "http://127.0.0.1:7890".into(), ..Default::default() }).unwrap();
     let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
-    let _ = fs::remove_dir_all(&tmp);
+
     assert_eq!(mode, 0o600);
 }
 

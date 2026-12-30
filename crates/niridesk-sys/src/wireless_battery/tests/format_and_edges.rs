@@ -1,14 +1,15 @@
 //! Synthetic USB recognition and passive-only snapshot policies. No live
 //! device, service, privilege, or system configuration dependencies.
 
+use crate::fs_safe::transaction::PrivateStage;
 use super::super::sysfs_power::*;
 use super::super::*;
-use super::unique_tmp_dir;
 use std::fs;
 
 #[test]
 fn scans_unreported_wireless_usb_excluding_hubs_bt_webcams_argb_and_reported() {
-    let tmp = unique_tmp_dir("usb-unreported");
+    let tmp_guard = PrivateStage::in_runtime("usb-unreported").unwrap();
+    let tmp = tmp_guard.path().to_owned();
 
     let mk_usb =
         |name: &str, vid: &str, pid: &str, cls: &str, iface_cls: &str, mfg: &str, prod: &str| {
@@ -110,23 +111,22 @@ fn scans_unreported_wireless_usb_excluding_hubs_bt_webcams_argb_and_reported() {
             .iter()
             .any(|u| { u.vid_pid == "260d:3002" && u.kind == WirelessDeviceKind::Gamepad })
     );
-
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]
 fn empty_or_absent_sources_do_not_claim_a_battery_or_require_permissions() {
-    let dir = unique_tmp_dir("unavailable");
+    let dir_guard = PrivateStage::in_runtime("unavailable").unwrap();
+    let dir = dir_guard.path().to_owned();
     for root in [&dir, &dir.join("missing")] {
         assert!(super::super::kernel_supply::fixture_targets(root).is_empty());
         assert!(scan_unreported_wireless_usb_in(root, &[]).is_empty());
     }
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn unverified_vendor_match_is_only_a_usb_hint() {
-    let dir = unique_tmp_dir("unverified");
+    let dir_guard = PrivateStage::in_runtime("unverified").unwrap();
+    let dir = dir_guard.path().to_owned();
     let receiver = dir.join("1-1");
     fs::create_dir_all(receiver.join("1-1:1.0")).unwrap();
     for (path, value) in [
@@ -142,5 +142,4 @@ fn unverified_vendor_match_is_only_a_usb_hint() {
     assert_eq!(hints.len(), 1);
     assert_eq!(hints[0].vid_pid, "1532:ffff");
     assert!(super::super::kernel_supply::fixture_targets(&dir).is_empty());
-    fs::remove_dir_all(dir).unwrap();
 }

@@ -3,9 +3,7 @@
 //! validation.
 
 use std::cell::Cell;
-use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use gtk4::prelude::*;
 use niridesk_design::{CornerProfile, tr, validate_single_language_copy};
@@ -37,28 +35,7 @@ const ALL_18_UNICODE_WS: [char; 18] = [
     '\u{205F}', '\u{3000}',
 ];
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn new(tag: &str) -> Self {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "niridesk-surfaces-{tag}-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 
 #[test]
 fn preferred_monitor_selection_handles_empty_and_multi_monitor() {
@@ -266,10 +243,10 @@ fn pixbuf_rows_to_rgba_checked_handles_all_channel_layouts_and_rejects_invalid()
 
 #[test]
 fn decode_file_to_rgba_bounded_rejects_missing_empty_corrupt_dir_and_cap() {
-    let dir = TempDirGuard::new("pixbuf");
-    let missing = dir.0.join("missing.png");
-    let empty = dir.0.join("empty.png");
-    let corrupt = dir.0.join("corrupt.png");
+    let dir = PrivateStage::in_runtime("pixbuf").unwrap();
+    let missing = dir.path().join("missing.png");
+    let empty = dir.path().join("empty.png");
+    let corrupt = dir.path().join("corrupt.png");
     std::fs::write(&empty, b"").expect("write empty");
     std::fs::write(&corrupt, b"not-a-valid-image-payload").expect("write corrupt");
 
@@ -277,11 +254,11 @@ fn decode_file_to_rgba_bounded_rejects_missing_empty_corrupt_dir_and_cap() {
     assert_eq!(decode_file_to_rgba_bounded(&empty, 64, 64, 1024), None);
     assert_eq!(decode_file_to_rgba_bounded(&corrupt, 64, 64, 1024), None);
     assert_eq!(decode_file_to_rgba_bounded(&corrupt, 64, 64, 0), None);
-    assert_eq!(decode_file_to_rgba_bounded(&dir.0, 64, 64, 1024), None);
+    assert_eq!(decode_file_to_rgba_bounded(dir.path(), 64, 64, 1024), None);
 
     // Valid 1x1 PPM rejected when max_bytes is one byte short of file length.
     let ppm = b"P6\n1 1\n255\n\x00\xff\x00";
-    let valid = dir.0.join("one.ppm");
+    let valid = dir.path().join("one.ppm");
     std::fs::write(&valid, ppm).expect("write ppm");
     assert_eq!(
         decode_file_to_rgba_bounded(&valid, 16, 16, (ppm.len() - 1) as u64),
@@ -474,18 +451,18 @@ fn mpris_time_formatting_clamps_negatives_and_saturates_extremes() {
 
 #[test]
 fn validate_local_art_path_rejects_malformed_urls_traversal_and_accepts_valid() {
-    let dir = TempDirGuard::new("art-url");
-    let spaced = dir.0.join("cover art.PNG");
-    let txt = dir.0.join("notes.txt");
-    let subdir_png = dir.0.join("folder.png");
+    let dir = PrivateStage::in_runtime("art-url").unwrap();
+    let spaced = dir.path().join("cover art.PNG");
+    let txt = dir.path().join("notes.txt");
+    let subdir_png = dir.path().join("folder.png");
     std::fs::write(&spaced, b"stub").expect("write png");
     std::fs::write(&txt, b"stub").expect("write txt");
     std::fs::create_dir(&subdir_png).expect("mkdir .png");
 
     // Accepted forms: percent-encoded space + uppercase ext, localhost host, surrounding whitespace
-    let encoded = format!("file://{}/cover%20art.PNG", dir.0.display());
+    let encoded = format!("file://{}/cover%20art.PNG", dir.path().display());
     assert_eq!(validate_local_art_path(&encoded), Some(spaced.clone()));
-    let localhost = format!("  file://localhost{}/cover%20art.PNG  ", dir.0.display());
+    let localhost = format!("  file://localhost{}/cover%20art.PNG  ", dir.path().display());
     assert_eq!(validate_local_art_path(&localhost), Some(spaced));
 
     // Rejected schemes, hosts, extensions, traversal, NUL, malformed percent-encoding, directory
@@ -495,15 +472,15 @@ fn validate_local_art_path_rejects_malformed_urls_traversal_and_accepts_valid() 
         "https://example.com/a.png".to_string(),
         "data:image/png;base64,AA==".to_string(),
         "ftp://localhost/a.png".to_string(),
-        format!("file://evil.example{}/cover%20art.PNG", dir.0.display()),
+        format!("file://evil.example{}/cover%20art.PNG", dir.path().display()),
         format!("file://{}", txt.display()),
         format!("file://{}", subdir_png.display()),
-        format!("file://{}/../escape.png", dir.0.display()),
-        format!("file://{}/%2e%2e/escape.png", dir.0.display()),
-        format!("file://{}/a%00.png", dir.0.display()),
-        format!("file://{}/bad%2", dir.0.display()),
-        format!("file://{}/bad%ZZ.png", dir.0.display()),
-        format!("file://{}/bad%FF.png", dir.0.display()),
+        format!("file://{}/../escape.png", dir.path().display()),
+        format!("file://{}/%2e%2e/escape.png", dir.path().display()),
+        format!("file://{}/a%00.png", dir.path().display()),
+        format!("file://{}/bad%2", dir.path().display()),
+        format!("file://{}/bad%ZZ.png", dir.path().display()),
+        format!("file://{}/bad%FF.png", dir.path().display()),
     ] {
         assert_eq!(validate_local_art_path(&bad), None, "must reject {bad:?}");
     }

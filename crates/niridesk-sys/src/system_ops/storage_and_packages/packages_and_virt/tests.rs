@@ -8,8 +8,6 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::optional_tools::{OptionalToolInfo, detect_optional_tools};
 use crate::aur_onboarding::interactive::validate_arch_package_list;
@@ -19,35 +17,7 @@ use super::pacman_db::{
 };
 use super::virt_and_security::{ContainerVirtReport, RemoteSecurityReport, parse_ufw_conf_enabled};
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// RAII temporary directory keyed by PID and monotonic `AtomicU64` sequence.
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "niridesk-pkgvirt-{label}-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp test dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
+use crate::fs_safe::transaction::PrivateStage;
 
 /// Canonical 17 Unicode Bidi/invisible format code points.
 const BIDI_17: [char; 17] = [
@@ -180,7 +150,7 @@ fn pacman_desc_strips_all_bidi_17_controls_65_and_bounds_utf8_bytes() {
 
 #[test]
 fn scan_installed_pacman_packages_sorts_explicit_first_and_propagates_sets() {
-    let dir = TempDir::new("pacman-db");
+    let dir = PrivateStage::in_runtime("pacman-db").unwrap();
     let root = dir.path();
 
     fs::create_dir_all(root.join("zlib-1.3-1")).expect("mkdir");
@@ -219,7 +189,7 @@ fn scan_installed_pacman_packages_sorts_explicit_first_and_propagates_sets() {
 
 #[test]
 fn scan_installed_pacman_packages_enforces_size_cap_rejects_symlinks_and_bad_utf8() {
-    let dir = TempDir::new("pacman-db-bounds");
+    let dir = PrivateStage::in_runtime("pacman-db-bounds").unwrap();
     let root = dir.path();
 
     // Exactly at 256 KiB cap -> accepted.
@@ -362,7 +332,7 @@ fn optional_tools_have_unique_names_bilingual_labels_and_serde_roundtrip() {
 
 #[test]
 fn parse_ufw_conf_enabled_handles_quotes_comments_case_boundaries_and_missing_files() {
-    let dir = TempDir::new("ufw");
+    let dir = PrivateStage::in_runtime("ufw").unwrap();
     let conf = dir.path().join("ufw.conf");
 
     fs::write(&conf, "# comment\nenabled = \"YES\" # inline\n").expect("write");

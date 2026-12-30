@@ -3,10 +3,9 @@
 //! - **Isolation**: Uses private `0o700` temp directories with automatic drop cleanup; no live
 //!   compositor, DRM device, or host config files are touched.
 
-use std::fs::{self, DirBuilder};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use niridesk_fs::transaction::PrivateStage;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
 
 use crate::cli::StageEdge;
 use crate::layout::compute_rail_layout;
@@ -17,35 +16,6 @@ use super::proc_metrics::{
     timespec_to_ns,
 };
 use super::report::{StageSmokeReport, format_ready_event, write_report_atomic};
-
-struct PrivateTempDir(PathBuf);
-
-impl PrivateTempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let base = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = base.join(format!(
-            "niridesk-stage-smoke-test-{label}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&path)
-            .unwrap_or_else(|e| panic!("failed to create test dir '{}': {e}", path.display()));
-        Self(path)
-    }
-}
-
-impl Drop for PrivateTempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 #[test]
 fn parses_smaps_rollup_status_threads_and_fdinfo_sizes() {
@@ -134,8 +104,8 @@ fn formats_stage_ready_event_with_layout_geometry() {
 
 #[test]
 fn write_report_atomic_creates_0600_file_overwrites_cleanly_and_leaves_no_tmp() {
-    let dir = PrivateTempDir::new("atomic-report");
-    let report_path = dir.0.join("nested").join("report.json");
+    let dir = PrivateStage::in_runtime("stage-atomic-report").unwrap();
+    let report_path = dir.path().join("nested").join("report.json");
 
     let first = "{\"step\":1}\n";
     assert!(write_report_atomic(&report_path, first).is_ok());
@@ -152,7 +122,7 @@ fn write_report_atomic_creates_0600_file_overwrites_cleanly_and_leaves_no_tmp() 
         Some(second)
     );
 
-    let entries: Vec<String> = fs::read_dir(dir.0.join("nested"))
+    let entries: Vec<String> = fs::read_dir(dir.path().join("nested"))
         .map(|rd| {
             rd.flatten()
                 .map(|e| e.file_name().to_string_lossy().into_owned())
@@ -424,10 +394,10 @@ fn formats_stage_ready_event_for_all_edges_and_negative_ez() {
 
 #[test]
 fn write_report_atomic_handles_empty_unicode_special_paths_symlink_and_dir_error() {
-    let dir = PrivateTempDir::new("atomic-edges");
+    let dir = PrivateStage::in_runtime("stage-atomic-edges").unwrap();
 
     // Empty payload writes cleanly with 0o600 permissions.
-    let empty_path = dir.0.join("empty");
+    let empty_path = dir.path().join("empty");
     assert!(write_report_atomic(&empty_path, "").is_ok());
     assert_eq!(fs::read_to_string(&empty_path).ok().as_deref(), Some(""));
     assert_eq!(
@@ -438,7 +408,7 @@ fn write_report_atomic_handles_empty_unicode_special_paths_symlink_and_dir_error
     );
 
     // Path containing spaces, quotes, '$', '&', '%' and payload containing Bidi/Unicode/controls.
-    let special_dir = dir.0.join("dir 'with' $pec & 100%");
+    let special_dir = dir.path().join("dir 'with' $pec & 100%");
     let special_path = special_dir.join("out.json");
     let tricky_json = "{\"t\":\"\u{202E}a\u{0007}\n\u{3000}中文\"}\n";
     assert!(write_report_atomic(&special_path, tricky_json).is_ok());
@@ -448,8 +418,8 @@ fn write_report_atomic_handles_empty_unicode_special_paths_symlink_and_dir_error
     );
 
     // Renaming over an existing symlink replaces the symlink itself, never modifying its target.
-    let victim = dir.0.join("victim.txt");
-    let link = dir.0.join("report.link");
+    let victim = dir.path().join("victim.txt");
+    let link = dir.path().join("report.link");
     assert!(fs::write(&victim, "keep-me").is_ok());
     assert!(std::os::unix::fs::symlink(&victim, &link).is_ok());
     assert!(write_report_atomic(&link, "{\"replaced\":true}\n").is_ok());
@@ -461,11 +431,11 @@ fn write_report_atomic_handles_empty_unicode_special_paths_symlink_and_dir_error
     );
 
     // Writing onto an existing directory must fail and clean up its temp file.
-    let target_dir = dir.0.join("existing-dir");
+    let target_dir = dir.path().join("existing-dir");
     assert!(fs::create_dir(&target_dir).is_ok());
     let err = write_report_atomic(&target_dir, "{\"fail\":true}\n");
     assert!(err.is_err());
-    let leftovers: Vec<String> = fs::read_dir(&dir.0)
+    let leftovers: Vec<String> = fs::read_dir(dir.path())
         .map(|rd| {
             rd.flatten()
                 .map(|e| e.file_name().to_string_lossy().into_owned())

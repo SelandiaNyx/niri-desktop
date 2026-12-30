@@ -10,7 +10,8 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
+use niridesk_fs::{sockets::SocketWorkspace, transaction::PrivateStage};
 
 use super::ipc_query::{
     ChildReapGuard, MAX_NIRI_JSON_BYTES, is_safe_abs_env_path, is_safe_niri_subcmd,
@@ -218,15 +219,7 @@ fn direct_niri_socket_ipc_queries_variants_and_rejects_errors_and_oversized_payl
     assert!(unwrap_niri_variant_json("not-json", "Outputs").is_none());
     assert!(unwrap_niri_variant_json(r#"{"Ok":{"Workspaces":[]}}"#, "Outputs").is_none());
 
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let sock_dir = std::env::temp_dir().join(format!(
-        "niridesk-snap-ipc-{}-{nanos}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&sock_dir).unwrap();
+    let sock_dir = SocketWorkspace::new().unwrap();
     let sock_path = sock_dir.join("niri.sock");
 
     let listener = UnixListener::bind(&sock_path).unwrap();
@@ -280,7 +273,6 @@ fn direct_niri_socket_ipc_queries_variants_and_rejects_errors_and_oversized_payl
     assert!(query_niri_socket_variant(&sock_path, "Outputs").is_none()); // oversized
 
     let _ = server.join();
-    let _ = fs::remove_dir_all(&sock_dir);
 }
 
 #[test]
@@ -320,7 +312,8 @@ fn niri_variant_and_subcmd_validators_reject_injection_and_flags() {
 
 #[test]
 fn query_niri_socket_variant_rejects_unsafe_variant_before_connecting() {
-    let missing = Path::new("/nonexistent/niridesk-snap.sock");
+    let empty = SocketWorkspace::for_listener().unwrap();
+    let missing = &empty.join("missing.sock");
     assert!(query_niri_socket_variant(missing, "Outputs\"\n\"Err").is_none());
     assert!(query_niri_socket_variant(missing, "-evil").is_none());
     assert!(query_niri_socket_variant(missing, "Outputs\u{202E}").is_none());
@@ -355,12 +348,8 @@ fn run_niri_cli_bounded_rejects_leading_dash_program_and_subcmd() {
 
 #[test]
 fn run_niri_cli_bounded_kills_hanging_child_and_enforces_stdout_cap() {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("niridesk-snap-cli-{}-{nanos}", std::process::id()));
-    fs::create_dir_all(&dir).unwrap();
+    let fixture = PrivateStage::in_runtime("niri-cli").unwrap();
+    let dir = fixture.path();
     let script = dir.join("fake-niri.sh");
     let body = r#"#!/bin/sh
 case "$3" in
@@ -391,8 +380,6 @@ esac
     let exit_err = run_niri_cli_bounded(prog, "layers", Duration::from_secs(2), 1024)
         .expect_err("non-zero exit must fail");
     assert!(exit_err.contains("exited with status"));
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -429,11 +416,8 @@ fn env_path_wayland_display_and_path_lookup_reject_dot_segments() {
         assert!(!is_safe_wayland_display(OsStr::new(bad_rel)), "expected rejected rel display: {bad_rel:?}");
     }
 
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("niridesk-snap-dot-{}-{nanos}", std::process::id()));
+    let fixture = PrivateStage::in_runtime("niri-dot").unwrap();
+    let dir = fixture.path();
     let good_bin_dir = dir.join("bin");
     fs::create_dir_all(&good_bin_dir).unwrap();
     let bin = good_bin_dir.join("fake-tool");
@@ -447,7 +431,6 @@ fn env_path_wayland_display_and_path_lookup_reject_dot_segments() {
     assert_eq!(resolve_bin_in_path_env("fake-tool", OsStr::new(&bad_path)), None);
     let mixed_path = format!("{dot_sub}:{dotdot_sub}:{}", good_bin_dir.display());
     assert_eq!(resolve_bin_in_path_env("fake-tool", OsStr::new(&mixed_path)), Some(bin));
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

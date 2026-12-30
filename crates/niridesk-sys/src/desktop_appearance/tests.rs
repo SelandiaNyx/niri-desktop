@@ -1,23 +1,9 @@
 //! Unit Tests for `desktop_appearance` (Font Classification, Theme Scan, Asset Validation).
 
-use std::env;
+use crate::fs_safe::transaction::PrivateStage;
 use std::fs;
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::*;
-
-fn make_temp_sandbox(label: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let dir = env::temp_dir().join(format!(
-        "niridesk-desktop-app-{label}-{}-{nanos}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&dir).unwrap();
-    dir
-}
 
 #[test]
 fn parse_fc_list_fonts_classifies_ui_mono_and_nerd_fonts() {
@@ -102,7 +88,8 @@ fn parse_fc_list_fonts_without_mono_hint_still_detects_mono_and_no_nerd_font() {
 
 #[test]
 fn scan_icon_and_cursor_themes_respects_xdg_priority_and_filters_incomplete_dirs() {
-    let root = make_temp_sandbox("themes");
+    let root_guard = PrivateStage::in_runtime("themes").unwrap();
+    let root = root_guard.path().to_owned();
     let user_icons = root.join("user_data/icons");
     let sys_icons = root.join("sys_data/icons");
 
@@ -159,13 +146,12 @@ fn scan_icon_and_cursor_themes_respects_xdg_priority_and_filters_incomplete_dirs
     assert_eq!(cursors[0].id, "StudioCursor");
     assert_eq!(cursors[0].display_name, "Studio Cursor");
     assert_eq!(cursors[0].comment.as_deref(), Some("Crisp pointer"));
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
 fn scan_icon_and_cursor_themes_skips_oversized_index_theme() {
-    let root = make_temp_sandbox("themes-oversized");
+    let root_guard = PrivateStage::in_runtime("themes-oversized").unwrap();
+    let root = root_guard.path().to_owned();
     let icons_dir = root.join("icons");
 
     // Oversized icon theme (> 512 KiB) must be skipped cleanly without aborting the scan.
@@ -197,8 +183,6 @@ fn scan_icon_and_cursor_themes_skips_oversized_index_theme() {
     assert_eq!(cursors.len(), 1);
     assert_eq!(cursors[0].id, "HugeCursor");
     assert_eq!(cursors[0].display_name, "HugeCursor");
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -247,7 +231,8 @@ fn asset_validation_and_discovery_reject_unsafe_theme_names() {
         assert!(validate_theme_id(&s).is_err(), "theme allowed {ch:?}");
     }
 
-    let root = make_temp_sandbox("gtk-inject");
+    let root_guard = PrivateStage::in_runtime("gtk-inject").unwrap();
+    let root = root_guard.path().to_owned();
     let icons_dir = root.join("icons");
     fs::create_dir_all(icons_dir.join("DirtyIcons")).unwrap();
     fs::write(
@@ -261,8 +246,6 @@ fn asset_validation_and_discovery_reject_unsafe_theme_names() {
     assert_eq!(icons.len(), 1);
     assert_eq!(icons[0].display_name, "CleanName");
     assert_eq!(icons[0].comment.as_deref(), Some("SafeDesc"));
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]

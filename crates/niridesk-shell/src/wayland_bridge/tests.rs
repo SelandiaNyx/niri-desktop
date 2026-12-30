@@ -9,8 +9,6 @@
 //! - **Safety & degradation invariants**: Runs without a display server, D-Bus session, or
 //!   privileged resources.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use niridesk_wayland::BlurRegionRect;
 use niridesk_wayland::idle_and_effects::capabilities_support_blur;
 use niridesk_wayland::official::ext_background_effect_v1::ext_background_effect_manager_v1::Capability as BgCapability;
@@ -41,26 +39,7 @@ fn all_18_non_control_unicode_ws() -> Vec<char> {
         .collect()
 }
 
-struct TempDirGuard(std::path::PathBuf);
-
-impl TempDirGuard {
-    fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "{prefix}-{}-{id}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&path).expect("create temp test dir");
-        Self(path)
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 
 #[test]
 fn gl_renderer_predicate_matches_only_gl_backends() {
@@ -430,8 +409,8 @@ fn socket_send_buffer_tuner_rejects_non_socket_closed_fd_and_handles_max_target(
     }
 
     // Regular file FD triggers ENOTSOCK and returns None.
-    let dir = TempDirGuard::new("niridesk-wb-sndbuf-test");
-    let file_path = dir.0.join("not-a-socket.bin");
+    let dir = PrivateStage::in_runtime("niridesk-wb-sndbuf-test").unwrap();
+    let file_path = dir.path().join("not-a-socket.bin");
     let file = OpenOptions::new()
         .create_new(true)
         .write(true)

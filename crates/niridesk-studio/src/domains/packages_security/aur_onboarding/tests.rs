@@ -6,9 +6,6 @@
 
 use std::fs;
 use std::os::unix::fs::symlink;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use niridesk_design::tokens::is_bidi_format_char;
 use niridesk_design::{tr, validate_single_language_copy};
@@ -54,32 +51,7 @@ const _: () = {
     assert!(AurHelperChoice::YayBin.binary_name().len() == 3);
 };
 
-/// RAII temporary directory scoped to one test instance under `std::env::temp_dir()`.
-struct TempDirGuard {
-    path: PathBuf,
-}
-
-impl TempDirGuard {
-    fn new(label: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let path = std::env::temp_dir().join(format!(
-            "niridesk-aur-onboarding-test-{label}-{}-{nanos}-{seq}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create isolated test temp dir");
-        Self { path }
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 
 #[test]
 fn aur_onboarding_static_and_formatted_copy_pass_single_language_audit() {
@@ -408,12 +380,12 @@ fn helper_actions_start_with_review_instead_of_an_implicit_system_upgrade() {
 
 #[test]
 fn save_helper_confs_reject_symlink_targets_in_temp_dir() {
-    let dir = TempDirGuard::new("symlink");
-    let real_paru = dir.path.join("real-paru.conf");
-    let real_yay = dir.path.join("real-yay.json");
-    let link_paru = dir.path.join("paru.conf");
-    let link_yay = dir.path.join("config.json");
-    let backups = dir.path.join("backups");
+    let dir = PrivateStage::in_runtime("symlink").unwrap();
+    let real_paru = dir.path().join("real-paru.conf");
+    let real_yay = dir.path().join("real-yay.json");
+    let link_paru = dir.path().join("paru.conf");
+    let link_yay = dir.path().join("config.json");
+    let backups = dir.path().join("backups");
 
     fs::write(&real_paru, "[options]\n").expect("seed real paru conf");
     fs::write(&real_yay, "{}\n").expect("seed real yay json");
@@ -465,10 +437,10 @@ fn aur_url_input_handles_root_slash_mixed_case_scheme_and_utf8_boundaries() {
 
 #[test]
 fn save_helper_confs_roundtrip_and_reject_directory_targets_in_temp_dir() {
-    let dir = TempDirGuard::new("roundtrip");
-    let paru_conf = dir.path.join("paru").join("paru.conf");
-    let yay_json = dir.path.join("yay").join("config.json");
-    let backups = dir.path.join("backups");
+    let dir = PrivateStage::in_runtime("roundtrip").unwrap();
+    let paru_conf = dir.path().join("paru").join("paru.conf");
+    let yay_json = dir.path().join("yay").join("config.json");
+    let backups = dir.path().join("backups");
 
     let prefs_with_url = AurHelperPrefs {
         bottom_up: true,
@@ -494,7 +466,7 @@ fn save_helper_confs_roundtrip_and_reject_directory_targets_in_temp_dir() {
     save_yay_config_json_in(&yay_json, &backups, &prefs_no_url).expect("resave yay json");
 
     // Passing a directory as target config file must fail cleanly.
-    let target_dir = dir.path.join("not-a-file");
+    let target_dir = dir.path().join("not-a-file");
     fs::create_dir_all(&target_dir).expect("create target dir");
     assert!(save_paru_conf_in(&target_dir, &backups, &prefs_no_url).is_err());
     assert!(save_yay_config_json_in(&target_dir, &backups, &prefs_no_url).is_err());

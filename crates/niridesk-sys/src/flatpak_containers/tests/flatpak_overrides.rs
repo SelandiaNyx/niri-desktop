@@ -4,11 +4,11 @@
 //! - **Does NOT own**: Docker/Podman or Waydroid scanner tests (see `containers_and_waydroid.rs`).
 //! - **Safety boundary**: Zero host mutations; temp directories are cleaned up at the end of each test.
 
+use crate::fs_safe::transaction::PrivateStage;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
 use super::super::*;
-use super::make_temp_dir;
 
 #[test]
 fn validators_accept_canonical_ids_and_reject_injection_attempts() {
@@ -169,7 +169,8 @@ fn flatpak_override_args_and_launch_spec_honor_systemd_run_and_fallback() {
         ]
     );
 
-    let tmp = make_temp_dir("niridesk-fc-launch");
+    let tmp_guard = PrivateStage::in_runtime("fc-launch").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     let systemd_run = tmp.join("systemd-run");
     fs::write(&systemd_run, "#!/bin/sh\nexit 0\n").unwrap();
     let mut perms = fs::metadata(&systemd_run).unwrap().permissions();
@@ -244,8 +245,6 @@ fn flatpak_override_args_and_launch_spec_honor_systemd_run_and_fallback() {
             "com.bilibili.azurlane"
         ]
     );
-
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]
@@ -376,7 +375,8 @@ fn common_helpers_sanitize_single_line_polkit_denials_and_search_path() {
     assert!(!common::is_polkit_auth_denial(1, "no such file or directory"));
     assert!(!common::is_polkit_auth_denial(0, ""));
 
-    let tmp = make_temp_dir("niridesk-fc-path-check");
+    let tmp_guard = PrivateStage::in_runtime("fc-path-check").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     assert!(!common::executable_in_search_path("", Some(tmp.as_os_str())));
     assert!(!common::executable_in_search_path(".", Some(tmp.as_os_str())));
     assert!(!common::executable_in_search_path("..", Some(tmp.as_os_str())));
@@ -389,5 +389,4 @@ fn common_helpers_sanitize_single_line_polkit_denials_and_search_path() {
     let sub = tmp.join("tool");
     assert!(fs::create_dir_all(&sub).is_ok());
     assert!(!common::executable_in_search_path("tool", Some(tmp.as_os_str())));
-    let _ = fs::remove_dir_all(&tmp);
 }

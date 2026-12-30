@@ -287,30 +287,7 @@ pub(in crate::doctor) async fn run_bounded_cmd_with_env(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(tag: &str) -> Self {
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
-            let path = env::temp_dir().join(format!(
-                "niridesk-ctl-exec-{tag}-{}-{nanos}",
-                std::process::id()
-            ));
-            fs::create_dir(&path).expect("create temp test dir");
-            Self(path)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use niridesk_fs::transaction::PrivateStage;
 
     #[test]
     fn safe_env_path_allows_only_clean_absolute_paths() {
@@ -367,16 +344,16 @@ mod tests {
 
     #[test]
     fn resolve_executable_in_requires_valid_absolute_or_sanitized_bare_binary() {
-        let dir = TempDir::new("resolve-guard");
-        let exec_file = dir.0.join("probe-tool");
+        let dir = PrivateStage::in_runtime("resolve-guard").unwrap();
+        let exec_file = dir.path().join("probe-tool");
         fs::write(&exec_file, b"").expect("write exec file");
         fs::set_permissions(&exec_file, fs::Permissions::from_mode(0o755)).expect("chmod exec");
-        let plain_file = dir.0.join("plain-file");
+        let plain_file = dir.path().join("plain-file");
         fs::write(&plain_file, b"").expect("write plain file");
         fs::set_permissions(&plain_file, fs::Permissions::from_mode(0o644)).expect("chmod plain");
 
         assert_eq!(
-            resolve_executable_in("probe-tool", dir.0.as_os_str()),
+            resolve_executable_in("probe-tool", dir.path().as_os_str()),
             Some(exec_file.clone())
         );
         assert_eq!(
@@ -384,33 +361,33 @@ mod tests {
             Some(exec_file)
         );
         assert_eq!(
-            resolve_executable_in(&plain_file.to_string_lossy(), dir.0.as_os_str()),
+            resolve_executable_in(&plain_file.to_string_lossy(), dir.path().as_os_str()),
             None
         );
         for bad in ["", ".", "..", "./probe-tool", "sub/probe-tool", "probe-tool\0"] {
-            assert_eq!(resolve_executable_in(bad, dir.0.as_os_str()), None, "bad={bad:?}");
+            assert_eq!(resolve_executable_in(bad, dir.path().as_os_str()), None, "bad={bad:?}");
         }
     }
 
     #[test]
     fn find_in_path_in_rejects_invalid_names_and_non_absolute_segments() {
-        let dir = TempDir::new("path-guard");
-        let exec_file = dir.0.join("probe-tool");
+        let dir = PrivateStage::in_runtime("path-guard").unwrap();
+        let exec_file = dir.path().join("probe-tool");
         fs::write(&exec_file, b"").expect("write exec file");
         fs::set_permissions(&exec_file, fs::Permissions::from_mode(0o755)).expect("chmod exec");
-        let plain_file = dir.0.join("plain-file");
+        let plain_file = dir.path().join("plain-file");
         fs::write(&plain_file, b"").expect("write plain file");
         fs::set_permissions(&plain_file, fs::Permissions::from_mode(0o644)).expect("chmod plain");
-        let sub_dir = dir.0.join("exec-dir");
+        let sub_dir = dir.path().join("exec-dir");
         fs::create_dir(&sub_dir).expect("mkdir sub_dir");
         fs::set_permissions(&sub_dir, fs::Permissions::from_mode(0o755)).expect("chmod sub_dir");
 
-        assert!(find_in_path_in("probe-tool", dir.0.as_os_str()));
-        assert!(!find_in_path_in("plain-file", dir.0.as_os_str()));
-        assert!(!find_in_path_in("exec-dir", dir.0.as_os_str()));
+        assert!(find_in_path_in("probe-tool", dir.path().as_os_str()));
+        assert!(!find_in_path_in("plain-file", dir.path().as_os_str()));
+        assert!(!find_in_path_in("exec-dir", dir.path().as_os_str()));
 
         for invalid in ["", ".", "..", "a/b", "/probe-tool", "probe-tool\0"] {
-            assert!(!find_in_path_in(invalid, dir.0.as_os_str()), "invalid={invalid:?}");
+            assert!(!find_in_path_in(invalid, dir.path().as_os_str()), "invalid={invalid:?}");
         }
         assert!(!find_in_path_in("probe-tool", OsStr::new("")));
         assert!(!find_in_path_in("probe-tool", OsStr::new(":::")));
@@ -422,7 +399,7 @@ mod tests {
         for _ in cwd.components() {
             rel_dir.push("..");
         }
-        for comp in dir.0.components() {
+        for comp in dir.path().components() {
             if !matches!(comp, Component::RootDir) {
                 rel_dir.push(comp);
             }
@@ -435,7 +412,7 @@ mod tests {
             OsStr::new(""),
             rel_dir.as_os_str(),
             OsStr::new("."),
-            dir.0.as_os_str(),
+            dir.path().as_os_str(),
             OsStr::new(""),
         ])
         .expect("join PATH segments");

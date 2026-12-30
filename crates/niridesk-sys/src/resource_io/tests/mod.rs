@@ -3,27 +3,17 @@
 //! - **What this file owns**: Shared `TempRoot` fixture helper and test submodule declarations.
 //! - **Explicitly does NOT own**: Privileged mutations or external CLI invocations.
 
-use std::fs;
-use std::path::PathBuf;
+use crate::fs_safe::transaction::PrivateStage;
 
-pub(super) struct TempRoot(pub(super) PathBuf);
+pub(super) struct TempRoot(PrivateStage);
 
 impl TempRoot {
-    pub(super) fn new(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "niridesk-resource-io-{tag}-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        Self(dir)
+    pub(super) fn new(label: &str) -> Self {
+        Self(PrivateStage::in_runtime(label).unwrap())
     }
-}
 
-impl Drop for TempRoot {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+    pub(super) fn path(&self) -> &std::path::Path {
+        self.0.path()
     }
 }
 

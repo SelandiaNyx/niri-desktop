@@ -1,8 +1,9 @@
 //! KDL keybind/config parsing, atomic validation, snapshots, and EDID selector tests.
 
+use crate::fs_safe::transaction::PrivateStage;
 use super::super::kdl_keybinds::{extract_binds_from_kdl, Lines};
 use super::super::*;
-use super::{mk_output, mk_temp_dir};
+use super::mk_output;
 use std::fs;
 use std::path::Path;
 
@@ -189,13 +190,12 @@ fn edid_three_state_selector_handles_unique_placeholder_duplicate_and_missing() 
 
 #[test]
 fn parse_niri_keybinds_rejects_oversized_kdl_file() {
-    let dir = env::temp_dir().join(format!("niridesk-kdl-oversize-test-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir_guard = PrivateStage::in_runtime("kdl-oversize-test").unwrap();
+    let dir = dir_guard.path().to_owned();
+
     let big_kdl = dir.join("config.kdl");
     fs::write(&big_kdl, vec![b' '; 520 * 1024]).unwrap();
     assert!(parse_niri_keybinds(&big_kdl).is_err());
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -237,8 +237,9 @@ fn render_display_settings_kdl_escapes_injection_and_guards_scale() {
 
 #[test]
 fn keybinds_block_traversal_and_snapshot_skips_symlink_dir_loop() {
-    let base = env::temp_dir().join(format!("niridesk-sec-kdl-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&base);
+    let base_guard = PrivateStage::in_runtime("sec-kdl").unwrap();
+    let base = base_guard.path().to_owned();
+
     let niri_dir = base.join("niri");
     let snaps_dir = base.join("snaps");
     fs::create_dir_all(&niri_dir).unwrap();
@@ -255,7 +256,6 @@ fn keybinds_block_traversal_and_snapshot_skips_symlink_dir_loop() {
     let meta = NiriSnapshotManager::new(&niri_dir, &snaps_dir).prepare_backup().unwrap().save("safe").unwrap();
     assert_eq!(meta.meta().file_count, 1);
     assert_eq!(meta.skipped_links(), 1);
-    let _ = fs::remove_dir_all(&base);
 }
 
 #[test]
@@ -356,7 +356,8 @@ async fn kdl_comments_keybind_includes_render_modes_and_snapshot_guards() {
 
     // 2. Unsafe or cyclic includes invalidate the inventory instead of silently
     // reporting an incomplete set of shortcuts as available.
-    let base = mk_temp_dir("kdl-inc");
+    let base_guard = PrivateStage::in_runtime("kdl-inc").unwrap();
+    let base = base_guard.path().to_owned();
     let a_path = base.join("config.kdl");
     let b_path = base.join("b.kdl");
     fs::write(&a_path, "include optional=true \"sub\u{202E}.kdl\"\n").unwrap();
@@ -407,7 +408,6 @@ async fn kdl_comments_keybind_includes_render_modes_and_snapshot_guards() {
     for bad_id in ["", "a\\b", "a\0b", ".", ".."] {
         assert!(mgr.inspect_snapshot(bad_id).is_err());
     }
-    let _ = fs::remove_dir_all(&base);
 }
 
 #[test]

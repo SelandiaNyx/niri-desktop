@@ -4,7 +4,7 @@
 use super::*;
 use crate::audio_guard::{
     parse_render::verified_sinks,
-    tests::{has_tmp_siblings, sample_sink, unique_tmp_dir, usb_node},
+    tests::{has_tmp_siblings, sample_sink, usb_node},
 };
 use serde_json::json;
 use std::{
@@ -13,13 +13,13 @@ use std::{
     path::PathBuf,
 };
 
-struct Fixture(PathBuf);
+struct Fixture(crate::fs_safe::transaction::PrivateStage);
 impl Fixture {
     fn new() -> Self {
-        Self(unique_tmp_dir("review"))
+        Self(crate::fs_safe::transaction::PrivateStage::in_runtime("audio-review").unwrap())
     }
     fn file(&self, target: AudioTarget) -> PathBuf {
-        self.0.join(target.relative())
+        self.0.path().join(target.relative())
     }
     fn put(&self, target: AudioTarget, raw: &str) {
         let path = self.file(target);
@@ -27,15 +27,10 @@ impl Fixture {
         fs::write(path, raw).unwrap();
     }
     fn manager(&self) -> ConfigFilesManager {
-        ConfigFilesManager::isolated_audio_manager(&self.0)
+        ConfigFilesManager::isolated_audio_manager(self.0.path())
     }
     fn open(&self, target: AudioTarget) -> AudioDocument {
-        AudioDocument::at(self.manager(), target, &self.0).unwrap()
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        AudioDocument::at(self.manager(), target, self.0.path()).unwrap()
     }
 }
 
@@ -184,7 +179,7 @@ async fn unsupported_targets_symlinks_and_unsafe_saved_rules_are_refused() {
     for target in [AudioTarget::Usb, AudioTarget::Pulse, AudioTarget::Echo] {
         let root = Fixture::new();
         let path = root.file(target);
-        let outer = root.0.join("outer");
+        let outer = root.0.path().join("outer");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         symlink(&outer, &path).unwrap();
         assert!(root.manager().open_document(target.id()).is_err());
@@ -257,15 +252,15 @@ async fn stale_snapshot_or_unavailable_backup_never_changes_the_target() {
     let raw = render_pipewire_pulse_wine_guard_conf();
     root.put(target, &raw);
     let preview = root.open(target).prepare(AudioEdit::Disable).await.unwrap();
-    let replacement = root.0.join("same");
+    let replacement = root.0.path().join("same");
     fs::write(&replacement, &raw).unwrap();
     fs::rename(&replacement, &path).unwrap();
     assert!(preview.apply().await.is_err());
     assert_eq!(fs::read_to_string(&path).unwrap(), raw);
     let preview = root.open(target).prepare(AudioEdit::Disable).await.unwrap();
-    let history = root.0.join("history");
+    let history = root.0.path().join("history");
     if history.exists() {
-        fs::rename(&history, root.0.join("before-history")).unwrap();
+        fs::rename(&history, root.0.path().join("before-history")).unwrap();
     }
     fs::write(&history, b"blocked").unwrap();
     assert!(preview.apply().await.is_err());
@@ -313,7 +308,7 @@ async fn a_raw_edit_or_changed_receipt_invalidates_a_pending_undo() {
     let root = Fixture::new();
     let manager = root.manager();
     let target = AudioTarget::Echo;
-    let open = || AudioDocument::at(manager.clone(), target, &root.0).unwrap();
+    let open = || AudioDocument::at(manager.clone(), target, root.0.path()).unwrap();
     let options = EchoCancelOptions::default();
     let active = render_echo_cancel_conf(&options);
     let raw = manager.open_document(target.id()).unwrap();
@@ -333,10 +328,10 @@ async fn a_raw_edit_or_changed_receipt_invalidates_a_pending_undo() {
     assert_eq!(open().state(), AudioSetting::Echo(next));
     let previous = open().prepare(AudioEdit::Undo).await.unwrap();
     assert_eq!(previous.after(), AudioSetting::Echo(options));
-    fs::rename(root.0.join("history"), root.0.join("moved")).unwrap();
+    fs::rename(root.0.path().join("history"), root.0.path().join("moved")).unwrap();
     assert!(previous.apply().await.is_err());
     assert_eq!(
-        fs::read_to_string(root.0.join(target.relative())).unwrap(),
+        fs::read_to_string(root.0.path().join(target.relative())).unwrap(),
         render_echo_cancel_conf(&next)
     );
 }
@@ -346,7 +341,7 @@ async fn two_confirmations_of_one_generation_commit_once() {
     let root = Fixture::new();
     let manager = root.manager();
     let target = AudioTarget::Pulse;
-    let old = AudioDocument::at(manager.clone(), target, &root.0).unwrap();
+    let old = AudioDocument::at(manager.clone(), target, root.0.path()).unwrap();
     let first = old.clone().prepare(AudioEdit::EnablePulse).await.unwrap();
     let second = old.prepare(AudioEdit::EnablePulse).await.unwrap();
     let (a, b) = tokio::join!(first.apply(), second.apply());
@@ -355,5 +350,5 @@ async fn two_confirmations_of_one_generation_commit_once() {
     assert_eq!(saved.text(), render_pipewire_pulse_wine_guard_conf());
     assert_eq!(saved.undo_text(), Some(None));
     manager.undo_document(&saved).await.unwrap();
-    assert!(!root.0.join(target.relative()).exists());
+    assert!(!root.0.path().join(target.relative()).exists());
 }

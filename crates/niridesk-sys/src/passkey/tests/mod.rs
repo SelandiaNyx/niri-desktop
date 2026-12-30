@@ -6,31 +6,19 @@
 //! - [`sanitize_and_backup`]: SSH agent socket & drop-in guards, hardware probes,
 //!   Bidi/control sanitization, CBOR/COSE edge cases, and vault/backup envelope checks.
 
-use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-
 mod sanitize_and_backup;
 mod vault_and_crypto;
 
-struct TempDirGuard(PathBuf);
+use crate::fs_safe::transaction::PrivateStage;
+
+struct TempDirGuard(PrivateStage);
 
 impl TempDirGuard {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(1);
-        let dir = std::env::temp_dir().join(format!(
-            "niridesk-passkey-test-{tag}-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp test dir");
-        Self(dir)
+    fn new(label: &str) -> Self {
+        Self(PrivateStage::in_runtime(label).unwrap())
     }
-}
 
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+    fn path(&self) -> &std::path::Path {
+        self.0.path()
     }
 }

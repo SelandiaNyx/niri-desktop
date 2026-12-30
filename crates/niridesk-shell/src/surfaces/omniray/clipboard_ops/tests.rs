@@ -3,7 +3,6 @@
 use std::ffi::{OsStr, OsString};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use super::ocr_runner::{
@@ -15,43 +14,26 @@ use super::transforms::{
     transform_to_plain_text, truncate_utf8_boundary,
 };
 
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 
-/// RAII temporary directory keyed by PID + monotonic `AtomicU64` so parallel tests never collide
-/// or leave orphaned files on assertion failure.
-struct TestTempDir {
-    path: PathBuf,
-}
+struct TestTempDir(PrivateStage);
 
 impl TestTempDir {
-    fn new(tag: &str) -> Self {
-        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "niridesk-clip-ops-{tag}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).expect("create temp test dir");
-        Self { path }
+    fn new(label: &str) -> Self {
+        Self(PrivateStage::in_runtime(label).unwrap())
     }
 
-    fn path(&self) -> &Path {
-        &self.path
+    fn path(&self) -> &std::path::Path {
+        self.0.path()
     }
 
     fn write_script(&self, name: &str, body: &str) -> PathBuf {
-        let p = self.path.join(name);
+        let p = self.path().join(name);
         std::fs::write(&p, body).expect("write stub script");
         let mut perms = std::fs::metadata(&p).expect("stat script").permissions();
         perms.set_mode(0o755);
         std::fs::set_permissions(&p, perms).expect("chmod script");
         p
-    }
-}
-
-impl Drop for TestTempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
     }
 }
 

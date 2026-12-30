@@ -4,8 +4,6 @@
 
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 use crate::niri::shortcuts::{split_command_args, validate_custom_keybind_chord};
@@ -36,29 +34,7 @@ const fn is_strictly_sorted(chars: &[char]) -> bool {
     true
 }
 
-/// RAII temporary directory (PID + `AtomicU64`) guaranteeing cleanup even on assertion panic.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
-        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use crate::fs_safe::transaction::PrivateStage;
 
 #[test]
 fn rfc1123_hostname_validation_accepts_valid_and_rejects_invalid() {
@@ -185,7 +161,6 @@ fn custom_keybind_chord_and_command_validation_rejects_injection() {
     assert!(split_command_args("alacritty \"unclosed").is_err());
 }
 
-
 #[tokio::test]
 async fn probe_system_identity_returns_populated_universal_fields() {
     // Do not rely on the developer's host name, installed system services,
@@ -215,7 +190,7 @@ async fn probe_system_identity_returns_populated_universal_fields() {
 
 #[test]
 fn read_first_nonempty_skips_oversized_non_proc_file_and_falls_back() {
-    let dir = TempDir::new("niridesk-identity-oversized");
+    let dir = PrivateStage::in_runtime("niridesk-identity-oversized").unwrap();
     let oversized = dir.path().join("oversized-os-release");
     let fallback = dir.path().join("fallback-os-release");
 

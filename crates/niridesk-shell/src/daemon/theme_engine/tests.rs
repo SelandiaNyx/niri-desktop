@@ -8,8 +8,6 @@
 use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash, Hasher};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use niridesk_design::{ColorMode, CornerProfile, DayNightSchedule, EyeCareMode, default_preset};
 use niridesk_ipc::{DockEdge, RailStyle, UiLocale};
@@ -21,35 +19,7 @@ use super::types::{
     resolve_font_overrides_from_appearance, sync_appearance_fonts_from_disk,
 };
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// RAII temporary directory keyed by PID and monotonic `AtomicU64` sequence.
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "niridesk-theme-engine-{label}-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 
 fn hash_of<T: Hash>(value: &T) -> u64 {
     let mut h = DefaultHasher::new();
@@ -460,7 +430,7 @@ fn day_night_scheduler_handles_midnight_wrap_and_solar_polar_extremes() {
 
 #[test]
 fn day_night_scheduler_sync_from_disk_handles_missing_corrupt_dir_symlink_and_oversized() {
-    let dir = TempDir::new("solar-sched");
+    let dir = PrivateStage::in_runtime("solar-sched").unwrap();
     let root = dir.path();
     let path = root.join("day-night-schedule.json");
     let mut sched = DayNightSchedulerState::default();

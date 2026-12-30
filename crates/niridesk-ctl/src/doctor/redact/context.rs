@@ -78,38 +78,22 @@ fn normalize_hostname(raw: &str) -> Option<String> {
 mod tests {
     use super::{MAX_PROC_HOSTNAME_BYTES, normalize_hostname, read_proc_file_bounded};
     use std::fs;
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    struct TempFile(PathBuf);
-    impl Drop for TempFile {
-        fn drop(&mut self) {
-            let _ = fs::remove_file(&self.0);
-        }
-    }
-
-    fn temp_path(tag: &str) -> TempFile {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        TempFile(std::env::temp_dir().join(format!(
-            "nd-redact-ctx-{}-{tag}-{id}",
-            std::process::id()
-        )))
-    }
+    use std::path::Path;
 
     #[test]
     fn read_proc_file_bounded_enforces_limit_utf8_and_reads_proc_hostname() {
-        let ok = temp_path("exact");
-        assert!(fs::write(&ok.0, b"node-1\n").is_ok());
-        assert_eq!(read_proc_file_bounded(&ok.0, 7).as_deref(), Some("node-1\n"));
+        let fixture = niridesk_fs::transaction::PrivateStage::in_runtime("redact").unwrap();
+        let ok = fixture.path().join("exact");
+        assert!(fs::write(&ok, b"node-1\n").is_ok());
+        assert_eq!(read_proc_file_bounded(&ok, 7).as_deref(), Some("node-1\n"));
 
-        let over = temp_path("over");
-        assert!(fs::write(&over.0, b"node-12\n").is_ok());
-        assert_eq!(read_proc_file_bounded(&over.0, 7), None);
+        let over = fixture.path().join("over");
+        assert!(fs::write(&over, b"node-12\n").is_ok());
+        assert_eq!(read_proc_file_bounded(&over, 7), None);
 
-        let bad_utf8 = temp_path("utf8");
-        assert!(fs::write(&bad_utf8.0, [0x80, 0xff]).is_ok());
-        assert_eq!(read_proc_file_bounded(&bad_utf8.0, 16), None);
+        let bad_utf8 = fixture.path().join("utf8");
+        assert!(fs::write(&bad_utf8, [0x80, 0xff]).is_ok());
+        assert_eq!(read_proc_file_bounded(&bad_utf8, 16), None);
 
         let hostname_path = Path::new("/proc/sys/kernel/hostname");
         if hostname_path.exists() {

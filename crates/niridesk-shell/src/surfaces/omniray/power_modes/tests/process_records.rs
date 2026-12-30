@@ -14,7 +14,7 @@ fn safe_target_pid_guard_blocks_init_self_and_foreign_uid() {
 
 #[test]
 fn list_user_processes_in_filters_mock_proc_by_uid_and_excludes_protected_pids() {
-    let tmp = TempDir::new("proc");
+    let tmp = PrivateStage::in_runtime("proc").unwrap();
     let base = tmp.path();
     let mk_proc = |pid: &str, name: &str, uid: u32, rss: u64, cmd: &str| {
         let d = base.join(pid);
@@ -55,7 +55,7 @@ fn list_user_processes_in_filters_mock_proc_by_uid_and_excludes_protected_pids()
 
 #[test]
 fn proc_list_sanitizes_bidi_control_chars_and_bounds_oversized_status() {
-    let tmp = TempDir::new("proc-san");
+    let tmp = PrivateStage::in_runtime("proc-san").unwrap();
     let base = tmp.path();
     let d = base.join("250");
     fs::create_dir_all(&d).unwrap();
@@ -99,7 +99,7 @@ fn proc_list_enforces_snapshot_cap_and_strips_all_17_bidi_format_chars() {
     dirty.push_str("\t\n  beta\x07中");
     assert_eq!(sanitize_proc_text(&dirty), "alpha beta中");
 
-    let tmp = TempDir::new("proc-cap");
+    let tmp = PrivateStage::in_runtime("proc-cap").unwrap();
     let base = tmp.path();
     let total = MAX_PROC_SNAPSHOT_ITEMS + 25;
     for idx in 0..total {
@@ -148,7 +148,7 @@ fn proc_list_enforces_snapshot_cap_and_strips_all_17_bidi_format_chars() {
 
 #[test]
 fn proc_list_handles_malformed_entries_truncation_and_ranking_tiers() {
-    let tmp = TempDir::new("proc-malformed");
+    let tmp = PrivateStage::in_runtime("proc-malformed").unwrap();
     assert!(list_user_processes_in(tmp.path(), 42, 1000, "", 0).is_empty());
     assert!(list_user_processes_in(&tmp.path().join("nope"), 42, 1000, "", 10).is_empty());
 
@@ -219,7 +219,7 @@ fn proc_list_handles_malformed_entries_truncation_and_ranking_tiers() {
 
 #[test]
 fn missing_unknown_and_measured_zero_rss_are_not_interchangeable() {
-    let tmp = TempDir::new("proc-rss");
+    let tmp = PrivateStage::in_runtime("proc-rss").unwrap();
     for (pid, field) in [
         ("301", "VmRSS:\t0 kB\n"),
         ("302", "VmRSS:\t1 MB\n"),
@@ -249,7 +249,7 @@ fn missing_unknown_and_measured_zero_rss_are_not_interchangeable() {
 #[test]
 fn cancellation_discards_partial_results_and_never_follows_swapped_status() {
     use std::{cell::Cell, os::unix::fs::symlink};
-    let tmp = TempDir::new("proc-cancel");
+    let tmp = PrivateStage::in_runtime("proc-cancel").unwrap();
     for id in ["31", "32", "33"] {
         let dir = tmp.path().join(id);
         fs::create_dir(&dir).unwrap();

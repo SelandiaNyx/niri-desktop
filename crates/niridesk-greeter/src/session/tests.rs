@@ -5,43 +5,15 @@
 //!   `/etc/login.defs` UID range parsing, `/etc/passwd` + `systemd-homed` filtering, and
 //!   Bidi/control/Unicode-whitespace/overflow handling.
 //! - **Does NOT own**: Production code (zero `env::set_var`, zero GTK display, zero hardcoded
-//!   host user paths). All filesystem fixtures use a panic-safe RAII `TempDir` (`PID + AtomicU64`).
+//!   host user paths). Each filesystem fixture owns an exclusive private stage.
 
-use std::env;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use super::*;
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// Panic-safe temporary directory scoped by process ID and monotonic counter.
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp test dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 
 const BIDI_17: &[char] = &[
     '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
@@ -149,7 +121,7 @@ fn desktop_exec_parser_unicode_ws_bidi_and_control_boundaries() {
 
 #[test]
 fn desktop_session_discovery_prefers_niri_and_supports_xsessions_fallback() {
-    let temp = TempDir::new("niridesk-greeter-sessions");
+    let temp = PrivateStage::in_runtime("niridesk-greeter-sessions").unwrap();
     let wl_dir = temp.path().join("wayland-sessions");
     let x11_dir = temp.path().join("xsessions");
     fs::create_dir_all(&wl_dir).unwrap();
@@ -223,7 +195,7 @@ fn desktop_session_discovery_prefers_niri_and_supports_xsessions_fallback() {
 
 #[test]
 fn desktop_session_discovery_deduplicates_per_kind_and_filters_invalid_entries() {
-    let temp = TempDir::new("niridesk-greeter-dedup");
+    let temp = PrivateStage::in_runtime("niridesk-greeter-dedup").unwrap();
     let wl1 = temp.path().join("wl1");
     let wl2 = temp.path().join("wl2");
     let x11 = temp.path().join("x11");

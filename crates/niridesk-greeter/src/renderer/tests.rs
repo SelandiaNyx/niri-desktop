@@ -20,8 +20,7 @@ use crate::power::PowerAction;
 use crate::power_badge::BatteryStatus;
 use crate::session::SessionKind;
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 
 use niridesk_design::{
     ColorMode, EyeCareMode, all_presets, default_preset, validate_single_language_copy,
@@ -50,28 +49,7 @@ fn all_controls_65() -> Vec<char> {
         .collect()
 }
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
-        std::fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 
     #[test]
     fn every_greeter_copy_string_passes_strict_single_language_validator_across_18_presets() {
@@ -208,7 +186,7 @@ impl Drop for TempDir {
         }
 
         // Verify PNG preview roundtrip on disk (PNG magic header `\x89PNG\r\n\x1a\n`).
-        let temp = TempDir::new("niridesk-greeter-preview");
+        let temp = PrivateStage::in_runtime("niridesk-greeter-preview").unwrap();
         let png_path = temp.path().join("preview.png");
         let params = GreeterFrameParams {
             theme: &theme,
@@ -400,7 +378,7 @@ impl Drop for TempDir {
     fn render_greeter_preview_png_sets_0600_and_rejects_symlinks() {
         use std::os::unix::fs::PermissionsExt;
 
-        let temp = TempDir::new("niridesk-greeter-png-safe");
+        let temp = PrivateStage::in_runtime("niridesk-greeter-png-safe").unwrap();
         let dir = temp.path();
         let target = dir.join("preview.png");
         let link = dir.join("preview-link.png");
@@ -601,4 +579,3 @@ fn shm_buffer_validation_backdrop_errors_and_shake_boundaries() {
     assert_eq!(compute_error_shake_px(f64::NAN, 0.4, false), 0.0);
     assert_eq!(compute_error_shake_px(f64::INFINITY, 0.4, false), 0.0);
 }
-

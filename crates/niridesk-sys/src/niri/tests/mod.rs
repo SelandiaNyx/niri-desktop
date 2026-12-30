@@ -1,14 +1,14 @@
 //! Unit tests for `niridesk_sys::niri` (wire actions, events, EDID selector, KDL keybinds, snapshots).
 //!
-//! Uses synthetic JSON/KDL and private directories. An optional read-only event probe runs when a compositor is available.
+//! Uses synthetic JSON/KDL and private directories. The optional nested
+//! compositor probe requires an explicitly supplied test socket.
 
 mod display_wire;
 mod ipc_and_casts;
 mod kdl_and_edid;
+mod query_contract;
 
-use super::{env, NiriOutput};
-use std::fs;
-use std::time::{SystemTime, UNIX_EPOCH};
+use super::NiriOutput;
 
 pub(super) fn mk_output(name: &str, make: &str, model: &str, serial: Option<&str>) -> NiriOutput {
     NiriOutput {
@@ -24,18 +24,4 @@ pub(super) fn mk_output(name: &str, make: &str, model: &str, serial: Option<&str
         vrr_enabled: false,
         logical: None,
     }
-}
-
-pub(super) fn mk_temp_dir(tag: &str) -> std::path::PathBuf {
-    let dir = env::temp_dir().join(format!(
-        "niridesk-{tag}-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
 }

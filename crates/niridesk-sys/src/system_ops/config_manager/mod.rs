@@ -94,8 +94,6 @@ mod path_guard;
 mod validators;
 
 #[cfg(test)]
-use std::env;
-#[cfg(test)]
 use std::fs;
 #[cfg(test)]
 mod tests;

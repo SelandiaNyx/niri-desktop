@@ -2,7 +2,6 @@
 //! duplicate upsert cleanup and pin preservation, ring-buffer bounds, and escaped `LIKE` queries.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use rusqlite::params;
 
@@ -23,29 +22,7 @@ const ALL_18_UNICODE_WS: [char; 18] = [
     '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
 ];
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-        let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "niridesk-clip-repo-{tag}-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        Self { path }
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+use crate::fs_safe::transaction::PrivateStage;
 
 fn c0_c1_controls() -> impl Iterator<Item = char> {
     ('\u{0000}'..='\u{001F}')
@@ -55,8 +32,8 @@ fn c0_c1_controls() -> impl Iterator<Item = char> {
 
 #[test]
 fn external_blob_threshold_enforces_0600_mode_and_cleans_replaced_or_deleted_blobs() {
-    let tmp = TempDir::new("ext-blob");
-    let db_path = tmp.path.join("shell.db");
+    let tmp = PrivateStage::in_runtime("ext-blob").unwrap();
+    let db_path = tmp.path().join("shell.db");
     let store = StateStore::open_wal(&db_path).unwrap();
     let blob_dir = store.clipboard_blob_dir().unwrap().to_path_buf();
 
@@ -159,8 +136,8 @@ fn external_blob_threshold_enforces_0600_mode_and_cleans_replaced_or_deleted_blo
 
 #[test]
 fn ring_prune_respects_pinned_overflow_and_unlinks_evicted_blobs() {
-    let tmp = TempDir::new("ring-prune");
-    let db_path = tmp.path.join("shell.db");
+    let tmp = PrivateStage::in_runtime("ring-prune").unwrap();
+    let db_path = tmp.path().join("shell.db");
     let mut store = StateStore::open_wal(&db_path).unwrap();
     let blob_dir = store.clipboard_blob_dir().unwrap().to_path_buf();
 
@@ -207,8 +184,8 @@ fn ring_prune_respects_pinned_overflow_and_unlinks_evicted_blobs() {
 
 #[test]
 fn search_clipboard_escapes_like_meta_hydrates_blobs_and_overfetches_links() {
-    let tmp = TempDir::new("search-like");
-    let db_path = tmp.path.join("shell.db");
+    let tmp = PrivateStage::in_runtime("search-like").unwrap();
+    let db_path = tmp.path().join("shell.db");
     let store = StateStore::open_wal(&db_path).unwrap();
 
     // Large text with literal backslash, percent, and underscore to exercise escaping + hydration.
@@ -251,8 +228,8 @@ fn search_clipboard_escapes_like_meta_hydrates_blobs_and_overfetches_links() {
 
 #[test]
 fn upsert_protects_new_entry_when_pinned_at_or_above_max_and_evicts_prior_unpinned() {
-    let tmp = TempDir::new("pinned-saturated");
-    let db_path = tmp.path.join("shell.db");
+    let tmp = PrivateStage::in_runtime("pinned-saturated").unwrap();
+    let db_path = tmp.path().join("shell.db");
     let mut store = StateStore::open_wal(&db_path).unwrap();
     store.set_max_clipboard_entries(2);
 
@@ -388,8 +365,8 @@ fn mime_and_hash_reject_all_17_bidi_all_65_controls_and_length_bounds() {
 
 #[test]
 fn clear_unpinned_and_wipe_all_manage_external_blobs_and_preserve_or_purge_pinned() {
-    let tmp = TempDir::new("clear-wipe");
-    let store = StateStore::open_wal(tmp.path.join("shell.db")).unwrap();
+    let tmp = PrivateStage::in_runtime("clear-wipe").unwrap();
+    let store = StateStore::open_wal(tmp.path().join("shell.db")).unwrap();
     let blob_dir = store.clipboard_blob_dir().unwrap().to_path_buf();
 
     let big_pin = vec![b'P'; EXTERNAL_CLIPBOARD_BLOB_THRESHOLD_BYTES + 10];

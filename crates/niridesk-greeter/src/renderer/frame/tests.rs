@@ -2,11 +2,8 @@
 //! sanitization, non-finite Cairo guards, SHM buffer bounds checking, offscreen PNG output,
 //! hit-map priority, all auth/chrome states, and damped shake delegation.
 
-use std::env;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use cairo::{Context, Format, ImageSurface};
 use niridesk_design::{ColorMode, EyeCareMode, ResolvedTheme, default_preset};
@@ -51,31 +48,7 @@ fn all_65_controls() -> Vec<char> {
         .collect()
 }
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let path = env::temp_dir().join(format!(
-            "niridesk-grt-frame-{label}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create RAII temp dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 
 fn assert_finite_rect(rect: HitRect, label: &str) {
     assert!(rect.x.is_finite(), "{label}.x must be finite: {}", rect.x);
@@ -437,7 +410,7 @@ fn render_greeter_into_shm_buffer_writes_pixels_and_checks_bounds() -> Result<()
 #[test]
 fn render_greeter_preview_png_writes_0600_png_rejects_symlink_and_invalid_dims()
 -> Result<(), RenderError> {
-    let dir = TempDir::new("preview-png");
+    let dir = PrivateStage::in_runtime("preview-png").unwrap();
     let theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
     let clock = ClockSnapshot::from_unix_timestamp_for_locale(1_733_659_200, UiLocale::EnUs);
     let params = base_params(&theme, &clock, UiLocale::EnUs);

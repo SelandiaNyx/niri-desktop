@@ -8,8 +8,7 @@
 //! - [`history_and_paths`]: Swatch ring buffer, atomic capture paths, and JSON/path validation.
 //! - [`ocr_and_record`]: Tesseract OCR language/size guards and screen recorder tests.
 
-use std::env;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use super::CaptureError;
 
@@ -22,12 +21,6 @@ const ALL_17_BIDI: [char; 17] = [
     '\u{2068}', '\u{2069}', '\u{FEFF}',
 ];
 
-fn unique_test_dir(tag: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    env::temp_dir().join(format!("niridesk-cap-{tag}-{}-{nanos}", std::process::id()))
-}
 
 fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), CaptureError> {
     // Use `O_CREAT|O_EXCL|O_NOFOLLOW` with `0o600` before writing so screenshots/swatches are

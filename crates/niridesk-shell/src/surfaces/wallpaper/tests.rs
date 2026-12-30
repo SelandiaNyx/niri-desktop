@@ -2,8 +2,6 @@
 //! procedural fallback colors, bounded decoding, and suspend/resume lifecycle.
 
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use gtk4::prelude::*;
 use niridesk_design::{ColorMode, EyeCareMode, default_preset};
@@ -68,32 +66,7 @@ fn encode_1x1_rgba_png(r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
     out
 }
 
-/// RAII temporary directory guard that always cleans up even if an assertion panics.
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn new(tag: &str) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let path = std::env::temp_dir().join(format!(
-            "niridesk-wp-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp test dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 
 fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
     (a - b).abs() <= eps
@@ -422,7 +395,7 @@ fn display_prefs_bg_hex_sanitization_and_theme_fallback_rgb() {
 
 #[test]
 fn bounded_wallpaper_decoder_rejects_bad_inputs_and_handles_hostile_names() {
-    let dir = TempDirGuard::new("dec");
+    let dir = PrivateStage::in_runtime("dec").unwrap();
     let root = dir.path();
 
     assert!(decode_wallpaper_texture_bounded(root).is_none());

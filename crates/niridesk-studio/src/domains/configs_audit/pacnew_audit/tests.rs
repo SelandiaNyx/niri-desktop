@@ -3,8 +3,7 @@
 //! sanitization, scalar truncation, doctor-bundle JSON/path helpers, and RAII temp-dir cleanup.
 
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::PathBuf;
 
 use niridesk_design::{tr, validate_single_language_copy};
 use niridesk_ipc::{StudioTab, UiLocale};
@@ -29,34 +28,7 @@ const CANONICAL_17_BIDI: [char; 17] = [
     '\u{FEFF}',
 ];
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempDirGuard {
-    path: PathBuf,
-}
-
-impl TempDirGuard {
-    fn new(tag: &str) -> Self {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "niridesk-pacnew-audit-{tag}-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create isolated temp dir");
-        Self { path: dir }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 
 fn mk_audit_item(layer_index: u8, severity: AuditSeverity, detail_en: &str) -> HealthAuditItem {
     HealthAuditItem {
@@ -438,14 +410,14 @@ fn doctor_bundle_extension_and_raii_temp_dir_cleanup() {
     // Verify RAII temp directory creation and guaranteed cleanup on Drop.
     let leaked_path: PathBuf;
     {
-        let guard = TempDirGuard::new("bundle-ext");
+        let guard = PrivateStage::in_runtime("bundle-ext").unwrap();
         leaked_path = guard.path().to_path_buf();
         let target = ensure_tar_gz_extension(guard.path().join("报告 'doctor' & 1"));
         assert!(target.to_string_lossy().ends_with(".tar.gz"));
         fs::write(&target, b"placeholder").expect("write synthetic archive");
         assert!(target.is_file());
     }
-    assert!(!leaked_path.exists(), "RAII TempDirGuard must remove directory on drop");
+    assert!(!leaked_path.exists(), "PrivateStage must reclaim an unmodified directory on drop");
 }
 
 #[test]

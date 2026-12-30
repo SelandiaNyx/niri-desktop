@@ -5,10 +5,10 @@
 //! - **Safety boundaries**: Strictly read-only / temporary fixture directories; zero live daemon
 //!   restarts or system mutations.
 
+use crate::fs_safe::transaction::PrivateStage;
 use std::fs;
 
 use super::super::*;
-use super::make_temp_dir;
 
 #[test]
 fn extended_mime_roles_validate_args_and_match_desktop_files() {
@@ -44,7 +44,8 @@ fn extended_mime_roles_validate_args_and_match_desktop_files() {
         );
     }
 
-    let dir = make_temp_dir("mime-desktop");
+    let dir_guard = PrivateStage::in_runtime("mime-desktop").unwrap();
+    let dir = dir_guard.path().to_owned();
     let chrome_desktop = dir.join("com.google.Chrome.desktop");
     fs::write(
         &chrome_desktop,
@@ -75,8 +76,6 @@ fn extended_mime_roles_validate_args_and_match_desktop_files() {
         &["Qt".into(), "KDE".into(), "Utility".into(), "Archiving".into()],
         ExtendedMimeRole::ArchiveManager
     ));
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -337,7 +336,8 @@ fn parse_desktop_mime_types_categories_and_candidate_cap() {
         ExtendedMimeRole::VideoPlayer
     ));
 
-    let dir = make_temp_dir("mime-cap");
+    let dir_guard = PrivateStage::in_runtime("mime-cap").unwrap();
+    let dir = dir_guard.path().to_owned();
     let invalid_utf8 = dir.join("bad.desktop");
     fs::write(&invalid_utf8, [0xff, 0xfe, 0x80]).expect("write invalid utf8");
     assert!(desktop_entry_supports_extended_role(
@@ -355,6 +355,4 @@ fn parse_desktop_mime_types_categories_and_candidate_cap() {
     assert_eq!(ids.len(), 16);
     assert_eq!(ids[0], "app0.desktop");
     assert_eq!(ids[15], "app15.desktop");
-
-    let _ = fs::remove_dir_all(&dir);
 }

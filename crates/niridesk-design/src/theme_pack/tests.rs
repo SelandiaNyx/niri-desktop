@@ -8,12 +8,9 @@
 //!   2. `decode_theme_pack_json` narrows `req_num` from `f64` to `f32`, silently accepting values
 //!      slightly outside `[MIN_*, MAX_*]` when they round to a boundary `f32`.
 
-use std::env;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::Path;
 
 use crate::color_field::{
     DynamicVariant, MAX_CHROMA_SCALE, MAX_HUE_NUDGE_DEG, MIN_CHROMA_SCALE, MIN_HUE_NUDGE_DEG,
@@ -61,36 +58,7 @@ const _: () = {
     assert!(CornerProfile::ALL.len() == 3);
 };
 
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// RAII temporary directory anchored on `std::env::temp_dir()`; removed on drop even on panic.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let path = env::temp_dir().join(format!(
-            "niridesk-theme-pack-{tag}-{}-{nanos}-{seq}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use niridesk_fs::transaction::PrivateStage;
 
 fn c0_del_c1_chars() -> Vec<char> {
     let mut out = Vec::with_capacity(C0_DEL_C1_COUNT);
@@ -418,7 +386,7 @@ fn theme_pack_json_parser_rfc8259_error_and_edge_matrix() {
 
 #[test]
 fn theme_pack_fs_io_raii_symlink_utf8_and_snapshot_matrix() {
-    let tmp = TempDir::new("io");
+    let tmp = PrivateStage::in_runtime("io").unwrap();
     let nested_dir = tmp.path().join("a").join("b");
     let real = nested_dir.join("real.ndtheme");
 

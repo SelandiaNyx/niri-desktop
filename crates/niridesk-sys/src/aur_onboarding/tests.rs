@@ -1,5 +1,6 @@
 //! Unit tests for `niridesk_sys::aur_onboarding`.
 
+use crate::fs_safe::transaction::PrivateStage;
 use super::deprecated_rank::*;
 use super::deprecated_scoring::*;
 use super::helper_conf::*;
@@ -9,25 +10,13 @@ use crate::app_store_and_netsec::RepoSearchResult;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs;
-use std::path::PathBuf;
 
-    use crate::system_ops::current_unix_ms;
     use std::os::unix::fs::PermissionsExt;
-
-    fn make_temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "niridesk-aur-onboard-{tag}-{}-{}",
-            std::process::id(),
-            current_unix_ms()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     #[test]
     fn env_probe_detects_helpers_base_devel_repos_and_prefs() {
-        let tmp = make_temp_dir("probe");
+        let tmp_guard = PrivateStage::in_runtime("probe").unwrap();
+        let tmp = tmp_guard.path().to_owned();
         let local_db = tmp.join("local");
         fs::create_dir_all(local_db.join("base-devel-1-3")).unwrap();
         fs::create_dir_all(local_db.join("git-2.49.0-1")).unwrap();
@@ -90,7 +79,6 @@ use std::path::PathBuf;
             probe_aur_environment_in(&paths2, |bin| matches!(bin, "makepkg" | "gcc" | "patch"));
         assert!(status3.base_devel_installed);
 
-        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -172,7 +160,8 @@ use std::path::PathBuf;
         assert_eq!(parse_yay_config_json(&patched_yay).unwrap(), prefs);
 
         // Atomic backup-backed saves write mode 0o600 and create backup files.
-        let tmp = make_temp_dir("save");
+        let tmp_guard = PrivateStage::in_runtime("save").unwrap();
+        let tmp = tmp_guard.path().to_owned();
         let backups = tmp.join("backups");
         let paru_path = tmp.join("paru.conf");
         let yay_path = tmp.join("config.json");
@@ -191,7 +180,7 @@ use std::path::PathBuf;
             fs::symlink_metadata(&yay_path).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        let _ = fs::remove_dir_all(&tmp);
+
     }
 
     #[test]
@@ -381,7 +370,8 @@ use std::path::PathBuf;
 
     #[test]
     fn save_helper_confs_reject_symlink_targets() {
-        let dir = make_temp_dir("symlink-reject");
+        let dir_guard = PrivateStage::in_runtime("symlink-reject").unwrap();
+        let dir = dir_guard.path().to_owned();
         let real_paru = dir.join("real-paru.conf");
         let real_yay = dir.join("real-yay.json");
         fs::write(&real_paru, "[options]\n").unwrap();
@@ -395,7 +385,7 @@ use std::path::PathBuf;
 
         assert!(save_paru_conf_in(&sym_paru, &backups, &prefs).is_err());
         assert!(save_yay_config_json_in(&sym_yay, &backups, &prefs).is_err());
-        let _ = fs::remove_dir_all(&dir);
+
     }
 
     #[test]

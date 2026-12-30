@@ -4,11 +4,9 @@
 //! Uses isolated per-test RAII temp directories (zero hardcoded host paths, zero `env::set_var`).
 
 use std::collections::HashSet;
-use std::env;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::system_etc::{
     BoundedDropinTopK, MAX_DYNAMIC_ETC_ENTRIES_PER_DIR, MAX_DYNAMIC_ETC_SCAN_ITEMS,
@@ -16,11 +14,10 @@ use super::system_etc::{
 use crate::system_ops::config_manager::{
     ConfigCatalogEntry, ConfigCategory, ConfigFilesManager, ConfigSyntaxKind,
 };
-use crate::system_ops::current_unix_ms;
 
 type DynamicExpect<'a> = (&'a str, &'a str, ConfigSyntaxKind, &'a str, &'a str);
 
-static FIXTURE_SEQ: AtomicU64 = AtomicU64::new(1);
+use crate::fs_safe::transaction::PrivateStage;
 
 const EXPECTED_NIRI_STATIC_COUNT: usize = 14;
 const EXPECTED_APP_STATIC_COUNT: usize = 18;
@@ -35,7 +32,7 @@ const _: () = {
 };
 
 struct TempCatalogFixture {
-    root: PathBuf,
+    root: PrivateStage,
     niri_dir: PathBuf,
     xdg_dir: PathBuf,
     home_dir: PathBuf,
@@ -45,18 +42,12 @@ struct TempCatalogFixture {
 
 impl TempCatalogFixture {
     fn new(label: &str) -> Self {
-        let seq = FIXTURE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = env::temp_dir().join(format!(
-            "niridesk-cfg-cat-{label}-{}-{}-{seq}",
-            std::process::id(),
-            current_unix_ms()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        let niri_dir = root.join("niri");
-        let xdg_dir = root.join("xdg");
-        let home_dir = root.join("home");
-        let bak_dir = root.join("backups");
-        let etc_dir = root.join("etc");
+        let root = PrivateStage::in_runtime(label).unwrap();
+        let niri_dir = root.path().join("niri");
+        let xdg_dir = root.path().join("xdg");
+        let home_dir = root.path().join("home");
+        let bak_dir = root.path().join("backups");
+        let etc_dir = root.path().join("etc");
 
         fs::create_dir_all(&niri_dir).unwrap();
         fs::create_dir_all(&xdg_dir).unwrap();
@@ -86,12 +77,6 @@ impl TempCatalogFixture {
     }
 }
 
-impl Drop for TempCatalogFixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
-
 fn find_entry<'a>(cat: &'a [ConfigCatalogEntry], id: &str) -> Option<&'a ConfigCatalogEntry> {
     cat.iter().find(|e| e.id == id)
 }
@@ -99,8 +84,8 @@ fn find_entry<'a>(cat: &'a [ConfigCatalogEntry], id: &str) -> Option<&'a ConfigC
 #[test]
 fn catalog_rejects_escaped_etc_subdir_symlink_and_escaped_xe_psr_symlink() {
     let fx = TempCatalogFixture::new("esc");
-    let outside_dir = fx.root.join("outside_sysctl");
-    let outside_xe = fx.root.join("outside_xe.conf");
+    let outside_dir = fx.root.path().join("outside_sysctl");
+    let outside_xe = fx.root.path().join("outside_xe.conf");
 
     fs::create_dir_all(fx.etc_dir.join("modprobe.d")).unwrap();
     fs::create_dir_all(&outside_dir).unwrap();
@@ -279,7 +264,7 @@ fn catalog_tracks_home_bashrc_and_file_existence_for_dirs_and_symlinks() {
     let fx = TempCatalogFixture::new("exists");
     let bashrc_path = fx.home_dir.join(".bashrc");
     let input_kdl = fx.niri_dir.join("conf/input.kdl");
-    let real_layout = fx.root.join("real-layout.kdl");
+    let real_layout = fx.root.path().join("real-layout.kdl");
     let layout_kdl = fx.niri_dir.join("conf/layout.kdl");
     let binds_kdl = fx.niri_dir.join("conf/binds.kdl");
     let alacritty_dir_as_file = fx.xdg_dir.join("alacritty/alacritty.toml");
@@ -289,7 +274,7 @@ fn catalog_tracks_home_bashrc_and_file_existence_for_dirs_and_symlinks() {
     fx.write_file(&real_layout, "layout {}\n");
     fs::create_dir_all(layout_kdl.parent().unwrap()).unwrap();
     symlink(&real_layout, &layout_kdl).unwrap();
-    symlink(fx.root.join("missing.kdl"), &binds_kdl).unwrap();
+    symlink(fx.root.path().join("missing.kdl"), &binds_kdl).unwrap();
     fs::create_dir_all(&alacritty_dir_as_file).unwrap();
 
     let cat = fx.manager().catalog();

@@ -2,7 +2,7 @@
 //! or disarm a dependency guard. Kernel metadata is read from a private fixture.
 
 use super::*;
-use crate::app_store_and_netsec::tests::TempDirGuard;
+use crate::fs_safe::transaction::PrivateStage;
 use crate::polkit::PkexecError;
 
 fn plan(text: &str) -> Result<RemovalPlan, PackageError> {
@@ -104,16 +104,16 @@ fn orphan_filter_requires_every_selected_name() {
 
 #[test]
 fn discovered_kernel_is_protected_even_on_a_custom_distribution() {
-    let dir = TempDirGuard::new("package-kernel");
-    let path = dir.0.join("kernel-release");
+    let dir = PrivateStage::in_runtime("package-kernel").unwrap();
+    let path = dir.path().join("kernel-release");
     std::fs::create_dir(&path).unwrap();
     std::fs::write(path.join("pkgbase"), "custom-kernel\n").unwrap();
     assert_eq!(
-        protect_kernels(&["custom-kernel".into()], &dir.0),
+        protect_kernels(&["custom-kernel".into()], dir.path()),
         Err(PackageError::Protected)
     );
     assert_eq!(
-        protect_kernels(&["custom-kernel-docs".into()], &dir.0),
+        protect_kernels(&["custom-kernel-docs".into()], dir.path()),
         Ok(())
     );
 }

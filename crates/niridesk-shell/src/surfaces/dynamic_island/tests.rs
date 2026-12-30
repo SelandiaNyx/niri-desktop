@@ -4,8 +4,6 @@
 //! validation, time formatting overflow boundaries, and strict single-language copy purity.
 
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use gtk4::prelude::*;
 use niridesk_design::validate_single_language_copy;
@@ -36,35 +34,7 @@ const UNICODE_WS_18: [char; 18] = [
     '\u{2002}', '\u{2003}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
 ];
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// RAII temporary directory scoped by PID + monotonic `AtomicU64` sequence.
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "niridesk-island-test-{label}-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp test dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 
 fn c0_c1_controls() -> Vec<char> {
     ('\u{0000}'..='\u{001F}')
@@ -276,7 +246,7 @@ fn mpris_time_formatting_handles_negative_hour_rollover_and_i64_extremes() {
 
 #[test]
 fn validate_local_art_path_enforces_extension_symlink_size_and_url_safety() {
-    let tmp = TempDir::new("art");
+    let tmp = PrivateStage::in_runtime("art").unwrap();
     for ext in ["png", "JPG", "jpeg", "webp", "gif", "bmp", "avif"] {
         let p = tmp.path().join(format!("cover.{ext}"));
         fs::write(&p, b"img").expect("write stub image");

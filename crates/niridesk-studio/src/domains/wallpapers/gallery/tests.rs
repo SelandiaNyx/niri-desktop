@@ -3,8 +3,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::PathBuf;
 
 use niridesk_design::{UiLocale as DesignLocale, contains_cjk, validate_single_language_copy};
 use niridesk_ipc::UiLocale;
@@ -39,32 +38,7 @@ fn all_65_c0_c1_controls() -> impl Iterator<Item = char> {
 
 type AspectHintCase = (Option<(u32, u32)>, WallpaperFitMode, bool);
 
-static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// RAII temporary directory scoped by PID and monotonic sequence counter.
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let path = std::env::temp_dir().join(format!("niridesk-gallery-test-{tag}-{pid}-{seq}"));
-        fs::create_dir_all(&path).expect("create isolated temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 
 fn to_design_locale(loc: UiLocale) -> DesignLocale {
     match loc {
@@ -410,7 +384,7 @@ fn effective_preview_image_fallback_for_nonexistent_virtual_paths() {
 
 #[test]
 fn effective_preview_image_prefers_existing_preview_file_over_media_and_ignores_dirs() {
-    let tmp = TempDir::new("preview");
+    let tmp = PrivateStage::in_runtime("preview").unwrap();
     let media_file = tmp.path().join("wall.png");
     let preview_file = tmp.path().join("thumb.jpg");
     let dir_as_preview = tmp.path().join("not_a_file");

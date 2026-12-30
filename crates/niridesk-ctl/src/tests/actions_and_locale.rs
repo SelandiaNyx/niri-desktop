@@ -162,15 +162,8 @@ fn all_human_cli_outputs_strictly_obey_pure_single_language_rules() {
 
 #[test]
 fn resolves_zero_python_launch_plans_and_wraps_headless_tui_apps() {
-    let sandbox = std::env::temp_dir().join(format!(
-        "niridesk-launch-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir_all(&sandbox).unwrap();
+    let fixture = niridesk_fs::transaction::PrivateStage::in_runtime("launch").unwrap();
+    let sandbox = fixture.path();
 
     let make_exec = |name: &str| -> std::path::PathBuf {
         let p = sandbox.join(name);
@@ -223,21 +216,12 @@ fn resolves_zero_python_launch_plans_and_wraps_headless_tui_apps() {
     let editor_gui =
         resolve_launch_plan(LaunchCategory::Editor, &[], Some(path_str), false).unwrap();
     assert_eq!(editor_gui.program, agy_path);
-
-    let _ = fs::remove_dir_all(&sandbox);
 }
 
 #[test]
 fn files_and_editor_launch_candidates_follow_updated_priority_and_drop_removed_apps() {
-    let sandbox = std::env::temp_dir().join(format!(
-        "niridesk-launch-priority-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir_all(&sandbox).unwrap();
+    let fixture = niridesk_fs::transaction::PrivateStage::in_runtime("launch").unwrap();
+    let sandbox = fixture.path();
 
     let make_exec = |dir: &Path, name: &str| -> std::path::PathBuf {
         let p = dir.join(name);
@@ -349,8 +333,6 @@ fn files_and_editor_launch_candidates_follow_updated_priority_and_drop_removed_a
             .program,
         antigravity
     );
-
-    let _ = fs::remove_dir_all(&sandbox);
 }
 
 #[tokio::test]
@@ -421,11 +403,7 @@ async fn color_pick_parses_niri_json_and_dispatches_clipboard_plus_swatch_osd() 
 
 #[tokio::test]
 async fn actions_offline_and_error_paths_fail_gracefully() {
-    let unique = std::env::temp_dir().join(format!(
-        "niridesk-ctl-offline-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&unique);
+    let unique = niridesk_fs::sockets::SocketWorkspace::new().unwrap();
     let empty_bin = unique.join("empty-bin");
     let missing_sock = unique.join("missing-daemon.sock");
     std::fs::create_dir_all(&empty_bin).unwrap();
@@ -441,7 +419,7 @@ async fn actions_offline_and_error_paths_fail_gracefully() {
     let err_sock = unique.join("err-daemon.sock");
     let (ev_tx, _) = tokio::sync::broadcast::channel::<niridesk_ipc::DaemonEvent>(4);
     let listener = niridesk_ipc::bind_unix_listener(&err_sock).await.unwrap();
-    let err_srv = niridesk_ipc::spawn_ipc_server(listener, ev_tx, |_req| async {
+    let err_srv = niridesk_ipc::spawn_ipc_server_with_shutdown(listener, Some(&err_sock), ev_tx, |_req| async {
         niridesk_ipc::DaemonResponse::Error {
             code: niridesk_ipc::ErrorCode::SubsystemUnavailable,
             message: "lock unavailable in test".into(),
@@ -454,7 +432,7 @@ async fn actions_offline_and_error_paths_fail_gracefully() {
         .await
         .unwrap();
     assert_eq!(outcome, LockOutcome::ExecFallback(fake_lock));
-    err_srv.abort();
+    err_srv.shutdown().await;
 
     // 3. `parse_niri_picked_color` rejects malformed/missing/short/non-numeric JSON
     assert!(parse_niri_picked_color("{bad").is_err());
@@ -464,8 +442,6 @@ async fn actions_offline_and_error_paths_fail_gracefully() {
 
     // 4. `resolve_launch_plan` errors when no launcher exists in PATH
     assert!(resolve_launch_plan(LaunchCategory::Browser, &[], Some(&empty_path), false).is_err());
-
-    let _ = std::fs::remove_dir_all(&unique);
 }
 
 #[test]

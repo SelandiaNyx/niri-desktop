@@ -9,26 +9,15 @@ use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use niridesk_fs::transaction::PrivateStage;
 
 use flate2::read::GzDecoder;
 use tar::Archive;
 
 use super::*;
 
-pub(super) fn temp_dir(tag: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "niridesk-doctor-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
+pub(super) fn temp_dir(tag: &str) -> PrivateStage {
+    PrivateStage::in_runtime(tag).unwrap()
 }
 
 pub(super) fn sample_ctx() -> RedactionContext {
@@ -245,7 +234,8 @@ X-Auth-Token: token_val_99
 
 #[test]
 fn write_doctor_bundle_creates_normalized_0600_tar_gz_and_rejects_symlinks() {
-    let dir = temp_dir("bundle");
+    let fixture = temp_dir("bundle");
+    let dir = fixture.path();
     let ctx = sample_ctx();
     let report = sample_report();
     let out_path = dir.join("support.tar.gz");
@@ -285,13 +275,12 @@ fn write_doctor_bundle_creates_normalized_0600_tar_gz_and_rejects_symlinks() {
     let link_path = dir.join("link.tar.gz");
     symlink(&out_path, &link_path).unwrap();
     assert!(write_doctor_bundle(&link_path, &report, &ctx).is_err());
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn write_doctor_bundle_scrubs_pem_ssh_and_auth_headers_with_zero_pii_audit() {
-    let dir = temp_dir("bundle-hardened");
+    let fixture = temp_dir("bundle-hardened");
+    let dir = fixture.path();
     let ctx = sample_ctx();
     let mut report = sample_report();
     report.niri_validate.output = "\
@@ -350,13 +339,12 @@ x-auth-token=journal_auth_secret_44
     let sub_dir = dir.join("existing-dir");
     fs::create_dir_all(&sub_dir).unwrap();
     assert!(write_doctor_bundle(&sub_dir, &report, &ctx).is_err());
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn write_doctor_bundle_tar_headers_strip_host_metadata_and_match_manifest() {
-    let dir = temp_dir("bundle-meta");
+    let fixture = temp_dir("bundle-meta");
+    let dir = fixture.path();
     let ctx = sample_ctx();
     let report = sample_report();
     let out_path = dir.join("meta.tar.gz");
@@ -392,6 +380,4 @@ fn write_doctor_bundle_tar_headers_strip_host_metadata_and_match_manifest() {
         actual_files.insert(name);
     }
     assert_eq!(manifest_files, actual_files);
-
-    let _ = fs::remove_dir_all(&dir);
 }

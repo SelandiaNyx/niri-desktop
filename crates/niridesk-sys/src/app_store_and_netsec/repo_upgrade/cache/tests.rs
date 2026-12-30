@@ -137,9 +137,9 @@ fn malformed_cache_rows_traversal_and_unpaired_signatures_stop_the_entire_plan()
 
 #[test]
 fn cache_does_not_follow_symbolic_links_or_use_user_controlled_parents() {
-    let tmp = crate::app_store_and_netsec::tests::TempDirGuard::new("cache-ownership");
-    let link = tmp.0.join("link");
-    std::os::unix::fs::symlink(&tmp.0, &link).unwrap();
+    let tmp = crate::fs_safe::transaction::PrivateStage::in_runtime("cache-ownership").unwrap();
+    let link = tmp.path().join("link");
+    std::os::unix::fs::symlink(tmp.path(), &link).unwrap();
     assert!(trusted_metadata(&link).is_err());
     assert!(checked_roots(link.to_str().unwrap()).is_err());
     assert!(checked_roots("").is_err());

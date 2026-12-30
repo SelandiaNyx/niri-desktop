@@ -1,8 +1,7 @@
 //! Unit tests for `niridesk_studio::runtime`.
 
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 
 use niridesk_design::{
     ColorMode, CornerProfile, DynamicVariant, EyeCareMode, MAX_CHROMA_SCALE, MAX_FONT_SCALE,
@@ -21,33 +20,7 @@ use super::primary_niri_output;
 use super::sync_persist::write_json_atomic;
 use super::theme_config::ActiveThemeConfig;
 
-static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// RAII temporary directory scoped by `PID + AtomicU64` so cleanup runs even on panic.
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn new(prefix: &str) -> Self {
-        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "niridesk-studio-rt-{prefix}-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp test dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 
 /// Canonical 17 Unicode Bidi / invisible format scalars in ascending order.
 const BIDI_ALL_17: &str = "\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}";
@@ -100,7 +73,7 @@ fn unicode_fixture_cardinalities_match_spec() {
 
 #[test]
 fn write_json_atomic_handles_concurrent_threads_without_tmp_collision() {
-    let sandbox = TempDirGuard::new("json-concurrent");
+    let sandbox = PrivateStage::in_runtime("json-concurrent").unwrap();
     let target = sandbox.path().join("concurrent.json");
     std::thread::scope(|s| {
         for i in 0..8_u32 {
@@ -124,7 +97,7 @@ fn write_json_atomic_handles_concurrent_threads_without_tmp_collision() {
 
 #[test]
 fn write_json_atomic_rejects_symlinks_bare_paths_and_existing_dirs() {
-    let sandbox = TempDirGuard::new("json-safety");
+    let sandbox = PrivateStage::in_runtime("json-safety").unwrap();
     let victim = sandbox.path().join("victim.json");
     fs::write(&victim, "{\"keep\":true}").unwrap();
 
@@ -195,7 +168,7 @@ fn initialize_fast_populates_defaults_and_resolves_focused_primary_output() {
 
 #[test]
 fn build_fast_seed_wallpaper_library_filters_ext_size_and_preserves_favorite() {
-    let sandbox = TempDirGuard::new("wp-seed");
+    let sandbox = PrivateStage::in_runtime("wp-seed").unwrap();
     let valid_path = sandbox.path().join("wall.png");
     let tiny_path = sandbox.path().join("tiny.png");
     let bad_ext_path = sandbox.path().join("anim.gif");

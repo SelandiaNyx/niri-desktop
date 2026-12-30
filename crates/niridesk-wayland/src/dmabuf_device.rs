@@ -281,23 +281,10 @@ fn read_trimmed_non_empty(path: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use niridesk_fs::transaction::PrivateStage;
     use super::*;
     use std::fs;
     use std::os::unix::fs::symlink;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn make_temp_dir(prefix: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "niridesk-dmabuf-test-{prefix}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     fn linux_makedev(major: u32, minor: u32) -> u64 {
         libc::makedev(major, minor)
@@ -325,7 +312,8 @@ mod tests {
 
     #[test]
     fn resolve_render_node_in_dir_resolves_render_and_maps_card_to_sibling_render_node() {
-        let root = make_temp_dir("sysfs-map");
+        let root_guard = PrivateStage::in_runtime("sysfs-map").unwrap();
+        let root = root_guard.path().to_owned();
         let dri_dir = root.join("dev-dri");
         let sys_drm = root.join("sys-class-drm");
         let pci_dev = root.join("pci-0000-03-00.0");
@@ -373,12 +361,12 @@ mod tests {
             None
         );
 
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn parse_open_drm_render_fds_filters_and_sorts_descriptors() {
-        let fd_dir = make_temp_dir("proc-fd");
+        let fd_dir_guard = PrivateStage::in_runtime("proc-fd").unwrap();
+        let fd_dir = fd_dir_guard.path().to_owned();
         symlink("/dev/dri/renderD128", fd_dir.join("14")).unwrap();
         symlink("/dev/dri/card0", fd_dir.join("7")).unwrap();
         symlink("/dev/null", fd_dir.join("0")).unwrap();
@@ -396,7 +384,6 @@ mod tests {
             ]
         );
 
-        let _ = fs::remove_dir_all(&fd_dir);
     }
 
     #[test]

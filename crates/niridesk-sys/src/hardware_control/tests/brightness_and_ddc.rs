@@ -1,14 +1,15 @@
 //! Unit tests for `hardware_control` covering `hwmon` sensor classification/probing,
 //! input sanitization & bounds checking, missing and malformed fixtures, and USB edge cases.
 
+use crate::fs_safe::transaction::PrivateStage;
 use std::fs;
 
 use super::super::*;
-use super::unique_tmp_dir;
 
 #[test]
 fn probes_hwmon_matrix_filtering_invalid_temps_zero_fans_and_suspended_devices() {
-    let tmp = unique_tmp_dir("hwmon");
+    let tmp_guard = PrivateStage::in_runtime("hwmon").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     let hwmon_root = tmp.join("hwmon");
     fs::create_dir_all(&hwmon_root).unwrap();
 
@@ -52,13 +53,12 @@ fn probes_hwmon_matrix_filtering_invalid_temps_zero_fans_and_suspended_devices()
     assert_eq!(readings[2].category, SensorCategory::Motherboard);
     assert_eq!(readings[2].fan_rpm, Some(1450));
     assert_eq!(readings[2].label, "CPU Fan");
-
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]
 fn hwmon_probes_sanitize_bidi_and_bound_extreme_numbers() {
-    let tmp = unique_tmp_dir("sanitize-bounds");
+    let tmp_guard = PrivateStage::in_runtime("sanitize-bounds").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     let hwmon_root = tmp.join("hwmon");
     let h0 = hwmon_root.join("hwmon0");
     fs::create_dir_all(&h0).unwrap();
@@ -76,13 +76,12 @@ fn hwmon_probes_sanitize_bidi_and_bound_extreme_numbers() {
     assert_eq!(readings[0].temp_c, Some(50.0));
     assert_eq!(readings[1].label, "Pump");
     assert_eq!(readings[1].fan_rpm, Some(u32::MAX));
-
-    fs::remove_dir_all(&tmp).unwrap();
 }
 
 #[test]
 fn absent_or_incomplete_hwmon_trees_do_not_require_host_devices() {
-    let tmp = unique_tmp_dir("empty-hwmon");
+    let tmp_guard = PrivateStage::in_runtime("empty-hwmon").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     let root = tmp.join("hwmon");
     assert!(probe_all_hwmon_sensors_in(&root).is_empty());
     let chip = root.join("hwmon3");
@@ -103,7 +102,6 @@ fn absent_or_incomplete_hwmon_trees_do_not_require_host_devices() {
             assert!(rpm > 0);
         }
     }
-    fs::remove_dir_all(&tmp).unwrap();
 }
 
 #[test]
@@ -136,11 +134,12 @@ fn hwmon_classifies_chips_and_filters_exact_sentinels_and_malformed_inputs() {
         assert!(!cat.slug().is_empty() && !cat.label(true).is_empty() && !cat.label(false).is_empty());
     }
 
-    let missing_tmp = unique_tmp_dir("hwmon-empty");
+    let missing_tmp_guard = PrivateStage::in_runtime("hwmon-empty").unwrap();
+    let missing_tmp = missing_tmp_guard.path().to_owned();
     assert!(probe_all_hwmon_sensors_in(&missing_tmp.join("missing")).is_empty());
-    let _ = fs::remove_dir_all(&missing_tmp);
 
-    let tmp = unique_tmp_dir("hwmon-sentinels");
+    let tmp_guard = PrivateStage::in_runtime("hwmon-sentinels").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     let root = tmp.join("hwmon");
     fs::create_dir_all(&root).unwrap();
 
@@ -213,7 +212,6 @@ fn hwmon_classifies_chips_and_filters_exact_sentinels_and_malformed_inputs() {
     assert!((readings[3].temp_c.unwrap() - 149.9).abs() < 0.01);
     assert!((readings[4].temp_c.unwrap() - 61.25).abs() < 0.01);
     assert!((readings[5].temp_c.unwrap() - 38.5).abs() < 0.01);
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]

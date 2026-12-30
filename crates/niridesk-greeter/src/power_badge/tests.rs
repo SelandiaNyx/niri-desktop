@@ -10,8 +10,7 @@
 use std::ffi::CString;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 
 use niridesk_design::validate_single_language_copy;
 
@@ -46,32 +45,7 @@ fn all_c0_c1_controls() -> Vec<char> {
     out
 }
 
-/// RAII temp directory keyed by PID and monotonic `AtomicU64` so panics never leak fixtures.
-struct TempSysfs(PathBuf);
-
-impl TempSysfs {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(1);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "niridesk-greeter-bat-{label}-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp sysfs root");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempSysfs {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 
 fn write_entry(root: &Path, name: &str, files: &[(&str, &str)]) {
     let dir = root.join(name);
@@ -83,7 +57,7 @@ fn write_entry(root: &Path, name: &str, files: &[(&str, &str)]) {
 
 #[test]
 fn desktop_only_ac_adapter_returns_none() {
-    let tmp = TempSysfs::new("ac");
+    let tmp = PrivateStage::in_runtime("ac").unwrap();
     write_entry(tmp.path(), "AC0", &[("type", "Mains\n"), ("online", "1\n")]);
     write_entry(tmp.path(), "USBPD", &[("type", "USB\n"), ("online", "0\n")]);
     assert_eq!(probe_battery_status_in(tmp.path()), None);
@@ -91,13 +65,13 @@ fn desktop_only_ac_adapter_returns_none() {
 
 #[test]
 fn missing_sysfs_directory_returns_none() {
-    let tmp = TempSysfs::new("missing");
+    let tmp = PrivateStage::in_runtime("missing").unwrap();
     assert_eq!(probe_battery_status_in(&tmp.path().join("does-not-exist")), None);
 }
 
 #[test]
 fn peripheral_scope_device_is_skipped() {
-    let tmp = TempSysfs::new("mouse");
+    let tmp = PrivateStage::in_runtime("mouse").unwrap();
     write_entry(
         tmp.path(),
         "hidpp_battery_0",
@@ -113,7 +87,7 @@ fn peripheral_scope_device_is_skipped() {
 
 #[test]
 fn present_zero_empty_bay_is_skipped() {
-    let tmp = TempSysfs::new("empty-bay");
+    let tmp = PrivateStage::in_runtime("empty-bay").unwrap();
     write_entry(
         tmp.path(),
         "BAT_EMPTY",
@@ -125,7 +99,7 @@ fn present_zero_empty_bay_is_skipped() {
         .into_iter()
         .enumerate()
     {
-        let tmp_absent = TempSysfs::new(&format!("present-absent-{idx}"));
+        let tmp_absent = PrivateStage::in_runtime(&format!("present-absent-{idx}")).unwrap();
         write_entry(
             tmp_absent.path(),
             "BAT_ABSENT",
@@ -137,7 +111,7 @@ fn present_zero_empty_bay_is_skipped() {
             "expected present={raw:?} to be skipped as absent"
         );
     }
-    let tmp_present = TempSysfs::new("present-one");
+    let tmp_present = PrivateStage::in_runtime("present-one").unwrap();
     write_entry(
         tmp_present.path(),
         "BAT_OK",
@@ -148,14 +122,14 @@ fn present_zero_empty_bay_is_skipped() {
 
 #[test]
 fn single_battery_capacity_and_clamping() {
-    let tmp = TempSysfs::new("clamp-high");
+    let tmp = PrivateStage::in_runtime("clamp-high").unwrap();
     write_entry(tmp.path(), "BAT0", &[("type", "Battery\n"), ("capacity", "137\n"), ("status", "Full\n")]);
     let st = probe_battery_status_in(tmp.path()).expect("single battery");
     assert_eq!(st.percent, 100);
     assert!(!st.charging && st.full && !st.low);
     assert_eq!(st.percent_label(), "100%");
 
-    let tmp_neg = TempSysfs::new("clamp-neg");
+    let tmp_neg = PrivateStage::in_runtime("clamp-neg").unwrap();
     write_entry(tmp_neg.path(), "BAT0", &[("type", "Battery\n"), ("capacity", "-5\n"), ("status", "Discharging\n")]);
     let st_neg = probe_battery_status_in(tmp_neg.path()).expect("clamped negative battery");
     assert_eq!(st_neg.percent, 0);
@@ -176,7 +150,7 @@ fn capacity_parsing_handles_sign_boundaries_and_i64_overflow() {
         ("", None),
     ];
     for (idx, (raw, expected)) in cases.iter().enumerate() {
-        let tmp = TempSysfs::new(&format!("cap-edge-{idx}"));
+        let tmp = PrivateStage::in_runtime(&format!("cap-edge-{idx}")).unwrap();
         write_entry(
             tmp.path(),
             "BAT0",
@@ -192,7 +166,7 @@ fn capacity_parsing_handles_sign_boundaries_and_i64_overflow() {
 
 #[test]
 fn non_bat0_battery_name_discovered_dynamically() {
-    let tmp = TempSysfs::new("custom-name");
+    let tmp = PrivateStage::in_runtime("custom-name").unwrap();
     write_entry(
         tmp.path(),
         "CMB2",
@@ -205,7 +179,7 @@ fn non_bat0_battery_name_discovered_dynamically() {
 
 #[test]
 fn multi_battery_energy_weighted_aggregation() {
-    let tmp = TempSysfs::new("energy-weighted");
+    let tmp = PrivateStage::in_runtime("energy-weighted").unwrap();
     write_entry(tmp.path(), "BAT0", &[("type", "Battery\n"), ("energy_now", "12000000\n"), ("energy_full", "24000000\n"), ("status", "Full\n")]);
     write_entry(tmp.path(), "BAT1", &[("type", "Battery\n"), ("energy_now", "72000000\n"), ("energy_full", "72000000\n"), ("status", "Discharging\n")]);
     write_entry(tmp.path(), "BAT2", &[("type", "Battery\n"), ("present", "0\n"), ("capacity", "0\n")]);
@@ -217,7 +191,7 @@ fn multi_battery_energy_weighted_aggregation() {
 
 #[test]
 fn multi_battery_charge_fallback_weighted_aggregation() {
-    let tmp = TempSysfs::new("charge-weighted");
+    let tmp = PrivateStage::in_runtime("charge-weighted").unwrap();
     write_entry(tmp.path(), "BAT_A", &[("type", "Battery\n"), ("charge_now", "1000000\n"), ("charge_full", "4000000\n"), ("status", "Charging\n")]);
     write_entry(tmp.path(), "BAT_B", &[("type", "Battery\n"), ("charge_now", "6200000\n"), ("charge_full", "6000000\n"), ("status", "Full\n")]);
     // Weighted: (1 + 6) / (4 + 6) = 70%
@@ -228,7 +202,7 @@ fn multi_battery_charge_fallback_weighted_aggregation() {
 
 #[test]
 fn multi_battery_mixed_energy_and_capacity_aggregation() {
-    let tmp = TempSysfs::new("mixed-energy-cap");
+    let tmp = PrivateStage::in_runtime("mixed-energy-cap").unwrap();
     write_entry(tmp.path(), "BAT_E", &[("type", "Battery\n"), ("energy_now", "20000000\n"), ("energy_full", "50000000\n"), ("status", "Discharging\n")]);
     write_entry(tmp.path(), "BAT_C", &[("type", "Battery\n"), ("capacity", "80\n"), ("status", "Discharging\n")]);
     let st = probe_battery_status_in(tmp.path()).expect("mixed aggregation");
@@ -239,7 +213,7 @@ fn multi_battery_mixed_energy_and_capacity_aggregation() {
 #[test]
 fn metric_precedence_and_atomic_fallback_within_single_battery() {
     // Valid energy_* beats valid charge_* and capacity.
-    let t1 = TempSysfs::new("prec-energy");
+    let t1 = PrivateStage::in_runtime("prec-energy").unwrap();
     write_entry(
         t1.path(),
         "BAT0",
@@ -255,7 +229,7 @@ fn metric_precedence_and_atomic_fallback_within_single_battery() {
     assert_eq!(probe_battery_status_in(t1.path()).map(|s| s.percent), Some(25));
 
     // Invalid energy_full=0 falls back to valid charge_*.
-    let t2 = TempSysfs::new("prec-charge");
+    let t2 = PrivateStage::in_runtime("prec-charge").unwrap();
     write_entry(
         t2.path(),
         "BAT0",
@@ -271,7 +245,7 @@ fn metric_precedence_and_atomic_fallback_within_single_battery() {
     assert_eq!(probe_battery_status_in(t2.path()).map(|s| s.percent), Some(40));
 
     // Half energy pair + invalid charge pair falls back to capacity.
-    let t3 = TempSysfs::new("prec-cap");
+    let t3 = PrivateStage::in_runtime("prec-cap").unwrap();
     write_entry(
         t3.path(),
         "BAT0",
@@ -288,7 +262,7 @@ fn metric_precedence_and_atomic_fallback_within_single_battery() {
 
 #[test]
 fn corrupt_and_zero_full_files_are_gracefully_skipped() {
-    let tmp = TempSysfs::new("corrupt");
+    let tmp = PrivateStage::in_runtime("corrupt").unwrap();
     write_entry(tmp.path(), "BAT_CORRUPT", &[("type", "Battery\n"), ("capacity", "not-a-number\n"), ("energy_now", "oops\n"), ("energy_full", "0\n")]);
     write_entry(tmp.path(), "BAT_NO_TYPE", &[("capacity", "55\n"), ("status", "Discharging\n")]);
     write_entry(tmp.path(), "BAT_ZERO_FULL", &[("type", "Battery\n"), ("energy_now", "100\n"), ("energy_full", "0\n")]);
@@ -436,7 +410,7 @@ fn unicode_bidi_controls_and_non_control_ws_in_sysfs_attrs() {
     // 17 Bidi characters injected into type/capacity must never spoof a valid battery;
     // injected into status must degrade to Unknown.
     for (i, ch) in BIDI_CHARS.iter().enumerate() {
-        let tmp = TempSysfs::new(&format!("bidi-{i}"));
+        let tmp = PrivateStage::in_runtime(&format!("bidi-{i}")).unwrap();
         let type_v = format!("{ch}Battery\n");
         write_entry(tmp.path(), "BAT_T", &[("type", &type_v), ("capacity", "50\n")]);
         assert_eq!(probe_battery_status_in(tmp.path()), None);
@@ -447,7 +421,7 @@ fn unicode_bidi_controls_and_non_control_ws_in_sysfs_attrs() {
 
     // 65 C0+C1 controls: non-WS controls must reject type/capacity and yield Unknown status.
     for (i, ch) in controls.iter().enumerate() {
-        let tmp = TempSysfs::new(&format!("ctrl-{i}"));
+        let tmp = PrivateStage::in_runtime(&format!("ctrl-{i}")).unwrap();
         let cap_v = format!("50{ch}\n");
         write_entry(tmp.path(), "BAT_C", &[("type", "Battery\n"), ("capacity", &cap_v)]);
         let res = probe_battery_status_in(tmp.path());
@@ -461,7 +435,7 @@ fn unicode_bidi_controls_and_non_control_ws_in_sysfs_attrs() {
 
     // 18 non-control non-ASCII Unicode whitespace chars are trimmed cleanly by `str::trim()`.
     for (i, ch) in NON_CONTROL_UNICODE_WS.iter().enumerate() {
-        let tmp = TempSysfs::new(&format!("uws-{i}"));
+        let tmp = PrivateStage::in_runtime(&format!("uws-{i}")).unwrap();
         let type_v = format!("{ch}Battery{ch}");
         let cap_v = format!("{ch}55{ch}");
         let status_v = format!("{ch}Charging{ch}");
@@ -474,7 +448,7 @@ fn unicode_bidi_controls_and_non_control_ws_in_sysfs_attrs() {
 
 #[test]
 fn non_utf8_dir_attr_regular_file_dangling_symlink_and_fifo_are_skipped() {
-    let tmp = TempSysfs::new("special-fs");
+    let tmp = PrivateStage::in_runtime("special-fs").unwrap();
     let root = tmp.path();
 
     // Regular file directly under power_supply_root.
@@ -514,17 +488,17 @@ fn non_utf8_dir_attr_regular_file_dangling_symlink_and_fifo_are_skipped() {
 
 #[test]
 fn mixed_energy_and_charge_batteries_never_mix_units_and_handle_u64_max() {
-    let tmp_cross = TempSysfs::new("cross-pair");
+    let tmp_cross = PrivateStage::in_runtime("cross-pair").unwrap();
     write_entry(tmp_cross.path(), "BAT_CROSS", &[("type", "Battery\n"), ("energy_now", "5000000\n"), ("charge_full", "10000000\n"), ("status", "Discharging\n")]);
     assert_eq!(probe_battery_status_in(tmp_cross.path()), None);
 
-    let tmp_mixed = TempSysfs::new("mixed-units");
+    let tmp_mixed = PrivateStage::in_runtime("mixed-units").unwrap();
     write_entry(tmp_mixed.path(), "BAT_WH", &[("type", "Battery\n"), ("energy_now", "16000000\n"), ("energy_full", "80000000\n"), ("status", "Discharging\n")]);
     write_entry(tmp_mixed.path(), "BAT_AH", &[("type", "Battery\n"), ("charge_now", "3200000\n"), ("charge_full", "4000000\n"), ("status", "Discharging\n")]);
     let st_mixed = probe_battery_status_in(tmp_mixed.path()).expect("mixed energy and charge");
     assert_eq!(st_mixed.percent, 50);
 
-    let tmp_max = TempSysfs::new("u64-max");
+    let tmp_max = PrivateStage::in_runtime("u64-max").unwrap();
     let max_s = format!("{}\n", u64::MAX);
     write_entry(tmp_max.path(), "BAT_MAX0", &[("type", "Battery\n"), ("energy_now", &max_s), ("energy_full", &max_s), ("status", "Full\n")]);
     write_entry(tmp_max.path(), "BAT_MAX1", &[("type", "Battery\n"), ("energy_now", &max_s), ("energy_full", &max_s), ("status", "Full\n")]);
@@ -536,33 +510,33 @@ fn mixed_energy_and_charge_batteries_never_mix_units_and_handle_u64_max() {
 #[test]
 fn bounded_sysfs_read_exact_limit_caps_and_symlink_dir() {
     // Exactly MAX_SYSFS_ATTR_BYTES bytes is accepted; +1 byte is rejected.
-    let tmp_exact = TempSysfs::new("exact-cap");
+    let tmp_exact = PrivateStage::in_runtime("exact-cap").unwrap();
     let exact_cap = format!("{}{}", " ".repeat(MAX_SYSFS_ATTR_BYTES - 2), "42");
     assert_eq!(exact_cap.len(), MAX_SYSFS_ATTR_BYTES);
     write_entry(tmp_exact.path(), "BAT_EXACT", &[("type", "Battery\n"), ("capacity", &exact_cap)]);
     assert_eq!(probe_battery_status_in(tmp_exact.path()).map(|s| s.percent), Some(42));
 
-    let tmp_big = TempSysfs::new("oversized");
+    let tmp_big = PrivateStage::in_runtime("oversized").unwrap();
     let oversized_type = format!("Battery{}", "x".repeat(MAX_SYSFS_ATTR_BYTES));
     let oversized_cap = format!("50{}", " ".repeat(MAX_SYSFS_ATTR_BYTES));
     write_entry(tmp_big.path(), "BAT_BIG_TYPE", &[("type", &oversized_type), ("capacity", "50\n")]);
     write_entry(tmp_big.path(), "BAT_BIG_CAP", &[("type", "Battery\n"), ("capacity", &oversized_cap)]);
     assert_eq!(probe_battery_status_in(tmp_big.path()), None);
 
-    let tmp_cap = TempSysfs::new("entry-cap");
+    let tmp_cap = PrivateStage::in_runtime("entry-cap").unwrap();
     for i in 0..(MAX_POWER_SUPPLY_ENTRIES + 8) {
         write_entry(tmp_cap.path(), &format!("BAT_{i:03}"), &[("type", "Battery\n"), ("capacity", "40\n"), ("status", "Discharging\n")]);
     }
     assert_eq!(probe_battery_status_in(tmp_cap.path()).map(|s| s.percent), Some(40));
 
-    let tmp_bat = TempSysfs::new("max-bat");
+    let tmp_bat = PrivateStage::in_runtime("max-bat").unwrap();
     for i in 0..(MAX_BATTERIES + 4) {
         write_entry(tmp_bat.path(), &format!("BAT_{i:02}"), &[("type", "Battery\n"), ("capacity", "60\n"), ("status", "Discharging\n")]);
     }
     assert_eq!(probe_battery_status_in(tmp_bat.path()).map(|s| s.percent), Some(60));
 
     // Symlinked BAT* directory (matching real /sys/class/power_supply layout) must still be probed.
-    let tmp_sym = TempSysfs::new("symlink");
+    let tmp_sym = PrivateStage::in_runtime("symlink").unwrap();
     let target = tmp_sym.path().join("real_device");
     let sys_root = tmp_sym.path().join("power_supply");
     fs::create_dir_all(&sys_root).expect("mkdir sys_root");

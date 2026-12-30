@@ -1,6 +1,7 @@
 //! Quick Deck tests covering MPRIS time/art validation, LRU-4 album art caching,
 //! per-app mixer signatures/copy, and mic-mute / MPRIS2 widget wiring.
 
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 use std::path::PathBuf;
 
 use gtk4::prelude::*;
@@ -52,9 +53,9 @@ fn mpris_time_formatting_and_safe_local_art_validation() {
     assert_eq!(validate_local_art_path("file:///tmp"), None);
 
     // Valid temp local PNG with percent-encoded space
-    let dir = std::env::temp_dir().join(format!("niridesk-art-test-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir_guard = PrivateStage::in_runtime("art-test").unwrap();
+    let dir = dir_guard.path().to_owned();
+
     let img_path = dir.join("cover art.png");
     std::fs::write(&img_path, b"stub-png").unwrap();
 
@@ -62,7 +63,6 @@ fn mpris_time_formatting_and_safe_local_art_validation() {
     assert_eq!(validate_local_art_path(&url), Some(img_path.clone()));
     let localhost_url = format!("file://localhost{}/cover%20art.png", dir.display());
     assert_eq!(validate_local_art_path(&localhost_url), Some(img_path));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -535,7 +535,6 @@ fn quick_deck_untrusted_sink_preserves_raw_id_and_copy_purity() {
         }
     });
 }
-
 
 #[test]
 fn deck_reads_only_on_demand_and_pins_the_display_of_slider_events() {

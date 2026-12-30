@@ -7,6 +7,7 @@
 //! - **Explicitly does NOT own**: Mirrorlist or `61-niridesk-user-env.conf` tests
 //!   (`mirror_and_env.rs`).
 
+use crate::fs_safe::transaction::PrivateStage;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -22,7 +23,6 @@ use super::super::{
     BUNDLE_FORMAT_VERSION, BUNDLE_MANIFEST_FILENAME, PortableBundleStatus as Status,
     PortableScope as Scope, USER_ENV_DROPIN_REL_PATH,
 };
-use super::unique_tmp_dir;
 use crate::db::sha256_hex;
 use crate::system_ops::{SystemOpsError, current_unix_ms};
 
@@ -88,7 +88,8 @@ fn make_roots(base: &Path) -> PortableBundleRoots {
 
 #[tokio::test]
 async fn bundle_raw_tar_rejects_traversal_absolute_duplicate_excluded_and_link_types() {
-    let tmp = unique_tmp_dir("bundle-raw-tarslip");
+    let tmp_guard = PrivateStage::in_runtime("bundle-raw-tarslip").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     let dst_roots = make_roots(&tmp.join("dst"));
     let body = b"{}";
     let m_bytes = manifest_bytes_for(
@@ -240,13 +241,12 @@ async fn bundle_raw_tar_rejects_traversal_absolute_duplicate_excluded_and_link_t
             "expected duplicate Validation error for {tag}, got {err:?}"
         );
     }
-
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[tokio::test]
 async fn bundle_manifest_integrity_jsonc_and_dst_symlink_guards() {
-    let tmp = unique_tmp_dir("bundle-manifest-edge");
+    let tmp_guard = PrivateStage::in_runtime("bundle-manifest-edge").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     let dst_roots = make_roots(&tmp.join("dst"));
     let ok_json = br#"{"preset":"sora"}"#;
     let ok_env = b"EDITOR=nvim\n";
@@ -608,6 +608,4 @@ async fn bundle_manifest_integrity_jsonc_and_dst_symlink_guards() {
     let state_out = clean_roots.state_dir.join("appearance.json");
     let state_mode = fs::metadata(&state_out).unwrap().permissions().mode() & 0o777;
     assert_eq!(state_mode, 0o600);
-
-    let _ = fs::remove_dir_all(&tmp);
 }

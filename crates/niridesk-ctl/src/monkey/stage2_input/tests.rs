@@ -605,10 +605,8 @@ fn parse_focused_window_id_matrix_handles_utf8_controls_bidi_and_malformed_json(
 
 #[tokio::test]
 async fn query_niri_focused_window_at_nonexistent_socket_returns_none() {
-    let missing = std::env::temp_dir().join(format!(
-        "niridesk-ctl-missing-sock-{}.sock",
-        std::process::id()
-    ));
+    let fixture = niridesk_fs::sockets::SocketWorkspace::for_listener().unwrap();
+    let missing = fixture.join("missing.sock");
     assert_eq!(
         query_niri_focused_window_at(&missing, Duration::from_millis(100)).await,
         None

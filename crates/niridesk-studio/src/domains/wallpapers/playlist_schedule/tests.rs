@@ -2,9 +2,7 @@
 //! candidate filtering, sanitizer hardening, and single-language copy hygiene.
 
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::PathBuf;
 
 use niridesk_ipc::UiLocale;
 use niridesk_sys::wallpaper_engine::pick_next_anti_repeat;
@@ -38,36 +36,7 @@ const ALL_17_BIDI_CHARS: [char; 17] = [
     '\u{FEFF}',
 ];
 
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
-
-struct ScopedTempDir {
-    path: PathBuf,
-}
-
-impl ScopedTempDir {
-    fn new(prefix: &str) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "niridesk-{prefix}-{}-{nanos}-{seq}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp test dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for ScopedTempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 
 const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -476,7 +445,7 @@ fn playlist_config_serde_defaults_and_raii_file_roundtrip() {
     let empty_json = serde_json::to_string(&from_empty).expect("serialize default");
     assert!(!empty_json.contains("recent_history"));
 
-    let tmp = ScopedTempDir::new("playlist-cfg-rt");
+    let tmp = PrivateStage::in_runtime("playlist-cfg-rt").unwrap();
     let file_path = tmp.path().join("playlist.json");
     let cfg = WallpaperPlaylistConfig {
         enabled: true,

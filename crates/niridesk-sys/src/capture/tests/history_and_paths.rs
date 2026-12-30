@@ -1,7 +1,7 @@
 //! Color swatch history ring buffer, atomic collision-free capture paths,
 //! and `niridesk-capture` JSON/path validation tests.
 
-use std::env;
+use crate::fs_safe::transaction::PrivateStage;
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -12,17 +12,14 @@ use super::super::screenshot::{
     parse_niridesk_capture_region_output,
 };
 use super::super::*;
-use super::{unique_test_dir, write_bytes_atomic};
+use super::write_bytes_atomic;
 use crate::db::StateStore;
 
 #[test]
 fn color_swatches_ring_buffer_caps_at_24_and_syncs_json() {
     let store = StateStore::open_in_memory().unwrap();
-    let tmp_json = env::temp_dir().join(format!(
-        "niridesk-swatches-{}-{}.json",
-        std::process::id(),
-        current_unix_ms()
-    ));
+    let swatches = PrivateStage::in_runtime("swatches").unwrap();
+    let tmp_json = swatches.path().join("swatches.json");
 
     for idx in 0..30_u8 {
         let swatch =
@@ -39,18 +36,12 @@ fn color_swatches_ring_buffer_caps_at_24_and_syncs_json() {
     let json_loaded = load_swatches_json(&tmp_json);
     assert_eq!(json_loaded.len(), 24);
     assert_eq!(json_loaded[0].info.hex, "#1DC5BB");
-
-    let _ = fs::remove_file(&tmp_json);
 }
 
 #[test]
 fn unique_capture_path_avoids_collisions_and_atomic_write_leaves_zero_tmp_residue() {
-    let dir = env::temp_dir().join(format!(
-        "niridesk-cap-unique-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir_guard = PrivateStage::in_runtime("cap-unique").unwrap();
+    let dir = dir_guard.path().to_owned();
 
     let p1 = unique_capture_path(&dir, "Screenshot", "png");
     write_bytes_atomic(&p1, b"png-1").unwrap();
@@ -66,7 +57,6 @@ fn unique_capture_path_avoids_collisions_and_atomic_write_leaves_zero_tmp_residu
         .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
         .count();
     assert_eq!(leftover_tmps, 0);
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -165,12 +155,8 @@ fn niridesk_capture_cli_args_and_json_contract_handle_region_edit_ocr_and_cancel
 
 #[test]
 fn load_swatches_json_rejects_symlink_and_oversize_files() {
-    let tmp = std::env::temp_dir().join(format!(
-        "niridesk-swatches-guard-test-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).expect("create temp dir");
+    let tmp_guard = PrivateStage::in_runtime("swatches-guard-test").unwrap();
+    let tmp = tmp_guard.path().to_owned();
 
     let real = tmp.join("swatches.json");
     let sample = vec![PickedColorSwatch::from_rgba(12, 34, 56, 255, 1_700_000_000)];
@@ -185,8 +171,6 @@ fn load_swatches_json_rejects_symlink_and_oversize_files() {
     let big = tmp.join("big.json");
     std::fs::write(&big, vec![b' '; 260 * 1024]).expect("write oversize swatches");
     assert!(load_swatches_json(&big).is_empty());
-
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[test]
@@ -201,8 +185,8 @@ fn color_swatch_alpha_upsert_dedup_and_json_edge_cases() {
     assert_eq!(translucent.rgb_css, "rgba(57, 197, 187, 0.50)");
     assert_eq!(translucent.picked_at_ms, 1234);
 
-    let tmp = unique_test_dir("swatch-edge");
-    fs::create_dir_all(&tmp).expect("create swatch temp dir");
+    let tmp_guard = PrivateStage::in_runtime("swatch-edge").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     let mirror = tmp.join("swatches.json");
     let store = StateStore::open_in_memory().expect("open in-memory store");
 
@@ -238,8 +222,6 @@ fn color_swatch_alpha_upsert_dedup_and_json_edge_cases() {
     assert_eq!(truncated.len(), 24);
     assert_eq!(truncated[0].info.r, 0);
     assert_eq!(truncated[23].info.r, 23);
-
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]

@@ -218,36 +218,12 @@ pub fn probe_topology_in(
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::symlink;
-    use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
     use super::*;
-
-    struct TempDirGuard(PathBuf);
-    impl Drop for TempDirGuard {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn make_temp_dir(tag: &str) -> TempDirGuard {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "niridesk-topo-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp dir");
-        TempDirGuard(dir)
-    }
 
     #[test]
     fn read_string_bounded_enforces_limit_utf8_and_follows_symlinks() {
-        let tmp = make_temp_dir("bounded");
-        let exact = tmp.0.join("exact");
+        let tmp = niridesk_fs::transaction::PrivateStage::in_runtime("bounded").unwrap();
+        let exact = tmp.path().join("exact");
         fs::write(&exact, "abcd").expect("write exact");
         assert_eq!(
             read_string_bounded(&exact, 4).expect("exact limit"),
@@ -257,12 +233,12 @@ mod tests {
         let err = read_string_bounded(&exact, 3).expect_err("oversize must fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
-        let bad_utf8 = tmp.0.join("bad_utf8");
+        let bad_utf8 = tmp.path().join("bad_utf8");
         fs::write(&bad_utf8, [0xff, 0xfe]).expect("write bad utf8");
         let err = read_string_bounded(&bad_utf8, 16).expect_err("invalid utf8 must fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
-        let link = tmp.0.join("link");
+        let link = tmp.path().join("link");
         symlink(&exact, &link).expect("create symlink");
         assert_eq!(
             read_string_bounded(&link, 16).expect("symlink must follow"),
@@ -270,7 +246,7 @@ mod tests {
         );
 
         assert_eq!(read_trimmed(&link).as_deref(), Some("abcd"));
-        let missing = read_string_bounded(&tmp.0.join("missing"), 16).expect_err("missing");
+        let missing = read_string_bounded(&tmp.path().join("missing"), 16).expect_err("missing");
         assert_eq!(missing.kind(), io::ErrorKind::NotFound);
     }
 }

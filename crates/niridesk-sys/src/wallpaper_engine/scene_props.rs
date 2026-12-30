@@ -335,23 +335,16 @@ fn strip_simple_html_tags(input: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::env;
+    use crate::fs_safe::transaction::PrivateStage;
     use std::fs;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::super::state::WallpaperStateFile;
     use super::*;
 
     #[test]
     fn parse_scene_properties_and_state_round_trip_work() {
-        let tmp = env::temp_dir().join(format!(
-            "niridesk-wp-scene-props-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let tmp_guard = PrivateStage::in_runtime("wp-scene-props").unwrap();
+        let tmp = tmp_guard.path().to_owned();
         let scene_dir = tmp.join("scene_xray");
         fs::create_dir_all(&scene_dir).unwrap();
         let pj = "\u{feff}{
@@ -390,18 +383,14 @@ mod tests {
         assert!(st.reset_scene_properties("/wp/3093693276"));
         assert!(st.scene_properties_for("/wp/3093693276").is_empty());
 
-        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn parse_scene_properties_rejects_oversized_and_symlinked_manifests() {
         use std::os::unix::fs::symlink;
 
-        let tmp = env::temp_dir().join(format!(
-            "niridesk-wp-scene-bounds-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&tmp);
+        let tmp_guard = PrivateStage::in_runtime("wp-scene-bounds").unwrap();
+        let tmp = tmp_guard.path().to_owned();
 
         let big_dir = tmp.join("big_proj");
         fs::create_dir_all(&big_dir).unwrap();
@@ -420,17 +409,13 @@ mod tests {
         symlink(&outside, sym_dir.join("project.json")).unwrap();
         assert!(parse_scene_properties(&sym_dir).is_empty());
 
-        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn parse_scene_properties_strips_bidi_controls_and_rejects_non_finite_sliders() {
-        let tmp = env::temp_dir().join(format!(
-            "niridesk-wp-scene-bidi-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp).unwrap();
+        let tmp_guard = PrivateStage::in_runtime("wp-scene-bidi").unwrap();
+        let tmp = tmp_guard.path().to_owned();
+
         let bidi = "\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}";
         let pj = format!(
             r#"{{
@@ -460,6 +445,6 @@ mod tests {
             ScenePropertyKind::Combo { options, .. } => assert_eq!(options[0].label, "A"),
             other => panic!("expected combo, got {other:?}"),
         }
-        let _ = fs::remove_dir_all(&tmp);
+
     }
 }

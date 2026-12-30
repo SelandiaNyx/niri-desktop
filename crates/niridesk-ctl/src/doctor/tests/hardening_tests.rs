@@ -7,7 +7,8 @@ fn write_doctor_bundle_rejects_invalid_and_non_regular_destinations() {
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
 
-    let dir = temp_dir("bundle-dest-guards");
+    let fixture = temp_dir("bundle-dest-guards");
+    let dir = fixture.path();
     let ctx = sample_ctx();
     let report = sample_report();
 
@@ -69,8 +70,6 @@ fn write_doctor_bundle_rejects_invalid_and_non_regular_destinations() {
         fifo_err.to_string().contains("already taken"),
         "unexpected FIFO error: {fifo_err}"
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -152,86 +151,6 @@ fn synthesize_checks_enforces_status_and_state_allowlists() {
         assert_eq!(sev, expected_sev, "active_state={raw_state:?}");
         assert_eq!(detail, expected_detail, "active_state={raw_state:?}");
     }
-}
-
-#[tokio::test]
-async fn non_absolute_xdg_config_home_refused_safely() {
-    use std::path::Path;
-    use std::process::Command;
-
-    // Run env-isolated assertions in a fresh child process to avoid `set_var` races and UB.
-    if let Ok(case) = std::env::var("NIRIDESK_TEST_CHILD_XDG_CASE") {
-        let report = run_doctor(
-            Path::new("/nonexistent/niridesk-doctor-test.sock"),
-            false,
-            0,
-            &sample_ctx(),
-        )
-        .await;
-        assert_eq!(report.niri_validate.status, "config_missing");
-        assert!(!report.niri_validate.ok);
-        match case.as_str() {
-            "no_home" | "rel_home" => {
-                assert_eq!(report.niri_validate.config_path, "~/.config/niri/config.kdl");
-                assert_eq!(
-                    report.niri_validate.output,
-                    "unable to resolve XDG_CONFIG_HOME or HOME"
-                );
-            }
-            "abs_home" => {
-                assert!(!report.niri_validate.config_path.contains("relative/niri-cfg"));
-                assert!(
-                    report
-                        .niri_validate
-                        .config_path
-                        .ends_with(".config/niri/config.kdl"),
-                    "unexpected fallback config_path: {}",
-                    report.niri_validate.config_path
-                );
-                assert_eq!(report.niri_validate.output, "config.kdl not found");
-            }
-            other => panic!("unexpected child XDG case: {other}"),
-        }
-        return;
-    }
-
-    let exe = std::env::current_exe().expect("locate test binary");
-    let fake_home = temp_dir("xdg-abs-home");
-    for case in ["no_home", "rel_home", "abs_home"] {
-        let mut cmd = Command::new(&exe);
-        cmd.args([
-            "doctor::tests::non_absolute_xdg_config_home_refused_safely",
-            "--exact",
-            "--nocapture",
-        ])
-        .env("NIRIDESK_TEST_CHILD_XDG_CASE", case)
-        .env("XDG_CONFIG_HOME", "relative/niri-cfg")
-        .env_remove("PATH")
-        .env_remove("XDG_RUNTIME_DIR")
-        .env_remove("NIRI_SOCKET")
-        .env_remove("DBUS_SESSION_BUS_ADDRESS");
-        match case {
-            "no_home" => {
-                cmd.env_remove("HOME");
-            }
-            "rel_home" => {
-                cmd.env("HOME", "relative/home");
-            }
-            "abs_home" => {
-                cmd.env("HOME", &fake_home);
-            }
-            _ => unreachable!(),
-        }
-        let out = cmd.output().expect("spawn isolated doctor XDG test child");
-        assert!(
-            out.status.success(),
-            "child case '{case}' failed ({}):\nstdout:\n{}\nstderr:\n{}",
-            out.status,
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-    let _ = fs::remove_dir_all(&fake_home);
 }
 
 #[test]

@@ -17,3 +17,6 @@ glib = { workspace = true }
 pango = { workspace = true }
 niridesk-design = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+niridesk-fs = { workspace = true }

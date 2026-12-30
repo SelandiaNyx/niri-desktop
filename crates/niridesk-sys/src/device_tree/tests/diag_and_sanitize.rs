@@ -1,7 +1,7 @@
 //! Diagnostic redaction, Bidi/control sanitization, and app launch profile tests.
 
+use crate::fs_safe::transaction::PrivateStage;
 use super::super::*;
-use super::unique_temp_dir;
 use std::collections::BTreeMap;
 use std::fs;
 
@@ -46,7 +46,8 @@ USB: 3-10.4 (1532:00c5) 480 Mbps
 
 #[test]
 fn app_launch_profiles_validate_env_vars_and_roundtrip_atomically() {
-    let tmp = unique_temp_dir("niridesk-launch-profiles");
+    let tmp_guard = PrivateStage::in_runtime("launch-profiles").unwrap();
+    let tmp = tmp_guard.path().to_owned();
 
     assert!(validate_env_var_name("PROTON_ENABLE_WAYLAND").is_ok());
     assert!(validate_env_var_name("_GL_SYNC_TO_VBLANK").is_ok());
@@ -89,8 +90,6 @@ fn app_launch_profiles_validate_env_vars_and_roundtrip_atomically() {
     assert!(evil.gamemode);
     assert_eq!(evil.custom_env.len(), 1);
     assert_eq!(evil.custom_env.get("GOOD_VAR").map(String::as_str), Some("1"));
-
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]
@@ -124,7 +123,8 @@ fn hardens_hwdata_utf8_boundaries_bidi_sanitization_and_profile_ids() {
     assert_eq!(clean, "PCI:\t0000:01:00.0[31m\nUSB: 1532:00c5\n");
 
     // PCIe / USB probes sanitize `pci.ids`/`usb.ids` names and skip Bidi-spoofed directory names.
-    let tmp = unique_temp_dir("niridesk-hw-bidi");
+    let tmp_guard = PrivateStage::in_runtime("hw-bidi").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     let pci_root = tmp.join("pci");
     let dev_dir = pci_root.join("0000:02:00.0");
     let evil_dir = pci_root.join("0000:02:00.1\u{202E}");
@@ -161,8 +161,6 @@ fn hardens_hwdata_utf8_boundaries_bidi_sanitization_and_profile_ids() {
     let loaded = load_app_launch_profiles(&tmp);
     assert_eq!(loaded.len(), 1);
     assert!(loaded.contains_key("good.desktop"));
-
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]
@@ -331,7 +329,8 @@ fn launch_profiles_env_var_filtering_and_validation_edge_cases() {
         );
     }
 
-    let tmp = unique_temp_dir("niridesk-launch-edges");
+    let tmp_guard = PrivateStage::in_runtime("launch-edges").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     assert!(load_app_launch_profiles(&tmp.join("missing")).is_empty());
 
     // `desktop_id` bounds: empty, slash, 257-byte, control, Bidi rejected; 256-byte & trim ok
@@ -377,6 +376,4 @@ fn launch_profiles_env_var_filtering_and_validation_edge_cases() {
     let mut bad_prof = AppLaunchProfile::default();
     bad_prof.custom_env.insert("LD_PRELOAD".into(), "/bad.so".into());
     assert!(validate_app_launch_profile(&bad_prof).is_err());
-
-    let _ = fs::remove_dir_all(&tmp);
 }

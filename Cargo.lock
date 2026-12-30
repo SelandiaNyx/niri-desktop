@@ -1189,6 +1189,7 @@ dependencies = [
  "gdk-pixbuf",
  "glib",
  "niridesk-design",
+ "niridesk-fs",
  "pango",
  "thiserror 2.0.21",
 ]
@@ -1255,6 +1256,7 @@ version = "0.2.0"
 dependencies = [
  "gtk4",
  "libc",
+ "niridesk-fs",
  "serde",
  "thiserror 2.0.21",
  "toml 0.8.23",
@@ -1356,6 +1358,7 @@ version = "0.2.0"
 dependencies = [
  "libc",
  "niridesk-design",
+ "niridesk-fs",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -1483,6 +1486,7 @@ name = "niridesk-wayland"
 version = "0.2.0"
 dependencies = [
  "libc",
+ "niridesk-fs",
  "thiserror 2.0.21",
  "tracing",
  "wayland-client",

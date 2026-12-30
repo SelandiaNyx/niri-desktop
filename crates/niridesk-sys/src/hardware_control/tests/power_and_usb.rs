@@ -1,14 +1,15 @@
 //! Isolated runtime ZRAM readback and configuration validation. No battery,
 //! service, USB or system policy depends on reading swap information.
 
+use crate::fs_safe::transaction::PrivateStage;
 use super::super::{ZRAM_GENERATOR_DROPIN_PATH, power_probe::probe_zram0_runtime_in};
-use super::unique_tmp_dir;
 use crate::system_ops::validate_ini_or_conf_text;
 use std::fs;
 
 #[test]
 fn runtime_zram_does_not_fall_back_to_the_next_boot_configuration() {
-    let tmp = unique_tmp_dir("power");
+    let tmp_guard = PrivateStage::in_runtime("power").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     let zram0_sys = tmp.join("zram0");
     assert_eq!(probe_zram0_runtime_in(&zram0_sys), (None, None));
     fs::create_dir_all(&zram0_sys).unwrap();
@@ -33,7 +34,6 @@ fn runtime_zram_does_not_fall_back_to_the_next_boot_configuration() {
         fs::write(zram0_sys.join("disksize"), value).unwrap();
         assert_eq!(probe_zram0_runtime_in(&zram0_sys), (None, None));
     }
-    fs::remove_dir_all(&tmp).unwrap();
 }
 
 #[test]

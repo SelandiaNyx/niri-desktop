@@ -163,23 +163,16 @@ pub fn set_app_launch_profile(
 
 #[cfg(test)]
 mod tests {
+    use crate::fs_safe::transaction::PrivateStage;
     use super::super::{APP_LAUNCH_PROFILES_FILENAME, MAX_PROFILE_JSON_BYTES};
     use std::os::unix::fs::symlink;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
 
     #[test]
     fn rejects_symlinked_launch_profiles_on_read() -> std::io::Result<()> {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!(
-            "niridesk-launch-prof-sym-{}-{nanos}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir)?;
+        let dir_guard = PrivateStage::in_runtime("launch-prof-sym").unwrap();
+        let dir = dir_guard.path().to_owned();
 
         let profile_path = dir.join(APP_LAUNCH_PROFILES_FILENAME);
         let real_path = dir.join("real_profiles.json");
@@ -206,7 +199,6 @@ mod tests {
             true,
         )
         .is_ok_and(|bytes| bytes.as_slice() == payload.as_slice());
-        let _ = std::fs::remove_dir_all(&dir);
 
         assert!(
             regular_loaded.contains_key("steam.desktop"),

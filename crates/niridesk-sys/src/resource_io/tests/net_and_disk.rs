@@ -14,11 +14,11 @@ use super::super::*;
 #[test]
 fn parses_proc_net_dev_and_computes_interface_deltas_excluding_loopback() {
     let tmp = TempRoot::new("net");
-    let sys_net = tmp.0.join("sys_net");
-    let proc_net_dev = tmp.0.join("proc_net_dev");
-    let proc_diskstats = tmp.0.join("proc_diskstats");
-    let sys_block = tmp.0.join("sys_block");
-    let sys_nvme = tmp.0.join("sys_nvme");
+    let sys_net = tmp.path().join("sys_net");
+    let proc_net_dev = tmp.path().join("proc_net_dev");
+    let proc_diskstats = tmp.path().join("proc_diskstats");
+    let sys_block = tmp.path().join("sys_block");
+    let sys_nvme = tmp.path().join("sys_nvme");
     fs::create_dir_all(&sys_block).unwrap();
     fs::create_dir_all(&sys_nvme).unwrap();
 
@@ -106,11 +106,11 @@ docker0: 9000000   9000    0    0    0     0          0         0 9000000   9000
 #[test]
 fn discovers_physical_disks_via_sys_block_and_computes_diskstats_rates_and_iops() {
     let tmp = TempRoot::new("disk");
-    let sys_net = tmp.0.join("sys_net");
-    let proc_net_dev = tmp.0.join("proc_net_dev");
-    let proc_diskstats = tmp.0.join("proc_diskstats");
-    let sys_block = tmp.0.join("sys_block");
-    let sys_nvme = tmp.0.join("sys_nvme");
+    let sys_net = tmp.path().join("sys_net");
+    let proc_net_dev = tmp.path().join("proc_net_dev");
+    let proc_diskstats = tmp.path().join("proc_diskstats");
+    let sys_block = tmp.path().join("sys_block");
+    let sys_nvme = tmp.path().join("sys_nvme");
     fs::create_dir_all(&sys_net).unwrap();
     fs::write(&proc_net_dev, "").unwrap();
 
@@ -191,7 +191,7 @@ fn discovers_physical_disks_via_sys_block_and_computes_diskstats_rates_and_iops(
 #[test]
 fn inspects_process_io_fds_bound_256_and_resolves_tcp_udp_sockets() {
     let tmp = TempRoot::new("proc");
-    let proc_root = &tmp.0;
+    let proc_root = tmp.path();
     let pid_dir = proc_root.join("4242");
     let fd_dir = pid_dir.join("fd");
     let net_dir = pid_dir.join("net");
@@ -312,18 +312,18 @@ fn handles_eacces_permission_boundary_in_temp_fixture() {
     let tmp = TempRoot::new("eacces");
     // PID 1 may be an ordinary user process inside a namespace. Exercise
     // both outcomes using an explicit proc root instead of probing host init.
-    let pid_dir = tmp.0.join("1");
+    let pid_dir = tmp.path().join("1");
     let io_path = pid_dir.join("io");
     let fd_dir = pid_dir.join("fd");
     fs::create_dir_all(&fd_dir).unwrap();
     fs::write(&io_path, "rchar: 0\nwchar: 0\nsyscr: 0\nsyscw: 0\nread_bytes: 100\nwrite_bytes: 0\ncancelled_write_bytes: 0\n").unwrap();
-    let readable = inspect_process_resources_in(1, &tmp.0);
+    let readable = inspect_process_resources_in(1, tmp.path());
     assert!(matches!(readable.io, ProcessIoAccess::Available(_)));
     assert!(matches!(readable.fds, ProcessFdAccess::Available(_)));
     fs::set_permissions(&io_path, fs::Permissions::from_mode(0o000)).unwrap();
     fs::set_permissions(&fd_dir, fs::Permissions::from_mode(0o000)).unwrap();
 
-    let res = inspect_process_resources_in(1, &tmp.0);
+    let res = inspect_process_resources_in(1, tmp.path());
     // Restore permissions before drop cleanup
     let _ = fs::set_permissions(&io_path, fs::Permissions::from_mode(0o644));
     let _ = fs::set_permissions(&fd_dir, fs::Permissions::from_mode(0o755));

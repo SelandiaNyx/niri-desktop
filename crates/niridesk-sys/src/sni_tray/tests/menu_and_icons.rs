@@ -243,7 +243,7 @@ fn sanitizes_bidi_controls_and_caps_menu_tooltip_proc_and_service_fields() {
     let root = TempProcRoot::new("bidi");
     root.write_pid(200, "app\u{202E}name\u{2066}", &[], None);
     assert_eq!(
-        resolve_process_name_from_proc_in(&root.0, 200).as_deref(),
+        resolve_process_name_from_proc_in(root.path(), 200).as_deref(),
         Some("appname")
     );
 
@@ -270,8 +270,8 @@ fn icon_paths_reject_traversal_non_images_and_symlinks() {
     #[cfg(unix)]
     {
         let root = TempProcRoot::new("sym");
-        let real_dir = root.0.join("real_theme");
-        let link_dir = root.0.join("link_theme");
+        let real_dir = root.path().join("real_theme");
+        let link_dir = root.path().join("link_theme");
         let real_png = real_dir.join("ok.png");
         let link_png = real_dir.join("sym.png");
         std::fs::create_dir_all(&real_dir).unwrap();

@@ -116,40 +116,17 @@ pub(crate) fn decode_file_to_rgba_bounded(
 mod tests {
     use super::decode_file_to_rgba_bounded;
     use std::os::unix::fs::symlink;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    static SEQ: AtomicU64 = AtomicU64::new(1);
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new() -> Self {
-            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "niridesk-pixbuf-rgba-{}-{seq}",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).expect("create temp dir");
-            Self(path)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    use niridesk_sys::fs_safe::transaction::PrivateStage;
 
     #[test]
     fn decode_file_to_rgba_bounded_decodes_regular_and_rejects_symlink_and_oversized() {
-        let dir = TempDir::new();
+        let dir = PrivateStage::in_runtime("shell-pixbuf").unwrap();
         // Minimal 1x1 red binary PPM (P6) decoded cleanly without PNG/zlib overhead.
         let ppm = b"P6\n1 1\n255\n\xff\x00\x00";
-        let regular = dir.0.join("pixel.ppm");
-        let link = dir.0.join("pixel-link.ppm");
-        let empty = dir.0.join("empty.ppm");
+        let regular = dir.path().join("pixel.ppm");
+        let link = dir.path().join("pixel-link.ppm");
+        let empty = dir.path().join("empty.ppm");
         std::fs::write(&regular, ppm).expect("write ppm");
         std::fs::write(&empty, b"").expect("write empty");
         symlink(&regular, &link).expect("create symlink");
@@ -163,6 +140,6 @@ mod tests {
         assert_eq!(decode_file_to_rgba_bounded(&link, 16, 16, 1024), None);
         assert_eq!(decode_file_to_rgba_bounded(&empty, 16, 16, 1024), None);
         assert_eq!(decode_file_to_rgba_bounded(&regular, 16, 16, 4), None);
-        assert_eq!(decode_file_to_rgba_bounded(&dir.0, 16, 16, 1024), None);
+        assert_eq!(decode_file_to_rgba_bounded(dir.path(), 16, 16, 1024), None);
     }
 }

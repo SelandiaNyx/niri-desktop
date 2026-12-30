@@ -1,10 +1,7 @@
 //! Network parsing, dual-stack DNS leak checks, and isolated service targets.
 
-use std::env;
+use crate::fs_safe::transaction::PrivateStage;
 use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::probe_and_parse::probe_network_interfaces_fallback;
 use super::*;
@@ -258,15 +255,8 @@ GENERAL.CONNECTION:
 
 #[test]
 fn fallback_probe_reads_sys_net_and_resolv_conf_cleanly() {
-    static SEQ: AtomicU64 = AtomicU64::new(1);
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis());
-    let root: PathBuf = env::temp_dir().join(format!(
-        "niridesk-net-fallback-{}-{ts}-{seq}",
-        std::process::id()
-    ));
+    let root_guard = PrivateStage::in_runtime("net-fallback").unwrap();
+    let root = root_guard.path().to_owned();
     let sys_net = root.join("sys/class/net");
     fs::create_dir_all(sys_net.join("lo")).unwrap();
     fs::create_dir_all(sys_net.join("eth0/device")).unwrap();
@@ -283,8 +273,6 @@ fn fallback_probe_reads_sys_net_and_resolv_conf_cleanly() {
     assert_eq!(out[0].state, "up");
     assert_eq!(out[0].mac.as_deref(), Some("aa:bb:cc:dd:ee:ff"));
     assert_eq!(out[0].dns_servers, vec!["8.8.8.8", "8.8.4.4"]);
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]

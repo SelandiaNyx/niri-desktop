@@ -4,9 +4,9 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use niridesk_ipc::StudioTab;
@@ -26,8 +26,6 @@ use super::studio_supervisor::{
 };
 
 type LaunchArgs = Vec<String>;
-
-static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const fn str_eq(a: &str, b: &str) -> bool {
     let (ab, bb) = (a.as_bytes(), b.as_bytes());
@@ -85,31 +83,7 @@ const _: () = {
     }
 };
 
-/// RAII temporary directory scoped under `std::env::temp_dir()`.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "niridesk-launchers-{label}-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create RAII temp dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 
 fn write_file_with_mode(path: &Path, mode: u32) {
     fs::write(path, b"#!/bin/sh\n").expect("write mock binary");
@@ -187,7 +161,7 @@ async fn studio_supervisor_ephemeral_mode_and_cold_spawn_predicate() {
 
 #[test]
 fn is_safe_abs_dir_and_executable_enforce_traversal_control_and_mode_rules() {
-    let tmp = TempDir::new("safe-abs");
+    let tmp = PrivateStage::in_runtime("safe-abs").unwrap();
     let exec_file = tmp.path().join("ok-bin");
     let non_exec = tmp.path().join("non-exec");
     let dir_exec = tmp.path().join("dir-with-exec");
@@ -240,7 +214,7 @@ fn is_safe_abs_dir_and_executable_enforce_traversal_control_and_mode_rules() {
 
 #[test]
 fn resolve_binary_and_executable_in_path_validate_modes_dirs_and_names() {
-    let tmp = TempDir::new("resolve");
+    let tmp = PrivateStage::in_runtime("resolve").unwrap();
     let (sibling, path_bin) = (tmp.path().join("sibling"), tmp.path().join("path"));
     let traversal = tmp.path().join("sub").join("..").join("sibling");
     fs::create_dir_all(&sibling).unwrap();
@@ -294,7 +268,7 @@ fn resolve_binary_and_executable_in_path_validate_modes_dirs_and_names() {
 
 #[test]
 fn build_studio_launch_spec_covers_scope_direct_warm_tabs_cards_and_quoting() {
-    let tmp = TempDir::new("spec");
+    let tmp = PrivateStage::in_runtime("spec").unwrap();
     let bin = tmp.path().join("niridesk-studio");
     let (p_exec_dir, p_noexec_dir) = (tmp.path().join("bin"), tmp.path().join("bin-noexec"));
     fs::create_dir_all(&p_exec_dir).unwrap();
@@ -412,7 +386,7 @@ async fn ephemeral_capture_helpers_and_screen_recorder_state_lifecycle() {
 
 #[test]
 fn is_safe_abs_executable_and_path_lookup_reject_bidi_control_and_traversal() {
-    let tmp = TempDir::new("bidi-exec");
+    let tmp = PrivateStage::in_runtime("bidi-exec").unwrap();
     let bin_dir = tmp.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
     let real_bin = bin_dir.join("valid-tool");

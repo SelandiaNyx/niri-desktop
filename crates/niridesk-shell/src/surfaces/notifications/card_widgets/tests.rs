@@ -4,8 +4,6 @@
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::symlink;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use niridesk_design::{contains_cjk, tr, validate_single_language_copy};
 use niridesk_ipc::UiLocale;
@@ -33,29 +31,7 @@ fn all_c0_del_c1_controls() -> impl Iterator<Item = char> {
         .chain('\u{0080}'..='\u{009F}')
 }
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "niridesk-card-widgets-test-{tag}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 
 #[test]
 fn sanitize_notification_text_strips_bidi_controls_and_caps_action_labels() {
@@ -281,12 +257,12 @@ fn icon_lookup_name_enforces_255_byte_limit_separators_controls_and_bidi() {
 
 #[test]
 fn icon_absolute_file_accepts_allowed_extensions_and_rejects_traversal_and_non_files() {
-    let dir = TempDir::new("ext-and-traversal");
-    let sub = dir.path.join("sub");
+    let dir = PrivateStage::in_runtime("ext-and-traversal").unwrap();
+    let sub = dir.path().join("sub");
     fs::create_dir_all(&sub).expect("create sub dir");
 
     for ext in ["svg", "SvG", "png", "PNG", "xpm", "ico", "webp", "jpg", "jpeg"] {
-        let file = dir.path.join(format!("sample.{ext}"));
+        let file = dir.path().join(format!("sample.{ext}"));
         fs::write(&file, b"icon-bytes").expect("write icon file");
         let s = file.to_str().expect("utf8 path");
         assert_eq!(
@@ -297,30 +273,30 @@ fn icon_absolute_file_accepts_allowed_extensions_and_rejects_traversal_and_non_f
     }
 
     for ext in ["sh", "gif", "bmp", "txt", "desktop", "png.sh"] {
-        let file = dir.path.join(format!("bad.{ext}"));
+        let file = dir.path().join(format!("bad.{ext}"));
         fs::write(&file, b"nope").expect("write disallowed file");
         assert!(
             is_safe_absolute_icon_file(file.to_str().expect("utf8 path")).is_none(),
             "expected reject for .{ext}"
         );
     }
-    let no_ext = dir.path.join("icon_no_ext");
+    let no_ext = dir.path().join("icon_no_ext");
     fs::write(&no_ext, b"nope").expect("write no-ext file");
     assert!(is_safe_absolute_icon_file(no_ext.to_str().expect("utf8 path")).is_none());
 
     // Directory masquerading as image, nonexistent file, and device nodes must be rejected.
-    let fake_dir = dir.path.join("folder.png");
+    let fake_dir = dir.path().join("folder.png");
     fs::create_dir_all(&fake_dir).expect("create fake dir");
     assert!(is_safe_absolute_icon_file(fake_dir.to_str().expect("utf8 path")).is_none());
 
-    let missing = dir.path.join("missing.png");
+    let missing = dir.path().join("missing.png");
     assert!(is_safe_absolute_icon_file(missing.to_str().expect("utf8 path")).is_none());
     assert!(is_safe_absolute_icon_file("/dev/null").is_none());
     assert!(is_safe_absolute_icon_file("/dev/zero").is_none());
 
     // Traversal, embedded NUL, empty string, and relative paths must be rejected.
-    let real_png = dir.path.join("sample.png");
-    let traversal = format!("{}/sub/../sample.png", dir.path.display());
+    let real_png = dir.path().join("sample.png");
+    let traversal = format!("{}/sub/../sample.png", dir.path().display());
     assert!(is_safe_absolute_icon_file(&traversal).is_none());
     assert!(is_safe_absolute_icon_file("").is_none());
     let nul_path = format!("{}\0.png", real_png.display());
@@ -330,7 +306,7 @@ fn icon_absolute_file_accepts_allowed_extensions_and_rejects_traversal_and_non_f
     }
 
     // Double dots inside a filename component (no `ParentDir` component) remain accepted.
-    let double_dot_name = dir.path.join("app..icon.png");
+    let double_dot_name = dir.path().join("app..icon.png");
     fs::write(&double_dot_name, b"ok").expect("write double-dot file");
     assert_eq!(
         is_safe_absolute_icon_file(double_dot_name.to_str().expect("utf8 path")),
@@ -340,38 +316,38 @@ fn icon_absolute_file_accepts_allowed_extensions_and_rejects_traversal_and_non_f
 
 #[test]
 fn icon_absolute_file_and_bounded_read_handle_symlinks_and_size_cap() {
-    let dir = TempDir::new("symlinks-and-cap");
-    let sub = dir.path.join("subdir");
+    let dir = PrivateStage::in_runtime("symlinks-and-cap").unwrap();
+    let sub = dir.path().join("subdir");
     fs::create_dir_all(&sub).expect("create subdir");
 
-    let real_png = dir.path.join("real.png");
+    let real_png = dir.path().join("real.png");
     let payload = b"fake-png-payload";
     fs::write(&real_png, payload).expect("write real icon");
 
-    let plain_txt = dir.path.join("plain.txt");
+    let plain_txt = dir.path().join("plain.txt");
     fs::write(&plain_txt, b"plain-text").expect("write plain txt");
 
-    let link_png = dir.path.join("link.png");
+    let link_png = dir.path().join("link.png");
     symlink(&real_png, &link_png).expect("create valid symlink");
 
-    let masked_png = dir.path.join("masked.png");
+    let masked_png = dir.path().join("masked.png");
     symlink(&plain_txt, &masked_png).expect("create masked symlink");
 
-    let dangling_png = dir.path.join("dangling.png");
-    symlink(dir.path.join("does-not-exist.png"), &dangling_png).expect("create dangling symlink");
+    let dangling_png = dir.path().join("dangling.png");
+    symlink(dir.path().join("does-not-exist.png"), &dangling_png).expect("create dangling symlink");
 
-    let dir_link_png = dir.path.join("dir_link.png");
+    let dir_link_png = dir.path().join("dir_link.png");
     symlink(&sub, &dir_link_png).expect("create dir symlink");
 
-    let target_svg = dir.path.join("target.svg");
+    let target_svg = dir.path().join("target.svg");
     fs::write(&target_svg, b"<svg/>").expect("write target svg");
-    let cross_ext_png = dir.path.join("cross_ext.png");
+    let cross_ext_png = dir.path().join("cross_ext.png");
     symlink(&target_svg, &cross_ext_png).expect("create cross-extension symlink");
-    let chain_png = dir.path.join("chain.png");
+    let chain_png = dir.path().join("chain.png");
     symlink(&cross_ext_png, &chain_png).expect("create chained symlink");
-    let evil_ext_link = dir.path.join("evil.sh");
+    let evil_ext_link = dir.path().join("evil.sh");
     symlink(&real_png, &evil_ext_link).expect("create bad-ext symlink");
-    let bad_chain_png = dir.path.join("bad_chain.png");
+    let bad_chain_png = dir.path().join("bad_chain.png");
     symlink(&masked_png, &bad_chain_png).expect("create bad chained symlink");
 
     // Dangling, directory, disallowed-extension, and bad-target symlink chains are rejected;
@@ -418,7 +394,7 @@ fn icon_absolute_file_and_bounded_read_handle_symlinks_and_size_cap() {
         read_bytes_bounded_strict(&real_png, payload.len() - 1, false).expect_err("over small cap");
     assert_eq!(err_small.kind(), ErrorKind::InvalidData);
 
-    let huge_png = dir.path.join("huge.png");
+    let huge_png = dir.path().join("huge.png");
     let huge_file = fs::File::create(&huge_png).expect("create sparse file");
     huge_file
         .set_len((MAX_NOTIF_ICON_BYTES as u64) + 1)
@@ -428,7 +404,7 @@ fn icon_absolute_file_and_bounded_read_handle_symlinks_and_size_cap() {
     assert_eq!(err_huge.kind(), ErrorKind::InvalidData);
 
     // Zero-byte file and zero-byte cap boundary.
-    let empty_png = dir.path.join("empty.png");
+    let empty_png = dir.path().join("empty.png");
     fs::write(&empty_png, b"").expect("write empty file");
     assert_eq!(
         read_bytes_bounded_strict(&empty_png, 0, true).expect("empty file fits 0 cap"),

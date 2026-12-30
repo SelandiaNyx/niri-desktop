@@ -9,7 +9,7 @@ use super::TempDirGuard;
 #[test]
 fn vault_argon2id_aead_aad_tamper_and_backup_roundtrip() {
     let td = TempDirGuard::new("vault");
-    let vault_path = td.0.join("passkeys.vault");
+    let vault_path = td.path().join("passkeys.vault");
     let kdf = KdfParams::fast_test();
 
     let mut vault = PasskeyVaultStore::create_with_passphrase(
@@ -82,7 +82,7 @@ fn process_dumpable_hardening_toggles_cleanly() {
 #[test]
 fn webauthn_es256_ed25519_verify_and_strict_rp_id_isolation() {
     let td = TempDirGuard::new("webauthn");
-    let vault_path = td.0.join("passkeys.vault");
+    let vault_path = td.path().join("passkeys.vault");
     let mut vault = PasskeyVaultStore::create_with_passphrase(
         &vault_path,
         b"pw",
@@ -237,7 +237,7 @@ fn webauthn_es256_ed25519_verify_and_strict_rp_id_isolation() {
 fn ctap2_dispatch_and_120_malformed_cbor_fuzz_vectors_never_panic() {
     let td = TempDirGuard::new("ctap2");
     let mut vault = PasskeyVaultStore::create_with_passphrase(
-        &td.0.join("passkeys.vault"),
+        &td.path().join("passkeys.vault"),
         b"pw",
         MasterKeyBackend::Argon2idPassphrase,
         KdfParams::fast_test(),

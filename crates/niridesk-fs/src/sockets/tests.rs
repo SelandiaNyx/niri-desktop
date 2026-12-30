@@ -5,27 +5,12 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 
 use super::*;
 
-struct Fixture(PathBuf);
-
-impl Fixture {
-    fn new(label: &str) -> io::Result<Self> {
-        let base = crate::private_runtime_or_temp_dir("")?;
-        let path = base.join(format!("socket-test-{label}-{}", std::process::id()));
-        fs::create_dir(&path)?;
-        Ok(Self(path))
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use crate::transaction::PrivateStage;
 
 #[test]
 fn socket_dir_privacy_invariants_reject_unsafe_paths_and_modes() -> io::Result<()> {
     let uid = real_uid();
-    let tmp = Fixture::new("privacy")?;
+    let tmp = PrivateStage::in_runtime("privacy")?;
 
     // Path shape checks: reject relative, `/tmp`, `/var/tmp`, and `..` traversal.
     for bad in [
@@ -58,10 +43,10 @@ fn socket_dir_privacy_invariants_reject_unsafe_paths_and_modes() -> io::Result<(
     assert!(matches!(err, Err(e) if e.kind() == io::ErrorKind::NotFound));
 
     // Directory metadata checks: strict `0700` vs non-writable base `0755`, symlinks, files.
-    let d700 = tmp.0.join("d700");
-    let d755 = tmp.0.join("d755");
-    let d775 = tmp.0.join("d775");
-    let d777 = tmp.0.join("d777");
+    let d700 = tmp.path().join("d700");
+    let d755 = tmp.path().join("d755");
+    let d775 = tmp.path().join("d775");
+    let d777 = tmp.path().join("d777");
     for (p, mode) in [
         (&d700, 0o700),
         (&d755, 0o755),
@@ -71,9 +56,9 @@ fn socket_dir_privacy_invariants_reject_unsafe_paths_and_modes() -> io::Result<(
         fs::create_dir(p)?;
         fs::set_permissions(p, fs::Permissions::from_mode(mode))?;
     }
-    let link = tmp.0.join("link-to-700");
+    let link = tmp.path().join("link-to-700");
     symlink(&d700, &link)?;
-    let reg = tmp.0.join("regular");
+    let reg = tmp.path().join("regular");
     fs::write(&reg, b"x")?;
     fs::set_permissions(&reg, fs::Permissions::from_mode(0o700))?;
 
@@ -86,7 +71,7 @@ fn socket_dir_privacy_invariants_reject_unsafe_paths_and_modes() -> io::Result<(
     assert!(!has_safe_dir_metadata(&reg, uid, true));
 
     // Nested socket dir check: missing leaf OK, `0700` leaf OK, `0755` leaf or symlink rejected.
-    let base = tmp.0.join("state-base");
+    let base = tmp.path().join("state-base");
     fs::create_dir(&base)?;
     fs::set_permissions(&base, fs::Permissions::from_mode(0o755))?;
     assert!(is_safe_nested_socket_dir(
@@ -110,7 +95,7 @@ fn socket_dir_privacy_invariants_reject_unsafe_paths_and_modes() -> io::Result<(
         uid
     ));
 
-    let sym_base = tmp.0.join("sym-state");
+    let sym_base = tmp.path().join("sym-state");
     fs::create_dir(&sym_base)?;
     fs::set_permissions(&sym_base, fs::Permissions::from_mode(0o700))?;
     symlink(&leaf, sym_base.join("niridesk-wallpaperd"))?;
@@ -124,16 +109,16 @@ fn socket_dir_privacy_invariants_reject_unsafe_paths_and_modes() -> io::Result<(
 
 #[test]
 fn every_endpoint_falls_back_only_to_owned_locations() -> io::Result<()> {
-    let tmp = Fixture::new("ordering")?;
+    let tmp = PrivateStage::in_runtime("ordering")?;
     let mut paths = Locations {
         uid: real_uid(),
-        runtime: Some(tmp.0.join("runtime")),
-        run_user: tmp.0.join("run-user"),
-        state: Some(tmp.0.join("state")),
-        home: Some(tmp.0.join("home")),
+        runtime: Some(tmp.path().join("runtime")),
+        run_user: tmp.path().join("run-user"),
+        state: Some(tmp.path().join("state")),
+        home: Some(tmp.path().join("home")),
     };
     for name in ["runtime", "run-user", "state", "home", "passwd"] {
-        crate::ensure_owned_private_dir(&tmp.0.join(name))?;
+        crate::ensure_owned_private_dir(&tmp.path().join(name))?;
     }
     let check = |paths: &Locations, base: &str, is_state: bool| {
         for (file, leaf) in [
@@ -141,14 +126,14 @@ fn every_endpoint_falls_back_only_to_owned_locations() -> io::Result<()> {
             (DEFAULT_STAGE_SOCKET_FILENAME, "niridesk-stage"),
             (DEFAULT_WALLPAPER_SOCKET_FILENAME, "niridesk-wallpaperd"),
         ] {
-            let mut expected = tmp.0.join(base);
+            let mut expected = tmp.path().join(base);
             if is_state {
                 expected.push(leaf);
             }
             let actual = paths
                 .resolve(file, leaf, || {
                     assert!(base.starts_with("passwd/"), "unexpected NSS lookup");
-                    Some(tmp.0.join("passwd"))
+                    Some(tmp.path().join("passwd"))
                 })
                 .unwrap();
             assert_eq!(actual, expected.join(file));
@@ -166,8 +151,8 @@ fn every_endpoint_falls_back_only_to_owned_locations() -> io::Result<()> {
         paths.runtime = Some(bad.into());
         check(&paths, "run-user", false);
     }
-    paths.runtime = Some(tmp.0.join("runtime"));
-    fs::set_permissions(tmp.0.join("runtime"), fs::Permissions::from_mode(0o755))?;
+    paths.runtime = Some(tmp.path().join("runtime"));
+    fs::set_permissions(tmp.path().join("runtime"), fs::Permissions::from_mode(0o755))?;
     check(&paths, "run-user", false);
     fs::set_permissions(&paths.run_user, fs::Permissions::from_mode(0o777))?;
     check(&paths, "state", true);

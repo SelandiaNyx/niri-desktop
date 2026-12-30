@@ -190,14 +190,7 @@ mod tests {
 
     #[tokio::test]
     async fn query_niri_focused_window_at_parses_response_and_times_out_on_hang() {
-        let dir = std::env::temp_dir().join(format!(
-            "niridesk-ctl-niri-focus-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        if std::fs::create_dir_all(&dir).is_err() {
-            panic!("create temp dir");
-        }
+        let dir = niridesk_fs::sockets::SocketWorkspace::new().unwrap();
 
         let ok_sock = dir.join("ok.sock");
         let Ok(ok_listener) = UnixListener::bind(&ok_sock) else {
@@ -219,6 +212,7 @@ mod tests {
             Some(Some(42))
         );
         ok_srv.abort();
+        let _ = ok_srv.await;
 
         let hang_sock = dir.join("hang.sock");
         let Ok(hang_listener) = UnixListener::bind(&hang_sock) else {
@@ -234,7 +228,7 @@ mod tests {
             None
         );
         hang_srv.abort();
+        let _ = hang_srv.await;
 
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

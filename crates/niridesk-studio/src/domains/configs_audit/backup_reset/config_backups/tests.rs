@@ -7,9 +7,7 @@
 
 use std::fs;
 use std::os::unix::fs::symlink;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::PathBuf;
 
 use niridesk_design::{tr, validate_single_language_copy};
 use niridesk_ipc::UiLocale;
@@ -39,37 +37,7 @@ const ALL_17_INVISIBLE_CHARS: [char; 17] = [
     '\u{FEFF}',
 ];
 
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
-
-/// RAII temporary directory rooted under `std::env::temp_dir()`, removed on drop even on panic.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "niridesk-{prefix}-{}-{nanos}-{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 
 fn invisible_bundle() -> String {
     ALL_17_INVISIBLE_CHARS.iter().copied().collect()
@@ -385,7 +353,7 @@ fn format_backup_meta_handles_unit_boundaries_and_timestamp_overflows() {
 
 #[test]
 fn sys_backup_archive_rejects_symlinks_traversal_and_non_bak_files() {
-    let tmp = TempDir::new("config-backups-sec");
+    let tmp = PrivateStage::in_runtime("config-backups-sec").unwrap();
     let root = tmp.path().join("config-backups");
     let outside = tmp.path().join("outside");
     let spec_dir = root.join("niri-config");

@@ -94,6 +94,8 @@ Shell 守护进程的独立集成测试用 `gtk4-broadwayd` 建立本地 Unix �
 ### 私有工作目录
 
 - 用独立 0700 的运行目录复验 `cargo test --locked --offline -p niridesk-fs -p niridesk-capture --lib`。预置同名旧文件、目录及软链接，核对原件身份、内容和权限，正常退出后不留下本次测试目录。
+- 对工作区测试使用同样的目录隔离。核验 `cargo test --offline --locked -p niridesk-ctl -- doctor::collect::system_probes::tests::` 实际执行三项。先在一次性目录模拟旧的同号进程遗留文件，退出后核对文件内容、索引节点号和修改时间。
+- `cargo test --locked --offline -p niridesk-sys --lib niri::tests::query_contract::` 默认只连测试自建套接字。要复验真实协议，仅在隔离总线与独立运行目录中的嵌套 Niri 子进程里，核实目标属于该会话，再运行 `NIRIDESK_TEST_NIRI_SOCKET="$NIRI_SOCKET" cargo test --locked --offline -p niridesk-sys --lib -- --ignored --exact niri::tests::query_contract::queries_nested_niri_readonly`。应有一项通过，目标缺失或失效时必须失败。
 
 - `cargo test --offline --locked -p niridesk-fs --lib transaction::stage::` 核对原目录挪走、父目录改成链接、同名同内容替换、输入夹入未知项、清理时新增文件和恢复时原名已被占用。正常结束应清空工作目录。冲突时停止，恢复仅使用无覆盖改名。
 - `cargo test --offline --locked -p niridesk-sys --lib -- system_ops::stage:: aur_onboarding:: packages_and_virt::updates` 使用合成内容和替身命令。直接启动的普通子进程使用专属工作目录描述符。终端可能把命令转交已运行的进程，因此构建前先进入目录，核对实际工作目录的设备号、索引节点、所有者和权限。校验命令另需在返回时复核输入清单。

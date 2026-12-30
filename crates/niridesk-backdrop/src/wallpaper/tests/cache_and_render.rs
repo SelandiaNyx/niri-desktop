@@ -1,6 +1,7 @@
 //! Unit tests for `niridesk_backdrop::wallpaper` pixbuf loading bounds,
 //! `BackdropCache` construction, degenerate viewports, and offscreen render regressions.
 
+use niridesk_fs::transaction::PrivateStage;
 use cairo::{Context, Format, ImageSurface};
 use niridesk_design::{ColorMode, EyeCareMode, Rgb, default_preset};
 
@@ -16,9 +17,8 @@ fn load_wallpaper_pixbuf_rejects_directories_missing_and_non_image_files() {
     const { assert!(MAX_BACKDROP_IMAGE_BYTES >= 32 * 1024 * 1024) };
     const { assert!(MAX_BACKDROP_PIXELS >= 33_177_600) };
 
-    let dir = std::env::temp_dir().join(format!("niridesk-backdrop-guard-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir_guard = PrivateStage::in_runtime("backdrop-guard").unwrap();
+    let dir = dir_guard.path().to_owned();
 
     assert!(load_wallpaper_pixbuf(&dir.join("missing.png")).is_err());
     assert!(load_wallpaper_pixbuf(&dir).is_err());
@@ -44,8 +44,6 @@ fn load_wallpaper_pixbuf_rejects_directories_missing_and_non_image_files() {
     std::fs::write(&pgm_valid, b"P5\n2 2\n255\n\x10\x80\xc0\xff").unwrap();
     let pb = load_wallpaper_pixbuf(&pgm_valid).expect("valid PGM should decode");
     assert_eq!((pb.width(), pb.height()), (2, 2));
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -197,9 +195,8 @@ fn pixel_count_and_png_ihdr_reject_zero_negative_and_overflow_dims() {
     assert!(!is_valid_pixel_count(8_001, 8_000));
     assert!(!is_valid_pixel_count(64_000_001, 1));
 
-    let dir = std::env::temp_dir().join(format!("niridesk-backdrop-edge-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir_guard = PrivateStage::in_runtime("backdrop-edge").unwrap();
+    let dir = dir_guard.path().to_owned();
 
     for (name, w, h) in [
         ("zero_w.png", 0_u32, 16_u32),
@@ -220,8 +217,6 @@ fn pixel_count_and_png_ihdr_reject_zero_negative_and_overflow_dims() {
     std::fs::write(&pgm_1x1, b"P5\n1 1\n255\n\x7f").unwrap();
     let pb = load_wallpaper_pixbuf(&pgm_1x1).expect("1x1 PGM should decode");
     assert_eq!((pb.width(), pb.height()), (1, 1));
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

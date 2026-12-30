@@ -8,9 +8,7 @@
 
 use std::fs;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::Path;
 
 use niridesk_design::{
     ColorMode, CornerProfile, EyeCareMode, StageUiResidencePolicy, UiGtkRendererPreference,
@@ -85,35 +83,7 @@ const _: () = {
     assert!(all_65_control_chars().len() == 65);
 };
 
-static SANDBOX_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// RAII temp directory removed automatically on drop (including assertion panics).
-struct SandboxDir(PathBuf);
-
-impl SandboxDir {
-    fn new(label: &str) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let seq = SANDBOX_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "niridesk-sync-persist-{label}-{}-{nanos}-{seq}",
-            std::process::id()
-        ));
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for SandboxDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 
 fn assert_no_tmp_leftovers(parent: &Path) {
     let leftovers: Vec<_> = fs::read_dir(parent)
@@ -134,7 +104,7 @@ impl serde::Serialize for FailingSerialize {
 
 #[test]
 fn write_json_atomic_creates_nested_dirs_and_replaces_existing_file() {
-    let sandbox = SandboxDir::new("nested");
+    let sandbox = PrivateStage::in_runtime("nested").unwrap();
     let target = sandbox.path().join("a").join("b").join("state.json");
 
     write_json_atomic(&target, &serde_json::json!({ "step": 1 })).expect("initial write ok");
@@ -151,7 +121,7 @@ fn write_json_atomic_creates_nested_dirs_and_replaces_existing_file() {
 
 #[test]
 fn write_json_atomic_roundtrips_utf8_bidi_controls_and_unicode_whitespace() {
-    let sandbox = SandboxDir::new("utf8");
+    let sandbox = PrivateStage::in_runtime("utf8").unwrap();
     let target = sandbox.path().join("unicode.json");
 
     let mut payload = String::from("你好🦀é\u{FFFD}");
@@ -182,7 +152,7 @@ fn write_json_atomic_roundtrips_utf8_bidi_controls_and_unicode_whitespace() {
 
 #[test]
 fn write_json_atomic_handles_shrink_overwrite_quoted_unicode_dirs_and_file_parent() {
-    let sandbox = SandboxDir::new("edges");
+    let sandbox = PrivateStage::in_runtime("edges").unwrap();
     let target = sandbox
         .path()
         .join("dir with 'quotes' & spaces")
@@ -234,7 +204,7 @@ fn write_json_atomic_handles_non_utf8_filename_via_fallback_tmp_name() {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
 
-    let sandbox = SandboxDir::new("nonutf8");
+    let sandbox = PrivateStage::in_runtime("nonutf8").unwrap();
     let fname = OsString::from_vec(b"state-\xff.json".to_vec());
     let target = sandbox.path().join(fname);
     write_json_atomic(&target, &serde_json::json!({ "ok": true })).expect("non-utf8 write ok");
@@ -254,7 +224,7 @@ fn write_json_atomic_rejects_missing_parent_directory_target_and_serialize_error
         .expect_err("root path has no parent");
     assert_eq!(root_err.kind(), ErrKind::InvalidInput);
 
-    let sandbox = SandboxDir::new("errors");
+    let sandbox = PrivateStage::in_runtime("errors").unwrap();
     let dir_target = sandbox.path().join("existing-dir");
     fs::create_dir_all(&dir_target).expect("create dir target");
     let dir_err = write_json_atomic(&dir_target, &serde_json::json!({ "a": 1 }))
@@ -278,7 +248,7 @@ fn write_json_atomic_rejects_missing_parent_directory_target_and_serialize_error
 #[cfg(unix)]
 #[test]
 fn write_json_atomic_refuses_to_overwrite_symlink_and_dangling_symlink() {
-    let sandbox = SandboxDir::new("symlink");
+    let sandbox = PrivateStage::in_runtime("symlink").unwrap();
     fs::create_dir_all(sandbox.path()).expect("create sandbox");
 
     let victim = sandbox.path().join("victim.json");

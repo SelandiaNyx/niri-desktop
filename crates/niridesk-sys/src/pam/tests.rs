@@ -7,12 +7,12 @@
 //! redaction behavior.
 //! Does NOT perform live password authentication or mutate `/etc/pam.d`.
 
+use crate::fs_safe::transaction::PrivateStage;
 use std::ffi::{CStr, CString, c_void};
 use std::fs;
 use std::os::unix::fs::symlink;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::ptr;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::auth::{
     PAM_SERVICE_CANDIDATES, PamError, current_username, resolve_pam_service,
@@ -31,16 +31,6 @@ const ALL_17_BIDI: [char; 17] = [
     '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
     '\u{2068}', '\u{2069}', '\u{FEFF}',
 ];
-
-fn make_unique_pam_test_dir(tag: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    std::env::temp_dir().join(format!(
-        "niridesk-pam-{tag}-{}-{nanos}",
-        std::process::id()
-    ))
-}
 
 #[test]
 fn libpam_links_and_resolves_strerror_cleanly() {
@@ -280,8 +270,8 @@ fn pam_service_fallback_chain_prefers_candidates_in_exact_order() {
         PAM_SERVICE_CANDIDATES,
         ["niridesk-lock", "swaylock", "login"]
     );
-    let dir = make_unique_pam_test_dir("fallback");
-    fs::create_dir_all(&dir).expect("create temp pam dir");
+    let dir_guard = PrivateStage::in_runtime("fallback").unwrap();
+    let dir = dir_guard.path().to_owned();
     assert_eq!(resolve_pam_service_in(&dir), "login");
 
     // Non-file entries (directory and dangling symlink) must be skipped by `is_file()`.
@@ -311,8 +301,6 @@ fn pam_service_fallback_chain_prefers_candidates_in_exact_order() {
 
     fs::remove_file(&lock_path).expect("remove niridesk-lock");
     assert_eq!(resolve_pam_service_in(&dir), "login");
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

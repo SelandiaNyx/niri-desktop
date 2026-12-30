@@ -1,28 +1,16 @@
 //! Unit tests for `niridesk_sys::deep_kernel`.
 
+use crate::fs_safe::transaction::PrivateStage;
 use super::bootloader_snapper::*;
 use super::cpu_power::*;
 use super::pcie_rebar::*;
 use crate::hardware::GpuDeviceInfo;
 use std::fs;
-use std::env;
-use std::path::PathBuf;
-
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn unique_tmp_dir(tag: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let p = env::temp_dir().join(format!("niridesk-dk-{tag}-{}-{nanos}", std::process::id()));
-        let _ = fs::remove_dir_all(&p);
-        fs::create_dir_all(&p).unwrap();
-        p
-    }
 
     #[test]
     fn read_only_cpu_silicon_probe_identifies_both_boost_polarities() {
-        let tmp = unique_tmp_dir("cpu");
+        let tmp_guard = PrivateStage::in_runtime("cpu").unwrap();
+        let tmp = tmp_guard.path().to_owned();
         let intel_cpu = tmp.join("intel_cpu");
         fs::create_dir_all(intel_cpu.join("cpu0/cpufreq")).unwrap();
         fs::create_dir_all(intel_cpu.join("cpu1/cpufreq")).unwrap();
@@ -94,12 +82,12 @@ use std::path::PathBuf;
         let locked_status = probe_cpu_silicon_in(&intel_cpu);
         assert!(locked_status.epp_locked_by_performance_governor);
 
-        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn gpu_pcie_rebar_vulkan_and_vaapi_depth_inspector() {
-        let tmp = unique_tmp_dir("gpu");
+        let tmp_guard = PrivateStage::in_runtime("gpu").unwrap();
+        let tmp = tmp_guard.path().to_owned();
         let pci_root = tmp.join("pci");
         let dgpu_dir = pci_root.join("0000:0a:00.0");
         let igpu_dir = pci_root.join("0000:00:02.0");
@@ -197,7 +185,6 @@ use std::path::PathBuf;
         assert_eq!(depth[1].vulkan_icds, vec!["libvulkan_radeon.so (1.4.300)"]);
         assert_eq!(depth[1].vaapi_drivers, vec!["radeonsi_drv_video.so"]);
 
-        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -205,7 +192,8 @@ use std::path::PathBuf;
         assert!(!parse_pci_resource_rebar(
             "0x0x0000000000000000 0x0x00000000ffffffff 0x0x000000000014220c\n"
         ));
-        let tmp = unique_tmp_dir("gpu-bidi");
+        let tmp_guard = PrivateStage::in_runtime("gpu-bidi").unwrap();
+        let tmp = tmp_guard.path().to_owned();
         let vk_dir = tmp.join("vulkan");
         let dri_dir = tmp.join("dri");
         fs::create_dir_all(&vk_dir).unwrap();
@@ -220,12 +208,13 @@ use std::path::PathBuf;
         assert_eq!(icds, vec!["libvulkan_intel.so (1.4)"]);
         let drivers = scan_vaapi_drivers_in(&dri_dir);
         assert_eq!(drivers, vec!["iHD_drv_video.so"]);
-        let _ = fs::remove_dir_all(&tmp);
+
     }
 
     #[test]
     fn grub_systemd_boot_kernel_probe_and_snapper_validation() {
-        let tmp = unique_tmp_dir("boot");
+        let tmp_guard = PrivateStage::in_runtime("boot").unwrap();
+        let tmp = tmp_guard.path().to_owned();
 
         // 1. GRUB fixture with restricted/unreadable `/boot` fallback via `/usr/lib/modules`
         let boot_unreadable = tmp.join("boot_missing");
@@ -331,12 +320,12 @@ use std::path::PathBuf;
         assert!(build_snapper_create_polkit_args("../root", "desc").is_err());
         assert!(build_snapper_create_polkit_args("root", "bad\nline").is_err());
 
-        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn sparse_policy_ids_and_vanishing_devices_need_no_cpu_zero_or_drm() {
-        let tmp = unique_tmp_dir("sparse");
+        let tmp_guard = PrivateStage::in_runtime("sparse").unwrap();
+        let tmp = tmp_guard.path().to_owned();
         assert!(probe_gpu_hardware_depth_from(&[], &tmp, &tmp, &tmp, false).is_empty());
         let absent = probe_cpu_silicon_in(&tmp);
         assert!(absent.available_governors.is_empty());
@@ -352,5 +341,5 @@ use std::path::PathBuf;
         assert_eq!(status.cur_avg_mhz, 1500);
         fs::remove_dir_all(tmp.join("cpufreq/policy6")).unwrap();
         assert_eq!(probe_cpu_silicon_in(&tmp).cur_avg_mhz, 1200);
-        fs::remove_dir_all(tmp).unwrap();
+
     }

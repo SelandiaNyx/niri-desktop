@@ -4,46 +4,28 @@ use std::ffi::{c_uchar, c_ulong};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use niridesk_fs::transaction::PrivateStage;
 
 use niridesk_design::{ColorMode, EyeCareMode, default_preset};
 
 use super::jpeg_webp::{TJPF_RGBA, TJSAMP_444, TjCompress2Fn, TjDestroyFn, TjFreeFn, TjHandleGuard, TjInitFn};
 use super::*;
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// RAII temporary directory scoped by PID + atomic sequence for panic-safe cleanup.
-struct TempDir {
-    path: PathBuf,
-}
+struct TempDir(PrivateStage);
 
 impl TempDir {
     fn new(stem: &str) -> Self {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "niridesk-stage-{stem}-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).expect("create temp test dir");
-        Self { path }
+        Self(PrivateStage::in_runtime(stem).unwrap())
     }
 
     fn file(&self, name: &str) -> PathBuf {
-        self.path.join(name)
+        self.0.path().join(name)
     }
 
     fn write(&self, name: &str, bytes: &[u8]) -> PathBuf {
         let p = self.file(name);
         std::fs::write(&p, bytes).expect("write temp fixture file");
         p
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
     }
 }
 

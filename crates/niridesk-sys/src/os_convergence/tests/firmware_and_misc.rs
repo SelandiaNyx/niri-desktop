@@ -31,27 +31,27 @@ fn users_wheel_guard_and_fprintd_pam() {
 #[test]
 fn firmware_and_thunderbolt_usb_trust_redaction() {
     let td = TempDirGuard::new("trust");
-    let tb = td.0.join("tb/0-1");
+    let tb = td.path().join("tb/0-1");
     fs::create_dir_all(&tb).unwrap();
     fs::write(tb.join("authorized"), "1\n").unwrap();
     fs::write(tb.join("device_name"), "CalDigit TS4\n").unwrap();
     fs::write(tb.join("vendor_name"), "CalDigit\n").unwrap();
     fs::write(tb.join("unique_id"), "a1b2c3d4-0000-1111-2222-deadbeefcafe\n").unwrap();
 
-    let usb = td.0.join("usb/1-2");
+    let usb = td.path().join("usb/1-2");
     fs::create_dir_all(&usb).unwrap();
     fs::write(usb.join("idVendor"), "1050\n").unwrap();
     fs::write(usb.join("idProduct"), "0407\n").unwrap();
     fs::write(usb.join("product"), "YubiKey\n").unwrap();
     fs::write(usb.join("authorized"), "1\n").unwrap();
 
-    let devs = scan_bus_trust_devices_in(&td.0.join("tb"), &td.0.join("usb"));
+    let devs = scan_bus_trust_devices_in(&td.path().join("tb"), &td.path().join("usb"));
     assert_eq!(devs.len(), 2);
     assert_eq!((devs[0].bus.as_str(), devs[0].id_tag.as_str()), ("Thunderbolt", "…cafe"));
     assert_eq!(devs[1].id_tag, "1050:0407");
     assert_eq!(devs[1].authorized, Some(true));
     fs::remove_file(usb.join("authorized")).unwrap();
-    let devices = scan_bus_trust_devices_in(&td.0.join("tb"), &td.0.join("usb"));
+    let devices = scan_bus_trust_devices_in(&td.path().join("tb"), &td.path().join("usb"));
     assert_eq!(devices[1].authorized, None);
 }
 
@@ -79,26 +79,26 @@ fn oobe_all_markers_precedence_and_fail_closed_edge_cases() {
     // Every single marker in EXISTING_USER_MARKERS must suppress OOBE when present as a regular file.
     for marker in EXISTING_USER_MARKERS {
         let td = TempDirGuard::new("oobe-marker");
-        fs::write(td.0.join(marker), b"{}").unwrap();
-        let elig = detect_oobe_eligibility_in(&td.0, false);
+        fs::write(td.path().join(marker), b"{}").unwrap();
+        let elig = detect_oobe_eligibility_in(td.path(), false);
         assert_eq!(elig, OobeEligibility::ExistingConfiguredUser, "marker={marker}");
         assert!(!elig.should_auto_present());
     }
 
     // Symlink or directory named after a marker must NOT count as an existing configured user.
     let td_fake = TempDirGuard::new("oobe-fake-marker");
-    let target = td_fake.0.join("real.json");
+    let target = td_fake.path().join("real.json");
     fs::write(&target, b"{}").unwrap();
-    symlink(&target, td_fake.0.join("appearance.json")).unwrap();
-    fs::create_dir_all(td_fake.0.join("language.json")).unwrap();
-    assert_eq!(detect_oobe_eligibility_in(&td_fake.0, false), OobeEligibility::FreshFirstRun);
-    assert_eq!(load_oobe_state(&td_fake.0), None);
-    assert_eq!(oobe_state_path(&td_fake.0), td_fake.0.join(OOBE_STATE_FILENAME));
+    symlink(&target, td_fake.path().join("appearance.json")).unwrap();
+    fs::create_dir_all(td_fake.path().join("language.json")).unwrap();
+    assert_eq!(detect_oobe_eligibility_in(td_fake.path(), false), OobeEligibility::FreshFirstRun);
+    assert_eq!(load_oobe_state(td_fake.path()), None);
+    assert_eq!(oobe_state_path(td_fake.path()), td_fake.path().join(OOBE_STATE_FILENAME));
 
     // Malformed, oversized (> 16 KiB), directory, and unset-flags oobe.json all fail closed to AlreadySkipped.
     for (tag, kind) in [("malformed", 0_u8), ("oversized", 1), ("dir", 2), ("neither", 3)] {
         let td = TempDirGuard::new(tag);
-        let path = oobe_state_path(&td.0);
+        let path = oobe_state_path(td.path());
         match kind {
             0 => fs::write(&path, b"{not json").unwrap(),
             1 => fs::write(&path, vec![b' '; 17 * 1024]).unwrap(),
@@ -106,20 +106,20 @@ fn oobe_all_markers_precedence_and_fail_closed_edge_cases() {
             _ => fs::write(&path, br#"{"schema_version":1,"completed":false,"skipped":false,"updated_at_unix":0,"app_version":"0.2.0"}"#).unwrap(),
         }
         if kind != 3 {
-            assert_eq!(load_oobe_state(&td.0), None, "case={tag}");
+            assert_eq!(load_oobe_state(td.path()), None, "case={tag}");
         } else {
-            assert!(load_oobe_state(&td.0).is_some());
+            assert!(load_oobe_state(td.path()).is_some());
         }
-        assert_eq!(detect_oobe_eligibility_in(&td.0, false), OobeEligibility::AlreadySkipped, "case={tag}");
+        assert_eq!(detect_oobe_eligibility_in(td.path(), false), OobeEligibility::AlreadySkipped, "case={tag}");
     }
 
     // Precedence: skip_env > completed > skipped.
     let td_prec = TempDirGuard::new("oobe-prec");
-    fs::set_permissions(&td_prec.0, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(td_prec.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let both = OobeState { schema_version: OOBE_SCHEMA_VERSION, completed: true, skipped: true, updated_at_unix: 1, app_version: "0.2.0".into() };
-    save_oobe_state(&td_prec.0, &both).unwrap();
-    assert_eq!(detect_oobe_eligibility_in(&td_prec.0, false), OobeEligibility::AlreadyCompleted);
-    assert_eq!(detect_oobe_eligibility_in(&td_prec.0, true), OobeEligibility::SuppressedByEnv);
+    save_oobe_state(td_prec.path(), &both).unwrap();
+    assert_eq!(detect_oobe_eligibility_in(td_prec.path(), false), OobeEligibility::AlreadyCompleted);
+    assert_eq!(detect_oobe_eligibility_in(td_prec.path(), true), OobeEligibility::SuppressedByEnv);
 }
 
 #[test]
@@ -198,22 +198,22 @@ fn rail_layout_slugs_validators_sanitization_and_probe_edge_cases() {
 
     // 4. load_from falls back to default on symlink or oversized (> 128 KiB) file.
     let td = TempDirGuard::new("rail-edge");
-    let real_cfg = td.0.join("real.json");
+    let real_cfg = td.path().join("real.json");
     fs::write(&real_cfg, b"{}").unwrap();
-    let sym_cfg = td.0.join("sym.json");
+    let sym_cfg = td.path().join("sym.json");
     symlink(&real_cfg, &sym_cfg).unwrap();
     assert_eq!(RailLayoutConfig::load_from(&sym_cfg), RailLayoutConfig::default());
-    let big_cfg = td.0.join("big.json");
+    let big_cfg = td.path().join("big.json");
     fs::write(&big_cfg, vec![b' '; 130 * 1024]).unwrap();
     assert_eq!(RailLayoutConfig::load_from(&big_cfg), RailLayoutConfig::default());
 
     // 5. Evaluator edge cases: SystemdUnit skipped, thermal range/max/warn/non-thermal_zone, FileText empty/outside/bidi/max_chars.
     let svc_res = evaluate_declarative_capsule_in(
         &DeclarativeStatusCapsule { id: "s".into(), label: "SVC".into(), enabled: true, interval_secs: 10, hide_when_inactive: false, probe: DeclarativeProbeKind::SystemdUnit { unit: "pipewire.service".into(), user_bus: true } },
-        &td.0, &[], false,
+        td.path(), &[], false,
     );
     assert!(!svc_res.active && svc_res.text == "SVC ○" && svc_res.tooltip.contains("(user) · skipped"));
-    let sys = td.0.join("sys");
+    let sys = td.path().join("sys");
     for (dir, ty, temp) in [("thermal_zone0", "x86_pkg", "60000"), ("thermal_zone1", "x86_pkg", "75000"), ("thermal_zone2", "x86_pkg", "141000"), ("thermal_zone3", "x86_pkg", "-21000"), ("ignore_dir", "x86_pkg", "99000")] {
         let p = sys.join(format!("class/thermal/{dir}"));
         fs::create_dir_all(&p).unwrap();
@@ -231,8 +231,8 @@ fn rail_layout_slugs_validators_sanitization_and_probe_edge_cases() {
     );
     assert!(!th_bad.active && th_bad.text == "CPU --");
 
-    let safe = td.0.join("safe");
-    let outside = td.0.join("outside");
+    let safe = td.path().join("safe");
+    let outside = td.path().join("outside");
     fs::create_dir_all(&safe).unwrap();
     fs::create_dir_all(&outside).unwrap();
     let empty_f = safe.join("empty.txt");

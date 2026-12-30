@@ -1,19 +1,13 @@
 //! Unit tests for `niridesk_sys::db` clipboard ring pruning, lazy payload reads,
 //! URL/category filtering, SQL wildcard escaping, and app frecency.
 
+use crate::fs_safe::transaction::PrivateStage;
 use super::super::*;
 
 #[test]
 fn sqlite_wal_dedup_ring_prune_and_notifications_work_cleanly() {
-    let dir = std::env::temp_dir().join(format!(
-        "niridesk-sqlite-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir_guard = PrivateStage::in_runtime("sqlite-test").unwrap();
+    let dir = dir_guard.path().to_owned();
     let path = dir.join("shell.db");
     let mut store = StateStore::open_wal(&path).expect("open WAL db");
     let version = store.sqlite_version().expect("sqlite_version");
@@ -104,7 +98,6 @@ fn sqlite_wal_dedup_ring_prune_and_notifications_work_cleanly() {
     drop(store_b);
 
     drop(store);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

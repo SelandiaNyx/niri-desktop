@@ -203,39 +203,12 @@ pub fn mark_oobe_skipped() -> Result<OobeState, SystemOpsError> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    struct TestDir(PathBuf);
-
-    impl TestDir {
-        fn new(tag: &str) -> Self {
-            let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = env::temp_dir().join(format!(
-                "niridesk-oobe-test-{tag}-{}-{seq}",
-                std::process::id()
-            ));
-            let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(&path).expect("create test dir");
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
-            Self(path)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TestDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::fs_safe::transaction::PrivateStage;
 
     #[test]
     fn fresh_dir_and_bootstrap_only_artifacts_trigger_first_run() {
-        let dir = TestDir::new("fresh");
+        let dir = PrivateStage::in_runtime("fresh").unwrap();
         assert_eq!(
             detect_oobe_eligibility_in(dir.path(), false),
             OobeEligibility::FreshFirstRun
@@ -253,7 +226,7 @@ mod tests {
     #[test]
     fn existing_user_markers_suppress_oobe() {
         for marker in ["appearance.json", "language.json", "wallpaper.json"] {
-            let dir = TestDir::new(marker);
+            let dir = PrivateStage::in_runtime(marker).unwrap();
             fs::write(dir.path().join(marker), b"{}").expect("write marker");
             let elig = detect_oobe_eligibility_in(dir.path(), false);
             assert_eq!(
@@ -267,7 +240,7 @@ mod tests {
 
     #[test]
     fn completed_and_skipped_states_persist_mode_0600() {
-        let dir_done = TestDir::new("done");
+        let dir_done = PrivateStage::in_runtime("done").unwrap();
         let done = mark_oobe_completed_in(dir_done.path()).expect("mark completed");
         assert!(done.completed && !done.skipped);
         assert_eq!(done.schema_version, OOBE_SCHEMA_VERSION);
@@ -282,7 +255,7 @@ mod tests {
             OobeEligibility::AlreadyCompleted
         );
 
-        let dir_skip = TestDir::new("skip");
+        let dir_skip = PrivateStage::in_runtime("skip").unwrap();
         let skipped = mark_oobe_skipped_in(dir_skip.path()).expect("mark skipped");
         assert!(!skipped.completed && skipped.skipped);
         assert_eq!(
@@ -293,7 +266,7 @@ mod tests {
 
     #[test]
     fn env_suppression_and_symlink_fail_closed() {
-        let dir = TestDir::new("env");
+        let dir = PrivateStage::in_runtime("env").unwrap();
         assert_eq!(
             detect_oobe_eligibility_in(dir.path(), true),
             OobeEligibility::SuppressedByEnv
@@ -312,7 +285,7 @@ mod tests {
 
     #[test]
     fn load_oobe_state_sanitizes_bidi_and_caps_app_version() {
-        let dir = TestDir::new("bidi");
+        let dir = PrivateStage::in_runtime("bidi").unwrap();
         let raw = format!(
             r#"{{"schema_version":1,"completed":true,"skipped":false,"updated_at_unix":1,"app_version":"\u202E0.2.0\t\u061C{}"}}"#,
             "9".repeat(120)

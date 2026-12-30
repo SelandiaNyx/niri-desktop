@@ -6,10 +6,7 @@
 use std::cell::{Cell, RefCell};
 use std::fs::{self, File};
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use niridesk_sys::passkey::{
     KdfParams, MasterKeyBackend, PasskeyAlgorithm, PasskeyPublicIndex, PasskeyPublicRecord,
@@ -31,39 +28,7 @@ const VALID_NONCE_B64: &str = "AAAAAAAAAAAAAAAA"; // 12 zero bytes
 const SHORT_SALT_B64: &str = "AAAAAAAAAAAAAAAAAAAAAA=="; // 16 zero bytes
 const SHORT_NONCE_B64: &str = "AAAAAAAAAAA="; // 8 zero bytes
 
-static NEXT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// RAII temporary directory scoped under `std::env::temp_dir()` for deterministic cleanup.
-struct TempDirGuard {
-    path: PathBuf,
-}
-
-impl TempDirGuard {
-    fn new(label: &str) -> Self {
-        let seq = NEXT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "niridesk_vaultlist_{label}_{}_{stamp}_{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 
 fn minimal_envelope(version: u32, kdf: KdfParams) -> PasskeyVaultEnvelope {
     PasskeyVaultEnvelope {
@@ -232,7 +197,7 @@ fn invoke_refresh_allows_reentrant_borrow_mut_inside_callback() {
 
 #[test]
 fn open_or_create_vault_rejects_empty_passphrase_without_creating_paths() {
-    let tmp = TempDirGuard::new("emptypw");
+    let tmp = PrivateStage::in_runtime("emptypw").unwrap();
 
     let missing_vp = tmp.path().join("new.ndvault");
     let err = open_or_create_vault_with_passphrase(&missing_vp, b"")
@@ -254,7 +219,7 @@ fn open_or_create_vault_rejects_empty_passphrase_without_creating_paths() {
 
 #[test]
 fn open_or_create_vault_rejects_corrupt_empty_and_malformed_files_without_overwrite() {
-    let tmp = TempDirGuard::new("corrupt");
+    let tmp = PrivateStage::in_runtime("corrupt").unwrap();
 
     let payloads: [(&str, &[u8]); 5] = [
         ("non_json.ndvault", b"not-a-valid-vault-envelope"),
@@ -281,7 +246,7 @@ fn open_or_create_vault_rejects_corrupt_empty_and_malformed_files_without_overwr
 
 #[test]
 fn open_or_create_vault_rejects_bad_version_and_unsafe_kdf_before_argon2() {
-    let tmp = TempDirGuard::new("badenv");
+    let tmp = PrivateStage::in_runtime("badenv").unwrap();
     let safe_kdf = safe_minimal_kdf();
 
     for bad_version in [0_u32, 2_u32, u32::MAX] {
@@ -332,7 +297,7 @@ fn open_or_create_vault_rejects_bad_version_and_unsafe_kdf_before_argon2() {
 
 #[test]
 fn open_or_create_vault_rejects_invalid_base64_and_wrong_field_lengths() {
-    let tmp = TempDirGuard::new("badb64");
+    let tmp = PrivateStage::in_runtime("badb64").unwrap();
     let safe_kdf = safe_minimal_kdf();
 
     let cases: [InvalidFieldCase; 5] = [
@@ -361,7 +326,7 @@ fn open_or_create_vault_rejects_invalid_base64_and_wrong_field_lengths() {
 
 #[test]
 fn open_or_create_vault_rejects_symlinks_directories_oversized_and_file_parent() {
-    let tmp = TempDirGuard::new("fsbounds");
+    let tmp = PrivateStage::in_runtime("fsbounds").unwrap();
 
     // Symlink pointing to a non-existent target must fail closed without creating the target.
     let missing_target = tmp.path().join("missing_target.ndvault");
@@ -407,7 +372,7 @@ fn open_or_create_vault_rejects_symlinks_directories_oversized_and_file_parent()
 
 #[test]
 fn open_or_create_vault_creates_private_vault_reopens_and_detects_tamper() {
-    let tmp = TempDirGuard::new("roundtrip");
+    let tmp = PrivateStage::in_runtime("roundtrip").unwrap();
     let parent_dir = tmp.path().join("private_vault_dir");
     let vp = parent_dir.join("passkeys.ndvault");
     let pw = b"correct-horse-battery-staple";

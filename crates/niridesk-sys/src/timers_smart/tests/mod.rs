@@ -1,14 +1,9 @@
 //! Unit tests for `timers_smart` using synthetic JSON/text fixtures and isolated temp directories.
 //!
-//! - **Owns**: Module facade and shared fixtures (`unique_tmp_dir`, `ALL_17_BIDI_CHARS`) for
+//! - **Owns**: Module facade and shared fixture (`ALL_17_BIDI_CHARS`) for
 //!   `timers` and `smart_and_fstab` test submodules.
 //! - **Does NOT own**: Production runtime probes or host-mutating actions.
 //! - **Safety boundary**: Zero host mutations; all temporary directories are cleaned up at exit.
-
-use std::env;
-use std::fs;
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 mod smart_and_fstab;
 mod timers;
@@ -18,16 +13,3 @@ pub(super) const ALL_17_BIDI_CHARS: [char; 17] = [
     '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
     '\u{FEFF}',
 ];
-
-pub(super) fn unique_tmp_dir(tag: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let p = env::temp_dir().join(format!(
-        "niridesk-timers-smart-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&p);
-    fs::create_dir_all(&p).unwrap();
-    p
-}

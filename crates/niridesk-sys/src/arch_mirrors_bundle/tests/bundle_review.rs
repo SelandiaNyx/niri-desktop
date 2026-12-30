@@ -1,13 +1,10 @@
 //! Ledger and source rechecks against synthetic, user-owned fixtures.
 //! No real display, profile or privileged helper is needed by these tests.
 
-use super::{
-    super::{
-        PortableBundleAction as Action, PortableBundlePreview as Preview,
-        PortableBundleRoots as Roots, PortableBundleStatus as Status, PortableScope as Scope,
-        export_portable_bundle_from, preview_portable_bundle_in,
-    },
-    unique_tmp_dir,
+use super::super::{
+    PortableBundleAction as Action, PortableBundlePreview as Preview,
+    PortableBundleRoots as Roots, PortableBundleStatus as Status, PortableScope as Scope,
+    export_portable_bundle_from, preview_portable_bundle_in,
 };
 use std::{
     fs,
@@ -18,18 +15,18 @@ use std::{
 };
 
 struct Fixture {
-    dir: PathBuf,
+    dir: crate::fs_safe::transaction::PrivateStage,
     source: Roots,
     target: Roots,
     archive: PathBuf,
 }
 impl Fixture {
     fn new() -> Self {
-        let dir = unique_tmp_dir("reviewed-bundle");
+        let dir = crate::fs_safe::transaction::PrivateStage::in_runtime("reviewed-bundle").unwrap();
         let root = |part: &str| Roots {
-            niri_dir: dir.join(part).join("niri"),
-            xdg_config_dir: dir.join(part).join("config"),
-            state_dir: dir.join(part).join("state"),
+            niri_dir: dir.path().join(part).join("niri"),
+            xdg_config_dir: dir.path().join(part).join("config"),
+            state_dir: dir.path().join(part).join("state"),
         };
         let source = root("src");
         let target = root("target");
@@ -44,7 +41,7 @@ impl Fixture {
             r#"{"mode":"eco","auto_dynamic":true}"#,
         )
         .unwrap();
-        let archive = dir.join("approved.tar.gz");
+        let archive = dir.path().join("approved.tar.gz");
         Self {
             dir,
             source,
@@ -63,14 +60,9 @@ impl Fixture {
             .unwrap()
     }
     fn replacement(&self, file: &Path) {
-        let fresh = self.dir.join("fresh");
+        let fresh = self.dir.path().join("fresh");
         fs::copy(file, &fresh).unwrap();
         fs::rename(fresh, file).unwrap();
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -99,7 +91,7 @@ async fn bundle_export_binds_sources_directory_and_never_replaces_destination() 
     assert!(preview.export(Default::default()).await.is_err());
     assert_eq!(fs::read_to_string(&cx.archive).unwrap(), "own-archive");
     fs::remove_file(&cx.archive).unwrap();
-    let out = cx.dir.join("other");
+    let out = cx.dir.path().join("other");
     fs::write(&out, "kept").unwrap();
     symlink(&out, &cx.archive).unwrap();
     assert!(
@@ -149,9 +141,9 @@ async fn bundle_review_failed_or_stale_requests_never_create_or_replace_settings
     assert_eq!(fs::read_to_string(&path).unwrap(), other);
     assert!(!cx.target.state_dir.join("portable-history").exists());
     let plan = cx.plan(Action::Import).await;
-    fs::rename(&cx.target.state_dir, cx.dir.join("previous")).unwrap();
+    fs::rename(&cx.target.state_dir, cx.dir.path().join("previous")).unwrap();
     fs::create_dir(&cx.target.state_dir).unwrap();
-    fs::rename(cx.dir.join("previous/language.json"), &path).unwrap();
+    fs::rename(cx.dir.path().join("previous/language.json"), &path).unwrap();
     assert!(
         plan.apply(Scope::Language, Default::default())
             .await
@@ -443,7 +435,7 @@ async fn bundle_kdl_validates_the_local_include_graph_and_never_imports_a_startu
 async fn bundle_disallows_hardlinked_archives_and_lost_versions_without_diagnostic_leaks() {
     let cx = Fixture::new();
     cx.export().await;
-    let hidden = cx.dir.join("not-public-credential.tar.gz");
+    let hidden = cx.dir.path().join("not-public-credential.tar.gz");
     fs::hard_link(&cx.archive, &hidden).unwrap();
     let err = preview_portable_bundle_in(&cx.target, &hidden)
         .await
@@ -493,7 +485,7 @@ async fn bundle_raw_records_reject_name_extensions_sparse_and_hidden_aliases() {
 #[tokio::test]
 async fn bundle_terminal_palette_does_not_follow_a_recreated_installation_link() {
     let fx = Fixture::new();
-    let repo = fx.dir.join("checkout");
+    let repo = fx.dir.path().join("checkout");
     let rel = "theme/alacritty.toml";
     for (root, red) in [(&fx.source.niri_dir, "#ABCDEF"), (&repo, "#111111")] {
         fs::create_dir_all(root.join("theme")).unwrap();
@@ -505,7 +497,7 @@ async fn bundle_terminal_palette_does_not_follow_a_recreated_installation_link()
     }
     fs::create_dir_all(fx.target.niri_dir.parent().unwrap()).unwrap();
     let replace = || {
-        let temporary = fx.dir.join("new-link");
+        let temporary = fx.dir.path().join("new-link");
         symlink("../checkout", &temporary).unwrap();
         fs::rename(temporary, &fx.target.niri_dir).unwrap();
     };

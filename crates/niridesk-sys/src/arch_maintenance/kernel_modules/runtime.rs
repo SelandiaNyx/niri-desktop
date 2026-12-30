@@ -79,7 +79,8 @@ mod tests {
 
     #[test]
     fn denied_truncated_and_symlinked_sources_are_not_empty_tables() {
-        let dir = super::super::super::tests::unique_tmp_dir("module-probe");
+        let fixture = crate::fs_safe::transaction::PrivateStage::in_runtime("module-probe").unwrap();
+        let dir = fixture.path();
         let path = dir.join("modules");
         assert_eq!(read(&path), Err(ModuleError::RuntimeUnavailable));
         std::fs::write(&path, "test 1 - - Live 0x0\n").unwrap();
@@ -89,6 +90,5 @@ mod tests {
         assert_eq!(read(&link), Err(ModuleError::RuntimeUnavailable));
         std::fs::write(&path, vec![b'x'; MAX_PROC_MODULES_BYTES + 1]).unwrap();
         assert_eq!(read(&path), Err(ModuleError::RuntimeUnavailable));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

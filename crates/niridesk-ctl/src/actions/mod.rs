@@ -176,15 +176,8 @@ mod tests {
 
     #[test]
     fn read_string_bounded_enforces_symlink_dir_and_size_limits() {
-        let tmp = std::env::temp_dir().join(format!(
-            "niridesk-ctl-bounded-read-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&tmp).unwrap();
+        let fixture = niridesk_fs::transaction::PrivateStage::in_runtime("ctl-action").unwrap();
+        let tmp = fixture.path();
         let regular = tmp.join("ok.json");
         fs::write(&regular, r#"{"ok":true}"#).unwrap();
         let link = tmp.join("link.json");
@@ -201,10 +194,9 @@ mod tests {
             read_string_bounded(&link, 64, false).as_deref(),
             Some(r#"{"ok":true}"#)
         );
-        assert_eq!(read_string_bounded(&tmp, 64, false), None);
+        assert_eq!(read_string_bounded(tmp, 64, false), None);
         assert_eq!(read_string_bounded(&huge, 64, true), None);
 
-        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -212,14 +204,8 @@ mod tests {
         use super::launcher::{find_executable_in_path, is_strict_executable_file};
         use std::os::unix::fs::PermissionsExt;
 
-        let tmp = std::env::temp_dir().join(format!(
-            "niridesk-ctl-path-sec-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let fixture = niridesk_fs::transaction::PrivateStage::in_runtime("ctl-action").unwrap();
+        let tmp = fixture.path();
         let bin_dir = tmp.join("bin");
         fs::create_dir_all(&bin_dir).unwrap();
         let ok_bin = bin_dir.join("goodtool");
@@ -272,6 +258,5 @@ mod tests {
             "/bin/ls\n"
         )));
 
-        let _ = fs::remove_dir_all(&tmp);
     }
 }

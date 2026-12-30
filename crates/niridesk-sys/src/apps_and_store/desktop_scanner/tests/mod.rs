@@ -9,40 +9,21 @@ mod walker_and_ini;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::Path;
 
 use super::{DesktopAppEntry, parse_desktop_entry_with_path};
 
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+use crate::fs_safe::transaction::PrivateStage;
 
-struct TempDir(PathBuf);
+struct TempDir(PrivateStage);
 
 impl TempDir {
     fn new(label: &str) -> Self {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "niridesk_desk_scan_{label}_{}_{stamp}_{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
+        Self(PrivateStage::in_runtime(label).unwrap())
     }
 
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+    fn path(&self) -> &std::path::Path {
+        self.0.path()
     }
 }
 

@@ -322,43 +322,26 @@ fn flatpak_override_args_cover_all_twenty_permission_flag_mappings() {
 #[test]
 fn flatpak_launch_spec_rejects_non_executable_and_relative_systemd_run() {
     use std::os::unix::fs::PermissionsExt;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    struct TempDir(std::path::PathBuf);
-    impl TempDir {
-        fn new(tag: &str) -> Self {
-            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir()
-                .join(format!("niridesk-fp-{tag}-{}-{seq}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&path);
-            assert!(std::fs::create_dir_all(&path).is_ok());
-            Self(path)
-        }
-    }
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::fs_safe::transaction::PrivateStage;
 
-    let tmp_non_exec = TempDir::new("nonexec");
-    let non_exec = tmp_non_exec.0.join("systemd-run");
+    let tmp_non_exec = PrivateStage::in_runtime("nonexec").unwrap();
+    let non_exec = tmp_non_exec.path().join("systemd-run");
     assert!(std::fs::write(&non_exec, "#!/bin/sh\nexit 0\n").is_ok());
     if let Ok(meta) = std::fs::metadata(&non_exec) {
         let mut perms = meta.permissions();
         perms.set_mode(0o644);
         assert!(std::fs::set_permissions(&non_exec, perms).is_ok());
     }
-    let spec = launch_for("org.example.App", Some(tmp_non_exec.0.as_os_str()), true)
+    let spec = launch_for("org.example.App", Some(tmp_non_exec.path().as_os_str()), true)
         .expect("valid launch spec");
     assert!(!spec.use_systemd_scope);
     assert_eq!(spec.program, "flatpak");
 
     // Directory named `systemd-run` must not count as an executable binary.
-    let tmp_dir_bin = TempDir::new("dirbin");
-    assert!(std::fs::create_dir_all(tmp_dir_bin.0.join("systemd-run")).is_ok());
-    let dir_spec = launch_for("org.example.App", Some(tmp_dir_bin.0.as_os_str()), true)
+    let tmp_dir_bin = PrivateStage::in_runtime("dirbin").unwrap();
+    assert!(std::fs::create_dir_all(tmp_dir_bin.path().join("systemd-run")).is_ok());
+    let dir_spec = launch_for("org.example.App", Some(tmp_dir_bin.path().as_os_str()), true)
         .expect("valid dir launch spec");
     assert!(!dir_spec.use_systemd_scope);
     assert_eq!(dir_spec.program, "flatpak");
@@ -374,15 +357,15 @@ fn flatpak_launch_spec_rejects_non_executable_and_relative_systemd_run() {
     assert_eq!(rel_spec.program, "flatpak");
 
     // Multi-segment PATH: non-exec first dir shadowed by executable second dir.
-    let tmp_exec = TempDir::new("exec");
-    let exec_bin = tmp_exec.0.join("systemd-run");
+    let tmp_exec = PrivateStage::in_runtime("exec").unwrap();
+    let exec_bin = tmp_exec.path().join("systemd-run");
     assert!(std::fs::write(&exec_bin, "#!/bin/sh\nexit 0\n").is_ok());
     if let Ok(meta) = std::fs::metadata(&exec_bin) {
         let mut perms = meta.permissions();
         perms.set_mode(0o755);
         assert!(std::fs::set_permissions(&exec_bin, perms).is_ok());
     }
-    let joined = std::env::join_paths([&tmp_non_exec.0, &tmp_exec.0]).expect("join paths");
+    let joined = std::env::join_paths([tmp_non_exec.path(), tmp_exec.path()]).expect("join paths");
     let scoped =
         launch_for("org.example.App", Some(joined.as_os_str()), true).expect("scoped launch spec");
     assert!(scoped.use_systemd_scope);

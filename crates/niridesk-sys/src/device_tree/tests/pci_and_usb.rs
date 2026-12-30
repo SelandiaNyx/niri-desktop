@@ -1,13 +1,14 @@
 //! PCIe & USB sysfs probe, `pci.ids`/`usb.ids` lookup, and hardware-text boundary tests.
 
+use crate::fs_safe::transaction::PrivateStage;
 use super::super::*;
-use super::unique_temp_dir;
 use std::fs;
 use std::os::unix::fs::symlink;
 
 #[test]
 fn pcie_probe_reads_sysfs_iommu_driver_link_and_pci_ids_with_graceful_fallback() {
-    let tmp = unique_temp_dir("niridesk-pcie-test");
+    let tmp_guard = PrivateStage::in_runtime("pcie-test").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     let pci_root = tmp.join("sys_pci");
     fs::create_dir_all(&pci_root).unwrap();
 
@@ -76,13 +77,12 @@ C 03  Display controller
     let fallback_only = probe_pcie_devices_in(&pci_root, Some(&tmp.join("missing.ids")));
     assert_eq!(fallback_only[0].vendor_name, "Vendor 8086");
     assert_eq!(fallback_only[0].device_name, "Device 8086:e20b");
-
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]
 fn usb_probe_skips_colon_interfaces_aggregates_drivers_and_uses_usb_ids_fallback() {
-    let tmp = unique_temp_dir("niridesk-usb-test");
+    let tmp_guard = PrivateStage::in_runtime("usb-test").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     let usb_root = tmp.join("sys_usb");
     fs::create_dir_all(&usb_root).unwrap();
 
@@ -143,13 +143,12 @@ C 03  Human Interface Device
     let hub = &nodes[1];
     assert_eq!(hub.sysfs_id, "usb1");
     assert!(hub.is_root_hub);
-
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]
 fn empty_or_disconnected_buses_are_not_a_scan_failure() {
-    let tmp = unique_temp_dir("niridesk-disconnected");
+    let tmp_guard = PrivateStage::in_runtime("disconnected").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     let bus = tmp.join("devices");
     let ids = tmp.join("missing.ids");
     for present in [true, false] {
@@ -164,7 +163,6 @@ fn empty_or_disconnected_buses_are_not_a_scan_failure() {
         assert!(probe_pcie_devices_in(&bus, Some(&ids)).is_empty());
         assert!(probe_usb_tree_in(&bus, Some(&ids)).is_empty());
     }
-    fs::remove_dir_all(tmp).unwrap();
 }
 
 #[test]
@@ -228,7 +226,8 @@ fn pcie_and_usb_bidi_control_sanitization_and_hwdata_boundary_edges() {
     assert_eq!(make_pci(None, Some(8)).link_summary().as_deref(), Some("x8"));
     assert_eq!(make_pci(None, None).link_summary(), None);
 
-    let tmp = unique_temp_dir("niridesk-hw-edges");
+    let tmp_guard = PrivateStage::in_runtime("hw-edges").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     let pci_root = tmp.join("pci");
     let good_pci = pci_root.join("0000:06:00.0");
     let bad_vendor_pci = pci_root.join("0000:06:00.1");
@@ -298,6 +297,4 @@ fn pcie_and_usb_bidi_control_sanitization_and_hwdata_boundary_edges() {
     assert_eq!(unk.product_name, "USB abcd:ef01");
     let hub = usb.iter().find(|n| n.sysfs_id == "9-0").unwrap();
     assert!(hub.is_root_hub);
-
-    let _ = fs::remove_dir_all(&tmp);
 }

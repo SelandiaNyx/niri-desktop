@@ -9,13 +9,13 @@
 
 use std::cell::RefCell;
 use std::ffi::OsStr;
+use niridesk_fs::transaction::PrivateStage;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use niridesk_design::{
     ColorMode, CornerProfile, EyeCareMode, MAX_FONT_SCALE, MIN_FONT_SCALE, UiLocale, all_presets,
@@ -52,33 +52,6 @@ fn all_c0_c1_controls_65() -> Vec<char> {
 
 /// GTK4 CSS property tables initialize lazily and are not thread-safe across parallel tests.
 static CAPTURE_CSS_LOCK: Mutex<()> = Mutex::new(());
-static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempStateDir(PathBuf);
-
-impl TempStateDir {
-    fn new(label: &str) -> Self {
-        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "niridesk-capture-theme-{label}-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp state dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempStateDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 #[test]
 fn capture_spatial_glass_css_parses_cleanly_in_gtk4_across_all_presets_modes_and_profiles() {
     for preset in all_presets() {
@@ -175,7 +148,7 @@ fn state_dir_and_bounded_loader_reject_relative_paths_symlinks_and_oversized_jso
         Some(PathBuf::from("/run/user/1000/state/niridesk"))
     );
 
-    let tmp = TempStateDir::new("bounds");
+    let tmp = PrivateStage::in_runtime("theme-bounds").unwrap();
     let target = tmp.path().join("real-appearance.json");
     fs::write(&target, r#"{"color_mode":"light","ui_language":"zh_CN"}"#).expect("write target");
     symlink(&target, tmp.path().join("appearance.json")).expect("create symlink");
@@ -404,7 +377,7 @@ fn state_dir_priority_and_non_utf8_and_loader_exact_bounds() {
     let missing = load_from_state_dir(Path::new("/nonexistent/niridesk-missing-state-dir"));
     assert_eq!(missing.theme.mode, ColorMode::Dark);
 
-    let tmp = TempStateDir::new("exact-bounds");
+    let tmp = PrivateStage::in_runtime("theme-exact-bounds").unwrap();
     // Exact MAX_STATE_JSON_BYTES succeeds; MAX_STATE_JSON_BYTES + 1 falls back to Dark.
     let prefix = r#"{"color_mode":"light","pad":""#;
     let suffix = r#""}"#;

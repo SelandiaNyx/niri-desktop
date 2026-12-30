@@ -11,8 +11,7 @@
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::PathBuf;
 
 use super::super::has_control_or_bidi;
 use super::io::{apply_mangohud_preset_at, probe_mangohud_status_at};
@@ -74,32 +73,7 @@ const fn bidi_table_is_strictly_sorted() -> bool {
     true
 }
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "niridesk-mangohud-unit-{tag}-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create isolated temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use crate::fs_safe::transaction::PrivateStage;
 
 #[test]
 fn const_invariants_defaults_and_control_bidi_predicate() {
@@ -542,7 +516,7 @@ fn render_roundtrips_all_preset_position_pairs_and_isolates_injection() {
 
 #[test]
 fn io_probe_and_apply_honor_raii_tempdir_symlinks_and_size_cap() {
-    let dir = TempDir::new("io-guards");
+    let dir = PrivateStage::in_runtime("io-guards").unwrap();
     let conf = dir.path().join("MangoHud/MangoHud.conf");
 
     let missing = probe_mangohud_status_at(&conf);

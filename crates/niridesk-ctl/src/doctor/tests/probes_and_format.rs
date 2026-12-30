@@ -17,7 +17,8 @@ use super::*;
 
 #[test]
 fn probe_topology_in_handles_hybrid_cpu_and_skips_suspended_dgpu_connectors() {
-    let dir = temp_dir("topo");
+    let fixture = temp_dir("topo");
+    let dir = fixture.path();
     let sys = dir.join("sys");
     let proc = dir.join("proc");
     let os_rel = dir.join("os-release");
@@ -65,8 +66,6 @@ fn probe_topology_in_handles_hybrid_cpu_and_skips_suspended_dgpu_connectors() {
     assert_eq!(topo.gpus.len(), 2);
     assert_eq!(topo.gpus[0].connected_connectors, Some(1));
     assert_eq!(topo.gpus[1].connected_connectors, None);
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -214,12 +213,12 @@ async fn probe_stage_ipc_reads_pong_omits_wallpaper_path_and_flags_mismatches() 
         stage_probe::synthesize_stage_check(&nonzero_swap).detail,
         "swap_interval_nonzero"
     );
-
 }
 
 #[test]
 fn probe_topology_sorts_drm_cards_numerically_and_preserves_d3cold_guard() {
-    let root = temp_dir("drm-sort");
+    let fixture = temp_dir("drm-sort");
+    let root = fixture.path();
     let sys = root.join("sys");
     let proc_dir = root.join("proc");
     let drm = sys.join("class/drm");
@@ -256,8 +255,6 @@ fn probe_topology_sorts_drm_cards_numerically_and_preserves_d3cold_guard() {
     );
     assert_eq!(topo.gpus[2].connected_connectors, Some(2));
     assert_eq!(topo.gpus[3].connected_connectors, None);
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]

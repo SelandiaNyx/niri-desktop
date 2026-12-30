@@ -2,8 +2,7 @@
 
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 
 use niridesk_design::{
     ColorMode, CornerProfile, EyeCareMode, default_preset, find_preset,
@@ -15,8 +14,6 @@ use super::clock::ClockSnapshot;
 use super::json_config::{
     load_visual_config_from_dir, load_visual_config_from_dir_with_corner_profile, state_dir,
 };
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const BIDI_CONTROLS: [char; 17] = [
     '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
@@ -42,30 +39,7 @@ fn c0_c1_controls() -> Vec<char> {
     out
 }
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "niridesk-lock-{tag}-{}-{seq}",
-            std::process::id(),
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 
 #[test]
 fn clock_snapshot_and_state_dir_respect_strict_single_language_locale() {
@@ -83,7 +57,7 @@ fn clock_snapshot_and_state_dir_respect_strict_single_language_locale() {
     );
     assert!(en_clock.date_subtitle.is_ascii());
 
-    let tmp = TempDir::new("locale-test");
+    let tmp = PrivateStage::in_runtime("locale-test").unwrap();
     fs::write(
         tmp.path().join("language.json"),
         r#"{"ui_language":"en_US","session_locale":""}"#,
@@ -104,7 +78,7 @@ fn clock_snapshot_and_state_dir_respect_strict_single_language_locale() {
 
 #[test]
 fn preset_override_preserves_preset_corner_profile_over_saved_appearance() {
-    let tmp = TempDir::new("preset-corner-test");
+    let tmp = PrivateStage::in_runtime("preset-corner-test").unwrap();
     fs::write(
         tmp.path().join("appearance.json"),
         r#"{"preset":"miku_blueprint","corner_profile":"soft_tactile","color_mode":"dark"}"#,
@@ -144,7 +118,7 @@ fn preset_override_preserves_preset_corner_profile_over_saved_appearance() {
 
 #[test]
 fn default_opacity_without_custom_opacity_flag_does_not_clobber_preset_glass() {
-    let tmp = TempDir::new("opacity-flag-test");
+    let tmp = PrivateStage::in_runtime("opacity-flag-test").unwrap();
     fs::write(
         tmp.path().join("appearance.json"),
         r#"{"preset":"niridesk_architectural","color_mode":"dark","opacity":0.95,"custom_opacity":false}"#,
@@ -206,7 +180,7 @@ fn state_dir_never_falls_back_to_shared_tmp() {
 
 #[test]
 fn lock_media_privacy_toggle_loads_from_lock_and_appearance_json() {
-    let tmp = TempDir::new("privacy-test");
+    let tmp = PrivateStage::in_runtime("privacy-test").unwrap();
 
     // Default when neither file sets it: visible (`hide_media = false`) unless env overrides.
     let cfg_default = load_visual_config_from_dir(tmp.path(), None, None, None, None);
@@ -241,7 +215,7 @@ fn lock_media_privacy_toggle_loads_from_lock_and_appearance_json() {
 
 #[test]
 fn state_loader_degrades_safely_on_symlinked_or_oversized_appearance_json() {
-    let tmp = TempDir::new("bounds-test");
+    let tmp = PrivateStage::in_runtime("bounds-test").unwrap();
 
     let target = tmp.path().join("real-appearance.json");
     fs::write(&target, r#"{"preset":"sakura","color_mode":"light"}"#).unwrap();
@@ -258,7 +232,7 @@ fn state_loader_degrades_safely_on_symlinked_or_oversized_appearance_json() {
 
 #[test]
 fn wallpaper_json_rejects_relative_and_traversal_paths() {
-    let tmp = TempDir::new("wp-traversal");
+    let tmp = PrivateStage::in_runtime("wp-traversal").unwrap();
     let valid_img = tmp.path().join("valid.png");
     fs::write(&valid_img, b"\x89PNG\r\n\x1a\n").unwrap();
 
@@ -299,7 +273,7 @@ fn wallpaper_json_rejects_relative_and_traversal_paths() {
 
 #[test]
 fn appearance_json_guards_non_finite_and_out_of_range_font_scale_and_opacity() {
-    let tmp = TempDir::new("font-bounds");
+    let tmp = PrivateStage::in_runtime("font-bounds").unwrap();
     fs::write(tmp.path().join("appearance.json"), r#"{"font_size":-50.0}"#).unwrap();
     let cfg_neg = load_visual_config_from_dir(tmp.path(), None, None, None, None);
     assert!(cfg_neg.theme.base_size_px.is_finite() && cfg_neg.theme.base_size_px >= 8.0);
@@ -346,7 +320,7 @@ fn clock_snapshot_boundaries_and_single_language_purity_across_calendar() {
 
 #[test]
 fn locale_resolution_precedence_and_system_sentinel() {
-    let tmp = TempDir::new("locale-precedence");
+    let tmp = PrivateStage::in_runtime("locale-precedence").unwrap();
 
     // `app.locale` wins over `app.ui_language`, `lang.ui_language`, and `lang.session_locale`.
     fs::write(
@@ -386,7 +360,7 @@ fn locale_resolution_precedence_and_system_sentinel() {
 
 #[test]
 fn appearance_json_font_scale_font_size_and_overflow_boundaries() {
-    let tmp = TempDir::new("font-scale-exact");
+    let tmp = PrivateStage::in_runtime("font-scale-exact").unwrap();
 
     // `font_scale` takes precedence over `font_size`, and `niridesk_design` clamps scale
     // to [MIN_FONT_SCALE, MAX_FONT_SCALE] (0.85..=1.35) against `default_preset().typography.base_size_px`.
@@ -434,7 +408,7 @@ fn appearance_json_font_scale_font_size_and_overflow_boundaries() {
 
 #[test]
 fn state_loader_handles_malformed_json_and_unicode_control_characters() {
-    let tmp = TempDir::new("unicode-controls");
+    let tmp = PrivateStage::in_runtime("unicode-controls").unwrap();
 
     for raw in ["", "{", "null", "[]", r#"{"preset":123,"color_mode":true}"#] {
         fs::write(tmp.path().join("appearance.json"), raw).unwrap();
@@ -488,7 +462,7 @@ fn state_loader_handles_malformed_json_and_unicode_control_characters() {
 
 #[test]
 fn wallpaper_json_fallback_precedence_extensions_and_workshop_preview() {
-    let tmp = TempDir::new("wp-preview");
+    let tmp = PrivateStage::in_runtime("wp-preview").unwrap();
     let primary_png = tmp.path().join("primary.PNG");
     let fallback_webp = tmp.path().join("fallback.webp");
     let bad_svg = tmp.path().join("vector.svg");
@@ -571,7 +545,7 @@ fn wallpaper_json_fallback_precedence_extensions_and_workshop_preview() {
 
 #[test]
 fn wallpaper_json_rejects_empty_nul_and_symlinked_or_oversized_state_files() {
-    let tmp = TempDir::new("wp-nul-sym");
+    let tmp = PrivateStage::in_runtime("wp-nul-sym").unwrap();
     let valid_img = tmp.path().join("good.bmp");
     fs::write(&valid_img, b"BM").unwrap();
 

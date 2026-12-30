@@ -9,22 +9,22 @@ use super::TempDirGuard;
 #[test]
 fn media_privacy_v4l2_alsa_and_camera_block_conf() {
     let td = TempDirGuard::new("privacy");
-    let v4l2 = td.0.join("v4l2/video0");
+    let v4l2 = td.path().join("v4l2/video0");
     fs::create_dir_all(&v4l2).unwrap();
     fs::write(v4l2.join("name"), "Integrated Camera\n").unwrap();
-    assert_eq!(scan_v4l2_cameras_in(&td.0.join("v4l2")), vec!["Integrated Camera"]);
+    assert_eq!(scan_v4l2_cameras_in(&td.path().join("v4l2")), vec!["Integrated Camera"]);
 
-    let sub = td.0.join("asound/card1/pcm0c/sub0");
+    let sub = td.path().join("asound/card1/pcm0c/sub0");
     fs::create_dir_all(&sub).unwrap();
     fs::write(sub.join("status"), "state: RUNNING\nowner_pid   : 4242\n").unwrap();
-    let proc_dir = td.0.join("proc/4242");
+    let proc_dir = td.path().join("proc/4242");
     fs::create_dir_all(&proc_dir).unwrap();
     fs::write(proc_dir.join("comm"), "firefox\n").unwrap();
-    let mics = scan_alsa_capture_in(&td.0.join("asound"), &td.0.join("proc"));
+    let mics = scan_alsa_capture_in(&td.path().join("asound"), &td.path().join("proc"));
     assert_eq!(mics.len(), 1);
     assert_eq!((mics[0].pid, mics[0].comm.as_str()), (4242, "firefox"));
     assert!(render_camera_block_conf().contains("blacklist uvcvideo"));
-    let snap = media_privacy::inspect(&td.0.join("sys"), &td.0.join("proc"));
+    let snap = media_privacy::inspect(&td.path().join("sys"), &td.path().join("proc"));
     assert_eq!(snap.video_coverage, MediaCoverage::Unavailable);
     assert_eq!(snap.holder_coverage, MediaCoverage::Partial);
     assert_eq!(snap.uvcvideo_loaded, None);
@@ -50,7 +50,7 @@ fn rail_layout_config_sanitizes_persists_formats_clock_and_probes_safely() {
     use std::os::unix::fs::symlink;
 
     let td = TempDirGuard::new("rail-layout");
-    let cfg_path = td.0.join("rail-layout.json");
+    let cfg_path = td.path().join("rail-layout.json");
     assert_eq!(RailLayoutConfig::load_from(&cfg_path), RailLayoutConfig::default());
     fs::write(&cfg_path, "{broken json").unwrap();
     assert_eq!(RailLayoutConfig::load_from(&cfg_path), RailLayoutConfig::default());
@@ -96,25 +96,25 @@ fn rail_layout_config_sanitizes_persists_formats_clock_and_probes_safely() {
         id: "api".into(), label: "API".into(), enabled: true, interval_secs: 10,
         hide_when_inactive: false, probe: DeclarativeProbeKind::LocalTcpPort { port: live_port },
     };
-    assert!(evaluate_declarative_capsule_in(&up_cap, &td.0, &[], false).active);
+    assert!(evaluate_declarative_capsule_in(&up_cap, td.path(), &[], false).active);
     drop(listener);
-    let mut closed_confirmed = !evaluate_declarative_capsule_in(&up_cap, &td.0, &[], false).active;
+    let mut closed_confirmed = !evaluate_declarative_capsule_in(&up_cap, td.path(), &[], false).active;
     if !closed_confirmed {
         for _ in 0..3 {
             let probe = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = probe.local_addr().unwrap().port();
             drop(probe);
             let closed_cap = DeclarativeStatusCapsule { probe: DeclarativeProbeKind::LocalTcpPort { port }, ..up_cap.clone() };
-            if !evaluate_declarative_capsule_in(&closed_cap, &td.0, &[], false).active {
+            if !evaluate_declarative_capsule_in(&closed_cap, td.path(), &[], false).active {
                 closed_confirmed = true;
                 break;
             }
         }
     }
     assert!(closed_confirmed);
-    assert!(!evaluate_declarative_capsule_in(&DeclarativeStatusCapsule { probe: DeclarativeProbeKind::LocalTcpPort { port: 0 }, ..up_cap }, &td.0, &[], false).active);
+    assert!(!evaluate_declarative_capsule_in(&DeclarativeStatusCapsule { probe: DeclarativeProbeKind::LocalTcpPort { port: 0 }, ..up_cap }, td.path(), &[], false).active);
 
-    let sys = td.0.join("sys");
+    let sys = td.path().join("sys");
     fs::create_dir_all(sys.join("class/hwmon/hwmon0")).unwrap();
     fs::write(sys.join("class/hwmon/hwmon0/name"), "k10temp\n").unwrap();
     fs::write(sys.join("class/hwmon/hwmon0/temp1_input"), "88000\n").unwrap();
@@ -127,7 +127,7 @@ fn rail_layout_config_sanitizes_persists_formats_clock_and_probes_safely() {
     );
     assert!(therm_res.active && therm_res.warn && therm_res.text.contains("88°"));
 
-    let safe_dir = td.0.join("safe");
+    let safe_dir = td.path().join("safe");
     fs::create_dir_all(&safe_dir).unwrap();
     let real_file = safe_dir.join("status.txt");
     fs::write(&real_file, format!("OK-{}\n", "X".repeat(200))).unwrap();
@@ -149,29 +149,29 @@ fn rail_layout_config_sanitizes_persists_formats_clock_and_probes_safely() {
 #[test]
 fn os_conv_security_bidi_utf8_nonfinite_and_traversal_guards() {
     let td = TempDirGuard::new("sec-trust");
-    let tb = td.0.join("tb/0-1");
+    let tb = td.path().join("tb/0-1");
     fs::create_dir_all(&tb).unwrap();
     fs::write(tb.join("authorized"), "1\n").unwrap();
     fs::write(tb.join("device_name"), "\u{202E}Dock\t\nPro\x07\u{200B}\n").unwrap();
     fs::write(tb.join("vendor_name"), "\u{FEFF}Acme\u{061C}\n").unwrap();
     fs::write(tb.join("unique_id"), "a1b2-ééé\u{202E}\n").unwrap();
-    let devs = scan_bus_trust_devices_in(&td.0.join("tb"), &td.0.join("usb"));
+    let devs = scan_bus_trust_devices_in(&td.path().join("tb"), &td.path().join("usb"));
     assert_eq!(devs.len(), 1);
     assert_eq!((devs[0].name.as_str(), devs[0].vendor.as_str(), devs[0].id_tag.as_str()), ("Dock Pro", "Acme", "…-ééé"));
 
-    let v4l2 = td.0.join("v4l2");
+    let v4l2 = td.path().join("v4l2");
     fs::create_dir_all(v4l2.join("video0")).unwrap();
     fs::create_dir_all(v4l2.join("video_bogus")).unwrap();
     fs::write(v4l2.join("video0/name"), "Cam\t\u{202E}HD\x07\n").unwrap();
     fs::write(v4l2.join("video_bogus/name"), "ShouldSkip\n").unwrap();
     assert_eq!(scan_v4l2_cameras_in(&v4l2), vec!["Cam HD"]);
 
-    let asound = td.0.join("asound");
+    let asound = td.path().join("asound");
     fs::create_dir_all(asound.join("card0/pcm0c/sub0")).unwrap();
     fs::create_dir_all(asound.join("card_x/pcm0c/sub0")).unwrap();
     fs::write(asound.join("card0/pcm0c/sub0/status"), "state: RUNNING\nowner_pid: 77\n").unwrap();
     fs::write(asound.join("card_x/pcm0c/sub0/status"), "state: RUNNING\nowner_pid: 77\n").unwrap();
-    let proc_dir = td.0.join("proc");
+    let proc_dir = td.path().join("proc");
     fs::create_dir_all(proc_dir.join("77")).unwrap();
     fs::write(proc_dir.join("77/comm"), "rec\u{202E}\x1bapp\n").unwrap();
     let mics = scan_alsa_capture_in(&asound, &proc_dir);
@@ -200,7 +200,7 @@ fn os_conv_rem2_rail_security_guards() {
     assert_eq!(raw_cfg.capsules[0].label, "A B");
     assert!(matches!(&raw_cfg.capsules[0].probe, DeclarativeProbeKind::SysfsThermal { zone_name, .. } if zone_name == "cpu0"));
 
-    let sys = td.0.join("sys");
+    let sys = td.path().join("sys");
     fs::create_dir_all(sys.join("class/hwmon/hwmon0")).unwrap();
     fs::write(sys.join("class/hwmon/hwmon0/name"), "cpu\u{202E}t\n").unwrap();
     fs::write(sys.join("class/hwmon/hwmon0/temp1_input"), "65536000\n").unwrap();

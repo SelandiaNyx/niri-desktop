@@ -7,8 +7,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::*;
 use crate::domains::sanitize::is_bidi_or_invisible_format;
@@ -17,37 +15,8 @@ type BadgeTriple = (BadgeKind, &'static str, &'static str);
 type BadgeFixture = (UiLocale, bool, BadgeKind, &'static str);
 
 const LEGACY_TOOLS: [&str; 4] = ["grim", "slurp", "satty", "wf-recorder"];
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
-/// RAII temporary directory rooted at `std::env::temp_dir()`, cleaned up on drop even on panic.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "niridesk-{prefix}-{}-{nanos}-{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 
 fn assert_clean_single_line_copy(loc: UiLocale, text: &str) {
     assert!(!text.is_empty(), "localized copy must not be empty");
@@ -153,7 +122,7 @@ fn capture_engine_badges_have_exact_copy_and_distinct_states() {
 
 #[test]
 fn resolve_existing_folder_target_walks_ancestors_then_existing_home_then_root() {
-    let tmp = TempDir::new("cap-folder");
+    let tmp = PrivateStage::in_runtime("cap-folder").unwrap();
     let base = tmp.path();
     let existing_sub = base.join("captures");
     fs::create_dir_all(&existing_sub).expect("create existing subdir");
@@ -203,7 +172,7 @@ fn resolve_existing_folder_target_walks_ancestors_then_existing_home_then_root()
 
 #[test]
 fn resolve_existing_folder_target_rejects_regular_files() {
-    let tmp = TempDir::new("cap-regular-file");
+    let tmp = PrivateStage::in_runtime("cap-regular-file").unwrap();
     let base = tmp.path();
     let regular_file = base.join("shot.png");
     fs::write(&regular_file, b"png").expect("create regular file");
@@ -225,7 +194,7 @@ fn resolve_existing_folder_target_rejects_regular_files() {
 
 #[test]
 fn resolve_existing_folder_target_handles_trailing_slashes_and_special_names() {
-    let tmp = TempDir::new("cap-special");
+    let tmp = PrivateStage::in_runtime("cap-special").unwrap();
     let special_dir = tmp.path().join("My 'Shots' & 截图 $100% \\ dir");
     fs::create_dir_all(&special_dir).expect("create special dir");
     let fallback_home = tmp.path().join("home-alt");
@@ -259,7 +228,7 @@ fn resolve_existing_folder_target_handles_trailing_slashes_and_special_names() {
 
 #[test]
 fn resolve_existing_folder_target_handles_root_and_relative_paths() {
-    let tmp = TempDir::new("cap-relative");
+    let tmp = PrivateStage::in_runtime("cap-relative").unwrap();
     let fallback_home = tmp.path().join("fallback");
     fs::create_dir_all(&fallback_home).expect("create fallback home");
 
@@ -289,7 +258,7 @@ fn resolve_existing_folder_target_handles_root_and_relative_paths() {
 fn resolve_existing_folder_target_handles_symlinks_and_broken_links() {
     use std::os::unix::fs::symlink;
 
-    let tmp = TempDir::new("cap-symlink");
+    let tmp = PrivateStage::in_runtime("cap-symlink").unwrap();
     let real_dir = tmp.path().join("real-captures");
     fs::create_dir_all(&real_dir).expect("create real dir");
     let fallback_home = tmp.path().join("fallback-home");
@@ -434,7 +403,7 @@ fn format_capture_engine_badge_and_toast_are_deterministic() {
 
 #[test]
 fn resolve_existing_folder_target_preserves_bidi_unicode_ws_and_control_dir_names() {
-    let tmp = TempDir::new("cap-unicode-dir");
+    let tmp = PrivateStage::in_runtime("cap-unicode-dir").unwrap();
     let base = tmp.path();
     let fallback_home = base.join("home");
     fs::create_dir_all(&fallback_home).expect("create fallback home");
@@ -478,7 +447,7 @@ fn resolve_existing_folder_target_preserves_bidi_unicode_ws_and_control_dir_name
 
 #[test]
 fn resolve_existing_folder_target_handles_deep_missing_dot_segments_and_duplicate_slashes() {
-    let tmp = TempDir::new("cap-deep");
+    let tmp = PrivateStage::in_runtime("cap-deep").unwrap();
     let base = tmp.path();
     let fallback_home = base.join("home");
     fs::create_dir_all(&fallback_home).expect("create fallback home");
@@ -530,7 +499,7 @@ fn resolve_existing_folder_target_handles_deep_missing_dot_segments_and_duplicat
 
 #[test]
 fn resolve_existing_folder_target_handles_edge_case_home_values() {
-    let tmp = TempDir::new("cap-home-edge");
+    let tmp = PrivateStage::in_runtime("cap-home-edge").unwrap();
     let base = tmp.path();
     let file_home = base.join("file-home");
     fs::write(&file_home, b"not a dir").expect("create file home");
@@ -559,7 +528,7 @@ fn resolve_existing_folder_target_handles_edge_case_home_values() {
 fn resolve_existing_folder_target_handles_symlink_chains_and_cycles() {
     use std::os::unix::fs::symlink;
 
-    let tmp = TempDir::new("cap-symlink-cycle");
+    let tmp = PrivateStage::in_runtime("cap-symlink-cycle").unwrap();
     let base = tmp.path();
     let real_dir = base.join("real");
     fs::create_dir_all(&real_dir).expect("create real dir");

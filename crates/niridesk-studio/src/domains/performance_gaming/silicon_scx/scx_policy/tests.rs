@@ -1,21 +1,18 @@
 //! Detached GTK widgets and a private synthetic policy. No service starts,
 //! authorization, executable invocation, sysfs queries or live defaults.
 
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 use super::*;
 use niridesk_design::validate_single_language_copy;
 use std::{
     fs,
-    os::unix::fs::{DirBuilderExt, PermissionsExt, symlink},
-    time::{SystemTime, UNIX_EPOCH},
+    os::unix::fs::{PermissionsExt, symlink},
 };
 
 fn fixture() -> Prepared {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!("nd-sched-ui-{}-{stamp}", std::process::id()));
-    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let root_guard = PrivateStage::in_runtime("nd-sched-ui").unwrap();
+    let root = root_guard.path().to_owned();
+
     let files = ConfigFilesManager::new(root.join("niri"), root.join("xdg"), root.join("state"))
         .with_home_dir(root.join("home"))
         .with_etc_root(root.join("etc"));
@@ -39,7 +36,7 @@ fn fixture() -> Prepared {
         0o644,
     );
     let review = files.review_scx_service().unwrap();
-    fs::remove_dir_all(root).unwrap();
+
     Prepared::new(review)
 }
 

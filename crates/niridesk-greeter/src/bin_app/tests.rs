@@ -7,10 +7,7 @@
 
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use niridesk_design::{ColorMode, CornerProfile};
 use niridesk_greeter::{
@@ -24,37 +21,7 @@ use super::preview::run_preview_png;
 type DimensionCase = (i32, i32, bool);
 type ArgSlice<'a> = &'a [&'a str];
 
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
-
-/// RAII temporary directory rooted under `std::env::temp_dir()`, cleaned up on drop even on panic.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "niridesk-greeter-{prefix}-{}-{nanos}-{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 
 #[test]
 fn cli_constants_and_defaults_satisfy_invariants() {
@@ -88,7 +55,7 @@ fn cli_constants_and_defaults_satisfy_invariants() {
 
 #[test]
 fn cli_parser_supports_all_greeter_flags_aliases_and_last_wins() {
-    let tmp = TempDir::new("cli-flags");
+    let tmp = PrivateStage::in_runtime("cli-flags").unwrap();
     let cfg_dir = tmp.path().join("cfg");
     let png_path = tmp.path().join("greeter.png");
     let alias_png = tmp.path().join("greeter-alias.png");
@@ -456,7 +423,7 @@ fn cli_parser_rejects_unsafe_username_and_prompt_control_or_bidi_chars() {
 
 #[test]
 fn preview_runner_handles_missing_path_valid_render_and_symlink_rejection() {
-    let tmp = TempDir::new("preview-runner");
+    let tmp = PrivateStage::in_runtime("preview-runner").unwrap();
     let visual = load_greeter_config(&GreeterConfigOptions {
         config_dir: Some(tmp.path().join("missing-cfg")),
         locale_override: Some(UiLocale::EnUs),

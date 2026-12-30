@@ -1,6 +1,7 @@
 //! Strict legacy names, destination safety, and textual listing diagnostics.
 //! The real archive reader and its raw-header tests live separately.
 
+use crate::fs_safe::transaction::PrivateStage;
 use super::super::{
     MAX_BUNDLE_ENTRIES, MAX_BUNDLE_SINGLE_FILE_BYTES, SystemOpsError,
     bundle_export::{
@@ -8,8 +9,7 @@ use super::super::{
     },
     bundle_import::{normalize_bundle_entry_path, validate_tar_entry_specs},
 };
-use super::unique_tmp_dir;
-use std::{fs, path::Path};
+use std::path::Path;
 
 #[test]
 fn bundle_allowlist_parent_dirs_and_secure_export_paths() {
@@ -77,9 +77,9 @@ fn bundle_allowlist_parent_dirs_and_secure_export_paths() {
     ] {
         assert!(Destination::new(Path::new(path)).is_err());
     }
-    let temp = unique_tmp_dir("destination");
+    let temp_guard = PrivateStage::in_runtime("destination").unwrap();
+    let temp = temp_guard.path().to_owned();
     assert!(Destination::new(&temp.join("new $' &.tar.gz")).is_ok());
-    fs::remove_dir_all(&temp).unwrap();
 }
 
 #[test]

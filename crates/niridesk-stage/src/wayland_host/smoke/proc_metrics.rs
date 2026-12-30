@@ -154,46 +154,14 @@ pub(super) fn bytes_to_mib(bytes: u64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use std::fs::DirBuilder;
-    use std::os::unix::fs::{DirBuilderExt, symlink};
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
     use super::*;
-
-    struct PrivateTempDir(PathBuf);
-
-    impl PrivateTempDir {
-        fn new(label: &str) -> Self {
-            static SEQ: AtomicU64 = AtomicU64::new(0);
-            let base = std::env::var_os("XDG_RUNTIME_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(std::env::temp_dir);
-            let id = SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = base.join(format!(
-                "niridesk-stage-proc-metrics-test-{label}-{}-{id}",
-                std::process::id()
-            ));
-            let _ = fs::remove_dir_all(&path);
-            DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&path)
-                .unwrap_or_else(|e| panic!("failed to create test dir '{}': {e}", path.display()));
-            Self(path)
-        }
-    }
-
-    impl Drop for PrivateTempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use niridesk_fs::transaction::PrivateStage;
+    use std::os::unix::fs::symlink;
 
     #[test]
     fn read_proc_file_bounded_reads_within_limit_and_exact_cap() {
-        let dir = PrivateTempDir::new("bounded-within");
-        let path = dir.0.join("sample");
+        let dir = PrivateStage::in_runtime("metrics-bounded-within").unwrap();
+        let path = dir.path().join("sample");
         let content = "Threads:\t4\n";
         assert!(fs::write(&path, content).is_ok());
 
@@ -206,15 +174,15 @@ mod tests {
 
     #[test]
     fn read_proc_file_bounded_truncates_at_cap_and_rejects_invalid_utf8() {
-        let dir = PrivateTempDir::new("bounded-trunc-utf8");
-        let ascii_path = dir.0.join("ascii");
+        let dir = PrivateStage::in_runtime("metrics-bounded-trunc-utf8").unwrap();
+        let ascii_path = dir.path().join("ascii");
         assert!(fs::write(&ascii_path, "0123456789").is_ok());
         assert_eq!(
             read_proc_file_bounded(&ascii_path, 4).as_deref(),
             Some("0123")
         );
 
-        let split_utf8_path = dir.0.join("split-utf8");
+        let split_utf8_path = dir.path().join("split-utf8");
         // "aé" is 3 bytes: 0x61, 0xC3, 0xA9; capping at 2 splits the multi-byte char.
         assert!(fs::write(&split_utf8_path, "a\u{00e9}").is_ok());
         assert_eq!(read_proc_file_bounded(&split_utf8_path, 2), None);
@@ -223,18 +191,18 @@ mod tests {
             Some("a\u{00e9}")
         );
 
-        let invalid_path = dir.0.join("invalid");
+        let invalid_path = dir.path().join("invalid");
         assert!(fs::write(&invalid_path, [0x66u8, 0x6f, 0xff, 0x6f]).is_ok());
         assert_eq!(read_proc_file_bounded(&invalid_path, 64), None);
 
-        assert_eq!(read_proc_file_bounded(&dir.0.join("missing"), 64), None);
+        assert_eq!(read_proc_file_bounded(&dir.path().join("missing"), 64), None);
     }
 
     #[test]
     fn read_proc_file_bounded_follows_symlinks() {
-        let dir = PrivateTempDir::new("bounded-symlink");
-        let target = dir.0.join("target");
-        let link = dir.0.join("link");
+        let dir = PrivateStage::in_runtime("metrics-bounded-symlink").unwrap();
+        let target = dir.path().join("target");
+        let link = dir.path().join("link");
         assert!(fs::write(&target, "size:\t4096\n").is_ok());
         assert!(symlink(&target, &link).is_ok());
 

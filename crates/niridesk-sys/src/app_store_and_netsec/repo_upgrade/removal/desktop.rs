@@ -233,8 +233,8 @@ mod tests {
 
     #[tokio::test]
     async fn local_symlink_never_follows_the_system_launcher() {
-        let root = crate::app_store_and_netsec::tests::TempDirGuard::new("local-link");
-        let path = root.0.join("link.desktop");
+        let root = crate::fs_safe::transaction::PrivateStage::in_runtime("local-link").unwrap();
+        let path = root.path().join("link.desktop");
         std::os::unix::fs::symlink("target.desktop", &path).unwrap();
         assert_eq!(probe_desktop_package(&path).await, Ok(None));
     }

@@ -6,8 +6,6 @@ use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use niridesk_design::validate_single_language_copy;
 use niridesk_ipc::{MediaCommand, UiLocale};
@@ -15,37 +13,7 @@ use niridesk_sys::{MprisPlaybackStatus, MprisTrackInfo};
 
 use super::*;
 
-static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// RAII temporary directory guard scoped with PID, monotonic sequence counter, and timestamp.
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn new(prefix: &str) -> Self {
-        let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "{prefix}-{}-{seq}-{nanos}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 
 fn write_supply(root: &Path, name: &str, files: &[(&str, &str)]) -> PathBuf {
     let dir = root.join(name);
@@ -72,7 +40,7 @@ fn sample_track(bus: &str, identity: &str, title: &str, artist: &str) -> MprisTr
 
 #[test]
 fn battery_probe_returns_none_on_desktop_empty_or_missing_sysfs_dir() {
-    let tmp = TempDirGuard::new("niridesk-lock-bat-desktop");
+    let tmp = PrivateStage::in_runtime("niridesk-lock-bat-desktop").unwrap();
     assert_eq!(probe_system_battery_in(tmp.path()), None);
 
     // Regular file inside root must be ignored cleanly.
@@ -100,7 +68,7 @@ fn battery_probe_returns_none_on_desktop_empty_or_missing_sysfs_dir() {
 
 #[test]
 fn battery_probe_handles_single_non_bat0_charge_fallback_and_corrupt_files() {
-    let tmp = TempDirGuard::new("niridesk-lock-bat-single");
+    let tmp = PrivateStage::in_runtime("niridesk-lock-bat-single").unwrap();
     write_supply(
         tmp.path(),
         "BAT1",
@@ -146,7 +114,7 @@ fn battery_probe_handles_single_non_bat0_charge_fallback_and_corrupt_files() {
     assert!(!snap.state.is_low_warning(0));
 
     // `charge_now`/`charge_full` fallback when `energy_*` is absent, clamping `now > full`.
-    let chg = TempDirGuard::new("niridesk-lock-bat-charge");
+    let chg = PrivateStage::in_runtime("niridesk-lock-bat-charge").unwrap();
     write_supply(
         chg.path(),
         "macsmc-battery",
@@ -162,7 +130,7 @@ fn battery_probe_handles_single_non_bat0_charge_fallback_and_corrupt_files() {
     assert_eq!(snap.state, BatteryChargeState::NotCharging);
 
     // Negative capacity clamps to 0%; `energy_full == 0` falls back to `capacity`.
-    let neg = TempDirGuard::new("niridesk-lock-bat-neg");
+    let neg = PrivateStage::in_runtime("niridesk-lock-bat-neg").unwrap();
     write_supply(
         neg.path(),
         "BAT0",
@@ -179,7 +147,7 @@ fn battery_probe_handles_single_non_bat0_charge_fallback_and_corrupt_files() {
     assert_eq!(snap.state, BatteryChargeState::Unknown);
 
     // Huge `u64::MAX` counters must not overflow (weighted math uses `u128`).
-    let huge = TempDirGuard::new("niridesk-lock-bat-u64max");
+    let huge = PrivateStage::in_runtime("niridesk-lock-bat-u64max").unwrap();
     write_supply(
         huge.path(),
         "BAT0",
@@ -208,7 +176,7 @@ fn battery_probe_handles_single_non_bat0_charge_fallback_and_corrupt_files() {
 
 #[test]
 fn battery_probe_weights_mixed_and_multi_batteries_and_respects_present_zero() {
-    let tmp = TempDirGuard::new("niridesk-lock-bat-multi");
+    let tmp = PrivateStage::in_runtime("niridesk-lock-bat-multi").unwrap();
     // 24Wh capacity, 12Wh remaining (50%) — Full
     write_supply(
         tmp.path(),
@@ -249,7 +217,7 @@ fn battery_probe_weights_mixed_and_multi_batteries_and_respects_present_zero() {
     assert_eq!(snap.battery_count, 2);
 
     // Mixed energy + capacity-only batteries average percentages cleanly (50% & 100% -> 75%).
-    let mixed = TempDirGuard::new("niridesk-lock-bat-mixed");
+    let mixed = PrivateStage::in_runtime("niridesk-lock-bat-mixed").unwrap();
     write_supply(
         mixed.path(),
         "BAT0",
@@ -275,7 +243,7 @@ fn battery_probe_weights_mixed_and_multi_batteries_and_respects_present_zero() {
     assert_eq!(snap.battery_count, 2);
 
     // Capacity-only rounding half-up: (33 + 34) / 2 = 33.5 -> 34%.
-    let cap_only = TempDirGuard::new("niridesk-lock-bat-cap");
+    let cap_only = PrivateStage::in_runtime("niridesk-lock-bat-cap").unwrap();
     write_supply(cap_only.path(), "BAT0", &[("type", "Battery\n"), ("capacity", "33\n")]);
     write_supply(cap_only.path(), "BAT1", &[("type", "Battery\n"), ("capacity", "34\n")]);
     let snap = probe_system_battery_in(cap_only.path()).expect("cap-only snapshot");
@@ -283,7 +251,7 @@ fn battery_probe_weights_mixed_and_multi_batteries_and_respects_present_zero() {
     assert_eq!(snap.state, BatteryChargeState::Unknown);
 
     // Never cross-pair `energy_now` (µWh) with `charge_full` (µAh) or vice versa.
-    let cross_unit = TempDirGuard::new("niridesk-lock-bat-cross-unit");
+    let cross_unit = PrivateStage::in_runtime("niridesk-lock-bat-cross-unit").unwrap();
     write_supply(
         cross_unit.path(),
         "BAT0",

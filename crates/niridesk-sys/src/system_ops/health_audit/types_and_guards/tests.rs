@@ -9,8 +9,6 @@
 
 use std::fs;
 use std::os::unix::fs::symlink;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::MAX_AUDIT_CONFIG_BYTES;
 use super::env_and_kernel::{
@@ -45,35 +43,7 @@ const _: () = {
     assert!(UNICODE_WS_18.len() == 18);
 };
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// RAII temporary directory scoped to a single test, removed deterministically on drop.
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "nd-audit-guard-{tag}-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp test dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
+use crate::fs_safe::transaction::PrivateStage;
 
 fn c0_del_c1_chars() -> Vec<char> {
     let mut out = Vec::with_capacity(65);
@@ -328,7 +298,7 @@ fn validate_custom_window_rules_kdl_checks_markers_metadata_and_syntax() {
 
 #[test]
 fn inspect_session_env_dropins_validates_files_boundaries_and_rejects_symlinks_or_dirs() {
-    let dir = TempDir::new("session-env");
+    let dir = PrivateStage::in_runtime("session-env").unwrap();
     let empty = inspect_session_env_dropins(dir.path());
     assert!(empty.present_ok.is_empty());
     assert!(empty.invalid.is_empty());
@@ -379,7 +349,7 @@ fn inspect_session_env_dropins_validates_files_boundaries_and_rejects_symlinks_o
     assert_eq!(bad.invalid, vec!["60-niridesk-proxy.conf", "61-niridesk-user-env.conf"]);
 
     // Symlinked `environment.d` directory -> valid regular target still rejected.
-    let sym_root = TempDir::new("session-env-symdir");
+    let sym_root = PrivateStage::in_runtime("session-env-symdir").unwrap();
     symlink(&env_dir, sym_root.path().join("environment.d")).expect("symlink environment.d");
     fs::write(dir.path().join(USER_ENV_DROPIN_REL_PATH), "EDITOR=nvim\n")
         .expect("restore valid user-env");
@@ -391,7 +361,7 @@ fn inspect_session_env_dropins_validates_files_boundaries_and_rejects_symlinks_o
     );
 
     // Invalid UTF-8 bytes in proxy drop-in -> rejected; exact MAX_AUDIT_CONFIG_BYTES user-env -> ok.
-    let edge_root = TempDir::new("session-env-edge");
+    let edge_root = PrivateStage::in_runtime("session-env-edge").unwrap();
     fs::create_dir_all(edge_root.path().join("environment.d")).expect("create env dir");
     fs::write(edge_root.path().join(PROXY_DROPIN_REL_PATH), [0xFF_u8, 0xFE_u8, b'A'])
         .expect("write bad utf8 proxy");
@@ -408,7 +378,7 @@ fn inspect_session_env_dropins_validates_files_boundaries_and_rejects_symlinks_o
     assert_eq!(edge.invalid, vec!["60-niridesk-proxy.conf"]);
 
     // Adversarial Bidi / Unicode WS / C0-DEL-C1 values never panic the inspector.
-    let adv_root = TempDir::new("session-env-adv");
+    let adv_root = PrivateStage::in_runtime("session-env-adv").unwrap();
     fs::create_dir_all(adv_root.path().join("environment.d")).expect("create adv env dir");
     for ch in ALL_17_BIDI
         .into_iter()
@@ -424,7 +394,7 @@ fn inspect_session_env_dropins_validates_files_boundaries_and_rejects_symlinks_o
 
 #[tokio::test]
 async fn inspect_niri_guard_kdls_handles_symlinks_and_true_target_size_bounds() {
-    let dir = TempDir::new("niri-guards");
+    let dir = PrivateStage::in_runtime("niri-guards").unwrap();
     let niri_dir = dir.path().join("niri");
     let conf_dir = niri_dir.join("conf");
     let store_dir = dir.path().join("dotfiles");

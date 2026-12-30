@@ -4,15 +4,14 @@
 //!   validation (including 17 Bidi / 65 C0+DEL+C1 controls / 18 non-control Unicode whitespace),
 //!   Bluetooth codec classification, single-language bus labels, `echo_cancel` 32-combo roundtrip,
 //!   malformed/oversized/symlink drop-in boundaries, and isolated PipeWire / EasyEffects detection.
-//! - **Safety boundaries**: Offline pure-Rust fixtures use an RAII `TempDir` with PID + atomic
-//!   counter cleanup; zero `env::set_var`, zero GTK display, zero hardcoded host paths.
+//! - **Safety boundaries**: Exclusive private stages isolate the fixtures without
+//!   changing environment variables, accessing a display, or using host paths.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 
@@ -29,30 +28,7 @@ const NON_CONTROL_UNICODE_WS: [char; 18] = [
     '\u{205F}', '\u{3000}',
 ];
 
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// RAII temporary directory guard preventing leaked fixtures on panic or parallel test runs.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use crate::fs_safe::transaction::PrivateStage;
 
 fn contains_cjk(s: &str) -> bool {
     s.chars().any(|c| {
@@ -412,7 +388,7 @@ mod echo_dropins;
 
 #[test]
 fn detects_echo_cancel_modules_and_easyeffects_in_isolated_dirs() {
-    let tmp = TempDir::new("niridesk-easyeffects-test");
+    let tmp = PrivateStage::in_runtime("niridesk-easyeffects-test").unwrap();
     let bin_dir = tmp.path().join("bin");
     let bin_dir_2 = tmp.path().join("bin2");
     let pw_dir = tmp.path().join("pw");
@@ -517,7 +493,7 @@ fn malformed_cards_json_and_monitor_false_roundtrip_handle_gracefully() {
 
 #[test]
 fn offline_card_and_echo_probes_do_not_infer_runtime_from_files() {
-    let tmp = TempDir::new("niridesk-audio-offline");
+    let tmp = PrivateStage::in_runtime("niridesk-audio-offline").unwrap();
     for card in parse_pactl_cards_json(SAMPLE_CARDS_JSON).unwrap() {
         assert!(!card.name.is_empty());
         assert!(!card.description.is_empty());

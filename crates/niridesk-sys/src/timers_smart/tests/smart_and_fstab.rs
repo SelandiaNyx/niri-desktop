@@ -3,10 +3,11 @@
 //! - **Owns**: Offline fixture tests for `smart_nvme`, `fstab`, and infinity/bidi/traversal guards.
 //! - **Does NOT own**: Live block device access or host-mutating actions.
 
+use crate::fs_safe::transaction::PrivateStage;
 use std::fs;
 use std::os::unix::fs::symlink;
 
-use super::{ALL_17_BIDI_CHARS, unique_tmp_dir};
+use super::ALL_17_BIDI_CHARS;
 use crate::timers_smart::*;
 
 #[test]
@@ -20,7 +21,8 @@ fn probes_physical_block_devices_sysfs_lsblk_and_smartctl_gracefully() {
     assert!(!is_physical_block_device_name("nvme0n1p1"));
     assert!(!is_physical_block_device_name("sda1"));
 
-    let tmp = unique_tmp_dir("sysfs-block");
+    let tmp_guard = PrivateStage::in_runtime("sysfs-block").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     let sys_block = tmp.join("sys_block");
     let sys_nvme = tmp.join("sys_nvme");
 
@@ -142,13 +144,12 @@ fn probes_physical_block_devices_sysfs_lsblk_and_smartctl_gracefully() {
     }"#;
     let parsed_perm = parse_smartctl_json(smart_perm_denied);
     assert_eq!(parsed_perm.status, SmartHealthStatus::PermissionRequired);
-
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]
 fn parses_etc_fstab_with_comments_subvols_escapes_and_live_mounts() {
-    let tmp = unique_tmp_dir("fstab");
+    let tmp_guard = PrivateStage::in_runtime("fstab").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     let dev_dir = tmp.join("dev");
     let disk_by_uuid = dev_dir.join("disk/by-uuid");
     fs::create_dir_all(&disk_by_uuid).unwrap();
@@ -217,25 +218,19 @@ UUID=cold-uuid /mnt/My\\040Media ext4 defaults,noauto,nofail 0 2
     assert_eq!(file_entries.len(), 5);
     assert_eq!(file_entries[0].status, FstabStatus::Unverified);
     assert!(!file_entries[4].live_mounted);
-
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]
 fn probe_fstab_mounts_from_returns_empty_on_oversized_fstab() {
-    let tmp = std::env::temp_dir().join(format!(
-        "niridesk-fstab-oversize-test-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&tmp);
-    fs::create_dir_all(&tmp).unwrap();
+    let tmp_guard = PrivateStage::in_runtime("fstab-oversize-test").unwrap();
+    let tmp = tmp_guard.path().to_owned();
+
     let fstab_p = tmp.join("fstab");
     let mounts_p = tmp.join("mounts");
     fs::write(&fstab_p, vec![b'#'; 520 * 1024]).unwrap();
     fs::write(&mounts_p, "").unwrap();
 
     assert!(probe_fstab_mounts_from(&fstab_p, &mounts_p, None).is_empty());
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]
@@ -267,7 +262,8 @@ fn timers_and_fstab_guard_infinity_timestamps_bidi_and_traversal() {
 
 #[test]
 fn fstab_handles_partuuid_label_stacked_mounts_case_swaps_and_limits() {
-    let tmp = unique_tmp_dir("fstab-edge");
+    let tmp_guard = PrivateStage::in_runtime("fstab-edge").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     let disk_dir = tmp.join("disk");
     fs::create_dir_all(disk_dir.join("by-partuuid")).unwrap();
     fs::create_dir_all(disk_dir.join("by-label")).unwrap();
@@ -347,6 +343,4 @@ bad line
     assert_eq!(offline.len(), 1);
     assert!(!offline[0].live_mounted);
     assert_eq!(offline[0].status, FstabStatus::Unavailable);
-
-    let _ = fs::remove_dir_all(&tmp);
 }

@@ -1,6 +1,7 @@
 //! Synthetic hardware telemetry and parser tests. Never open a live DRM
 //! device or assume a minimum disk, memory, sensor or CPU configuration.
 
+use crate::fs_safe::transaction::PrivateStage;
 use super::cpu::compute_cpu_delta_pct;
 use super::cpu_mem_net::*;
 use super::gpu_discover::*;
@@ -31,8 +32,9 @@ use std::time::Instant;
 
     #[test]
     fn xe_sysfs_fdinfo_and_proc_meminfo_edge_cases_work() {
-        let tmp = std::env::temp_dir().join(format!("niridesk-hw-edge-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
+        let tmp_guard = PrivateStage::in_runtime("hw-edge").unwrap();
+        let tmp = tmp_guard.path().to_owned();
+
         let freq_dir = tmp.join("tile0/gt0/freq0");
         let hwmon_dir = tmp.join("hwmon/hwmon9");
         fs::create_dir_all(&freq_dir).unwrap();
@@ -139,16 +141,12 @@ use std::time::Instant;
         assert_eq!(clamped_mem.used_bytes, 0);
         assert_eq!(clamped_mem.swap_total_bytes, u64::MAX);
 
-        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn simulated_xe_hwmon_and_i915_sysfs_layout_match_parser() {
-        let tmp = std::env::temp_dir().join(format!(
-            "niridesk-hw-sim-xe-i915-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&tmp);
+        let tmp_guard = PrivateStage::in_runtime("hw-sim-xe-i915").unwrap();
+        let tmp = tmp_guard.path().to_owned();
 
         // Exact captured Intel Arc B580 (`xe`, 0x8086:0xe20b) sysfs hierarchy on linux-zen
         let xe_dev = tmp.join("card0/device");
@@ -219,13 +217,12 @@ use std::time::Instant;
         assert_eq!(i915_gpu.model_name, "Intel Graphics (7d67)");
         assert_eq!(read_gpu_clocks_and_profile(&i915_gpu), (0, 550, 2000, None));
 
-        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn gpu_classifier_handles_amd_apu_non00_bus_large_uma_intel_xe_and_dgpu_variants() {
-        let tmp = std::env::temp_dir().join(format!("niridesk-gpu-classify-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
+        let tmp_guard = PrivateStage::in_runtime("gpu-classify").unwrap();
+        let tmp = tmp_guard.path().to_owned();
 
         // 1. Modern AMD Ryzen APU on non-00 bus (`0000:c4:00.0`) behind `0000:00:08.1` with 8 GiB UMA
         //    and an unknown future PCI device ID (`9999`), paired with `0x1022` SoC siblings.
@@ -341,7 +338,6 @@ use std::time::Instant;
         );
         assert_eq!(format_dri_prime_pci_tag("card0"), None);
 
-        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

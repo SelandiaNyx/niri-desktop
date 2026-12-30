@@ -7,15 +7,14 @@
 //! - Symlink (`O_NOFOLLOW`), permission (`0o700`/`0o600`), tmp-cleanup, and size-cap guards.
 //!
 //! ## Isolation
-//! - All filesystem tests operate inside RAII [`TempDir`] subdirectories (`PID + AtomicU64`)
-//!   removed automatically on drop, with zero `env::set_var` or hardcoded host paths.
+//! - Each filesystem case owns a [`PrivateStage`]. No environment variables
+//!   or preexisting directories are modified.
 
-use std::env;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AOrd};
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering as AOrd};
 
 use super::super::quantize::{ColorFieldFrame, MAX_CANDIDATE_SEEDS};
 use super::codec::{decode_cache_json, encode_cache_json};
@@ -34,32 +33,7 @@ fn make_fifo(path: &Path) -> bool {
     unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) == 0 }
 }
 
-static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// RAII temporary directory scoped by PID and monotonic `AtomicU64` sequence number.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let seq = TEST_DIR_SEQ.fetch_add(1, AOrd::Relaxed);
-        let path = env::temp_dir().join(format!(
-            "niridesk-color-cache-{label}-{}-{seq}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp test dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use niridesk_fs::transaction::PrivateStage;
 
 /// 17 Bidi / zero-width format characters (ALM, LRM, RLM, LRE..RLO, LRI..PDI, ZW*, WJ, BOM).
 const BIDI_CHARS: [char; 17] = [
@@ -126,7 +100,7 @@ fn sha256_matches_nist_test_vectors_and_block_boundaries() {
 
 #[test]
 fn sha256_file_streams_across_buffer_boundary_and_handles_symlinks_and_errors() {
-    let dir = TempDir::new("sha");
+    let dir = PrivateStage::in_runtime("sha").unwrap();
 
     // Empty file matches empty-slice NIST vector.
     let empty = dir.path().join("empty.bin");
@@ -276,7 +250,7 @@ fn codec_notes_schema_quirks_and_survives_bidi_controls_unicode_ws() {
 
 #[test]
 fn shared_color_cache_skips_decode_on_hit_invalidates_and_self_heals() {
-    let dir = TempDir::new("e2e");
+    let dir = PrivateStage::in_runtime("e2e").unwrap();
     let cache_dir = dir.path().join("cache");
     let img_path = dir.path().join("wall.bin");
     fs::write(&img_path, b"wallpaper-v1-bytes").unwrap();
@@ -346,7 +320,7 @@ fn shared_color_cache_skips_decode_on_hit_invalidates_and_self_heals() {
 
 #[test]
 fn storage_enforces_modes_symlink_guards_size_cap_and_tmp_cleanup() {
-    let dir = TempDir::new("storage");
+    let dir = PrivateStage::in_runtime("storage").unwrap();
     let cache_dir = dir.path().join("cache");
     let sample = sample_frame();
 
@@ -522,7 +496,7 @@ fn sha256_file_fifo_nonblocking_size_ceiling_and_unicode_filenames() {
     assert_eq!(sha256_bytes(&[b'a'; 64]), "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb");
     assert_eq!(sha256_bytes(&[b'a'; 120]), "2f3d335432c70b580af0e8e1b3674a7c020d683aa5f73aaaedfdc55af904c21c");
 
-    let dir = TempDir::new("sha-edge");
+    let dir = PrivateStage::in_runtime("sha-edge").unwrap();
     // Exact 64 KiB - 1, 128 KiB, and 128 KiB + 1 streaming read buffer boundaries.
     for size in [65_535_usize, 131_072, 131_073] {
         let data: Vec<u8> = (0..size).map(|i| (i.wrapping_mul(17) & 0xff) as u8).collect();
@@ -554,7 +528,7 @@ fn sha256_file_fifo_nonblocking_size_ceiling_and_unicode_filenames() {
 
 #[test]
 fn storage_permission_tightening_error_paths_unicode_names_and_seq_monotonicity() {
-    let dir = TempDir::new("storage-edge");
+    let dir = PrivateStage::in_runtime("storage-edge").unwrap();
     let cache_dir = dir.path().join("cache");
     fs::create_dir_all(&cache_dir).unwrap();
     fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o755)).unwrap();

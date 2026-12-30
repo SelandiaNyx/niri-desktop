@@ -7,7 +7,6 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use niridesk_design::validate_single_language_copy;
@@ -43,33 +42,7 @@ fn all_control_chars() -> Vec<char> {
         .collect()
 }
 
-static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
-
-/// RAII temporary directory keyed by PID + monotonic `AtomicU64` (never leaves stale files).
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let seq = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "niridesk-backend-test-{tag}-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp test dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 
 use super::launchers::{
     build_studio_launch_spec, build_studio_launch_spec_for_activation,
@@ -268,7 +241,7 @@ fn adjacent_window_detector_checks_only_active_workspace() {
 fn studio_launch_spec_isolates_with_systemd_run_scope_and_falls_back_gracefully() {
     use std::os::unix::fs::PermissionsExt;
 
-    let tmp = TempDir::new("studio-scope");
+    let tmp = PrivateStage::in_runtime("studio-scope").unwrap();
     let systemd_run = tmp.path().join("systemd-run");
     std::fs::write(&systemd_run, "#!/bin/sh\nexit 0\n").unwrap();
 
@@ -382,7 +355,7 @@ fn studio_launch_spec_isolates_with_systemd_run_scope_and_falls_back_gracefully(
 
 #[test]
 fn resolve_wallpaper_item_for_local_video_and_image_files() {
-    let tmp = TempDir::new("wp-resolve");
+    let tmp = PrivateStage::in_runtime("wp-resolve").unwrap();
 
     let mp4 = tmp.path().join("cyber.mp4");
     let png = tmp.path().join("horizon.png");
@@ -522,7 +495,7 @@ fn executable_in_path_rejects_controls_bidi_names_and_unsafe_dirs() {
     assert_eq!(BIDI_CHARS.len(), 17);
     assert_eq!(UNICODE_WS_CHARS.len(), 18);
 
-    let tmp = TempDir::new("exec-path");
+    let tmp = PrivateStage::in_runtime("exec-path").unwrap();
     let path_str = tmp.path().to_string_lossy();
     let bin = tmp.path().join("mybin");
     std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
@@ -587,7 +560,7 @@ fn studio_launch_spec_card_id_sanitization_and_activation_matrix() {
 
 #[test]
 fn resolve_wallpaper_item_covers_extensions_unicode_ws_and_library_precedence() {
-    let tmp = TempDir::new("wp-ext");
+    let tmp = PrivateStage::in_runtime("wp-ext").unwrap();
     let lib = WallpaperLibrarySnapshot::default();
     let st = WallpaperStateFile::default();
 

@@ -11,7 +11,7 @@
 //! - Live GTK widget lifecycle tests or D-Bus/SQLite daemon integration tests.
 //! - Zero hardcoded host paths, zero `env::set_var`, and zero GTK display requirements.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 
 use niridesk_design::{tr, validate_single_language_copy};
 use niridesk_ipc::UiLocale;
@@ -76,18 +76,6 @@ fn empty_rule(id: &str, name: &str) -> NotificationRule {
         urgency_regex: None,
         action: NotificationRuleAction::MuteToDrawer,
     }
-}
-
-fn unique_temp_dir(tag: &str) -> std::path::PathBuf {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "niridesk-notif-rules-test-{}-{tag}-{seq}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("create isolated temp dir");
-    dir
 }
 
 #[test]
@@ -346,7 +334,8 @@ fn history_count_and_timestamp_badges_handle_boundaries() {
 
 #[test]
 fn notification_rule_engine_roundtrip_malformed_and_disabled_rules() {
-    let dir = unique_temp_dir("engine");
+    let dir_guard = PrivateStage::in_runtime("engine").unwrap();
+    let dir = dir_guard.path().to_owned();
     let rules_path = dir.join("rules.json");
     assert!(NotificationRuleEngine::load(None, Some(&rules_path)).rules().is_empty());
 
@@ -394,8 +383,6 @@ fn notification_rule_engine_roundtrip_malformed_and_disabled_rules() {
     });
     assert_eq!(crit.effective_urgency, 2);
     assert_eq!(crit.matched_rule_id.as_deref(), Some("ci-crit"));
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

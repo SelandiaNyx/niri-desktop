@@ -5,13 +5,11 @@
 //!   display server, `env::set_var`, or hardcoded host paths.
 //! - **Explicitly does NOT own**: GTK widget realization, live `wallpaperd` IPC, or duplicating
 //!   baseline cases already covered in `helpers_tests.rs`.
-//! - **Fault-isolation & safety boundaries**: Uses an RAII `TempTestDir` under
-//!   `std::env::temp_dir()` for filesystem path resolution checks and cleans up on drop.
+//! - **Fault-isolation & safety boundaries**: Every path fixture owns an exclusive private stage.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
@@ -54,35 +52,22 @@ const NON_CONTROL_UNICODE_WHITESPACE: [char; 18] = [
     '\u{205F}', '\u{3000}',
 ];
 
-static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 
-/// Scoped temporary directory created beneath `std::env::temp_dir()` and removed on drop.
-struct TempTestDir(PathBuf);
+struct TempTestDir(PrivateStage);
 
 impl TempTestDir {
     fn new(label: &str) -> Self {
-        let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "niridesk-output-policies-{label}-{}-{seq}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp test dir");
-        Self(dir)
+        Self(PrivateStage::in_runtime(label).unwrap())
     }
 
     fn write_file(&self, rel: &str, bytes: &[u8]) -> PathBuf {
-        let path = self.0.join(rel);
+        let path = self.0.path().join(rel);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).expect("create parent dir");
         }
         fs::write(&path, bytes).expect("write temp fixture file");
         path
-    }
-}
-
-impl Drop for TempTestDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -482,13 +467,13 @@ fn resolve_playable_path_for_selection_handles_existing_files_and_fallbacks() {
     let vid = tmp.write_file("loop.mp4", b"mp4");
     let prev = tmp.write_file("preview.jpg", b"jpg");
     let fb = tmp.write_file("fallback.png", b"fb");
-    let scene_missing_media = tmp.0.join("scene_missing.bin");
-    let web_missing_media = tmp.0.join("web_missing.html");
-    let unmatched_missing = tmp.0.join("unmatched_missing.png");
-    let dir_path = tmp.0.join("folder");
+    let scene_missing_media = tmp.0.path().join("scene_missing.bin");
+    let web_missing_media = tmp.0.path().join("web_missing.html");
+    let unmatched_missing = tmp.0.path().join("unmatched_missing.png");
+    let dir_path = tmp.0.path().join("folder");
     fs::create_dir_all(&dir_path).expect("create subdir");
 
-    let missing_prev = tmp.0.join("missing_preview.jpg");
+    let missing_prev = tmp.0.path().join("missing_preview.jpg");
     let items = vec![
         mk_item("key://image", "Img", WallpaperKind::Image, img.clone(), None, None),
         mk_item("key://video", "Vid", WallpaperKind::Video, vid.clone(), Some(prev.clone()), None),

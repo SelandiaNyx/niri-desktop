@@ -1,21 +1,18 @@
 //! Temporary installation and detached GTK controls. No system policy,
 //! elevated action, physical lid, hardware or login D-Bus name is used.
 
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 use super::*;
 use niridesk_design::validate_single_language_copy;
 use std::{
     fs,
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
-    time::{SystemTime, UNIX_EPOCH},
+    os::unix::fs::PermissionsExt,
 };
 
 fn fixture(with_files: bool) -> Prepared {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!("nd-login-ui-{}-{stamp}", std::process::id()));
-    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let root_guard = PrivateStage::in_runtime("nd-login-ui").unwrap();
+    let root = root_guard.path().to_owned();
+
     let files = ConfigFilesManager::new(root.join("niri"), root.join("xdg"), root.join("state"))
         .with_home_dir(root.join("home"))
         .with_etc_root(root.join("etc"));
@@ -38,7 +35,7 @@ fn fixture(with_files: bool) -> Prepared {
         }
     }
     let review = files.review_login_power().unwrap();
-    fs::remove_dir_all(root).unwrap();
+
     Prepared::new(review)
 }
 

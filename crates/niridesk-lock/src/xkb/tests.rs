@@ -9,8 +9,6 @@
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::fd::AsFd;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use niridesk_wayland::virtual_input::MINIMAL_US_EVDEV_XKB_KEYMAP;
 
@@ -53,33 +51,7 @@ fn all_65_c0_del_c1() -> Vec<char> {
     out
 }
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// RAII temp directory keyed by `PID + AtomicU64` so panics never leak files.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "niridesk-lock-xkb-{tag}-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp test dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 
 #[test]
 fn xkb_test_constants_satisfy_compile_time_invariants() {
@@ -388,7 +360,7 @@ fn xkb_methods_degrade_safely_when_keymap_and_state_are_absent() {
 
 #[test]
 fn load_keymap_from_fd_rejects_zero_oversized_non_regular_and_truncated_fds() {
-    let dir = TempDir::new("fd-guard");
+    let dir = PrivateStage::in_runtime("fd-guard").unwrap();
     let mut xkb = XkbKeyboardState::new().expect("xkbcommon context must initialize");
 
     // 16-byte file paired with claimed size=4096 must be rejected before mmap (zero SIGBUS).

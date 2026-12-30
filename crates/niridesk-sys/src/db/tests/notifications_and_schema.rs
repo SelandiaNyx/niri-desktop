@@ -1,6 +1,7 @@
 //! Unit tests for `niridesk_sys::db` hashing, image header sniffing, notification pruning,
 //! WAL blob migration/security, calendar reminders, and repository Bidi/bounds hardening.
 
+use crate::fs_safe::transaction::PrivateStage;
 use rusqlite::params;
 
 use super::super::*;
@@ -83,15 +84,8 @@ fn db_notification_pruning_and_wal_pragmas_stay_bounded() {
 
 #[test]
 fn wal_clipboard_blob_migration_creates_backup_preserves_not_null_and_cleans_blobs() {
-    let dir = std::env::temp_dir().join(format!(
-        "niridesk-blob-mig-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir_guard = PrivateStage::in_runtime("blob-mig").unwrap();
+    let dir = dir_guard.path().to_owned();
     let db_path = dir.join("shell.db");
 
     // 1. Seed a legacy pre-Phase-0 SQLite database with inline large image & text blobs.
@@ -207,8 +201,6 @@ fn wal_clipboard_blob_migration_creates_backup_preserves_not_null_and_cleans_blo
     let _reopened = StateStore::open_wal(&db_path).unwrap();
     assert!(!orphan_path.exists(), "orphan blob must be GC'd on reopen");
     drop(_reopened);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -258,16 +250,9 @@ fn calendar_reminders_crud_month_counts_and_due_claiming() {
 
 #[test]
 fn read_external_blob_rejects_symlink_targets() {
-    let dir = std::env::temp_dir().join(format!(
-        "niridesk-db-blob-sym-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir_guard = PrivateStage::in_runtime("db-blob-sym-test").unwrap();
+    let dir = dir_guard.path().to_owned();
+
     let db_path = dir.join("shell.db");
     let store = StateStore::open_wal(&db_path).expect("open WAL db");
     let blob_dir = store.blob_dir.clone().expect("file-backed blob dir");
@@ -290,21 +275,13 @@ fn read_external_blob_rejects_symlink_targets() {
         err,
         StoreError::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied
     ));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn wal_enforces_private_modes_rejects_symlinks_and_tightens_widened_files() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = std::env::temp_dir().join(format!(
-        "niridesk-wal-sec-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir_guard = PrivateStage::in_runtime("wal-sec").unwrap();
+    let dir = dir_guard.path().to_owned();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     let db_path = dir.join("shell.db");
 
@@ -357,12 +334,9 @@ fn wal_enforces_private_modes_rejects_symlinks_and_tightens_widened_files() {
     assert!(StateStore::open_wal(&wal_sym_db).is_err());
 
     // Symlinked parent directory must be refused.
-    let sym_dir = std::env::temp_dir().join(format!("niridesk-wal-symdir-{}", std::process::id()));
-    let _ = std::fs::remove_file(&sym_dir);
+    let sym_dir = dir.join("parent-link");
     std::os::unix::fs::symlink(&dir, &sym_dir).unwrap();
     assert!(StateStore::open_wal(sym_dir.join("shell.db")).is_err());
-    let _ = std::fs::remove_file(&sym_dir);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

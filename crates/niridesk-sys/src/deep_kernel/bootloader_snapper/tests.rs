@@ -1,12 +1,9 @@
 //! Synthetic menu and kernel inventories plus the independent Snapper
 //! argument contract. No real boot, command line or service is probed.
 
-use std::env;
 use std::fs;
 use std::os::unix::fs::symlink;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::PathBuf;
 
 use super::polkit_ops::{build_snapper_create_polkit_args, is_valid_snapper_config_name};
 use super::probe::{
@@ -23,8 +20,6 @@ const ALL_17_BIDI_CHARS: [char; 17] = [
     '\u{FEFF}',
 ];
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
 const _: () = {
     assert!(MAX_EFIVAR_BYTES == 64 * 1024);
     assert!(MAX_BOOT_CONFIG_BYTES == 512 * 1024);
@@ -32,34 +27,7 @@ const _: () = {
     assert!(ALL_17_BIDI_CHARS.len() == 17);
 };
 
-/// RAII temporary directory removed automatically on drop (including test panics).
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = env::temp_dir().join(format!(
-            "niridesk-bl-{tag}-{}-{nanos}-{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp test dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use crate::fs_safe::transaction::PrivateStage;
 
 struct ProbeFixture {
     boot_dir: PathBuf,
@@ -72,7 +40,7 @@ struct ProbeFixture {
 }
 
 impl ProbeFixture {
-    fn new(tmp: &TempDir) -> Self {
+    fn new(tmp: &PrivateStage) -> Self {
         let base = tmp.path();
         let boot_dir = base.join("boot");
         let modules_dir = base.join("modules");
@@ -246,7 +214,7 @@ fn snapper_allowlist_and_polkit_args_enforce_bidi_control_and_byte_boundaries() 
 
 #[test]
 fn menu_evidence_never_comes_from_a_generator_input_or_stale_bls_directory() {
-    let tmp = TempDir::new("generated");
+    let tmp = PrivateStage::in_runtime("generated").unwrap();
     let mut fx = ProbeFixture::new(&tmp);
     fs::write(
         &fx.etc_default_grub,
@@ -291,7 +259,7 @@ fn menu_evidence_never_comes_from_a_generator_input_or_stale_bls_directory() {
 
 #[test]
 fn hostile_links_and_oversize_files_do_not_invent_a_menu_or_affect_snapper() {
-    let tmp = TempDir::new("hostile");
+    let tmp = PrivateStage::in_runtime("hostile").unwrap();
     let fx = ProbeFixture::new(&tmp);
     fs::write(fx.snapper_configs_dir.join("root"), "SUBVOLUME=/").unwrap();
     let fake = tmp.path().join("fake");

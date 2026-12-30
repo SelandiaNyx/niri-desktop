@@ -3,8 +3,6 @@
 use std::fs::{self, File};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use niridesk_design::{ColorMode, EyeCareMode, all_presets, tr, validate_single_language_copy};
 use niridesk_ipc::UiLocale;
@@ -23,36 +21,7 @@ use super::{
     PREVIEW_LOCK_MAX_W, base_cfg,
 };
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let path = std::env::temp_dir().join(format!(
-            "niridesk-preview-stage-{tag}-{}-{nanos}-{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create unique temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 
 fn assert_hhmm(hhmm: &str) {
     let b = hhmm.as_bytes();
@@ -180,7 +149,7 @@ fn preview_stage_clock_pill_and_copy_strictly_obey_single_language_rules() {
 
 #[test]
 fn wallpaper_preview_resolver_prioritizes_output_global_library_and_extensions() {
-    let root = TempDir::new("wp-resolve");
+    let root = PrivateStage::in_runtime("wp-resolve").unwrap();
     let empty_state = WallpaperStateFile::default();
     let empty_lib = WallpaperLibrarySnapshot::default();
     assert!(resolve_preview_wallpaper_path(&empty_state, &empty_lib, None).is_none());
@@ -373,7 +342,7 @@ fn wallpaper_preview_resolver_prioritizes_output_global_library_and_extensions()
 
 #[test]
 fn decode_preview_images_rejects_bad_files_oversize_and_blurs_valid_bmp() {
-    let root = TempDir::new("decode-wp");
+    let root = PrivateStage::in_runtime("decode-wp").unwrap();
     let dir = root.path();
 
     assert!(decode_preview_images(dir).is_none());

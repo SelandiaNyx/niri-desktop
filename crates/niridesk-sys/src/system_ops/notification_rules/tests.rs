@@ -1,6 +1,7 @@
 //! Unit & fuzz tests for notification rule evaluation, SwayNC compatibility, bounded regex VM,
 //! app-silencing upsert persistence, and quiet-hours DND wrap-around.
 
+use crate::fs_safe::transaction::PrivateStage;
 use std::fs;
 
 use super::dnd_schedule::{
@@ -40,9 +41,9 @@ fn silence_app_upsert_escapes_metachars_and_is_idempotent() {
 
 #[test]
 fn silence_app_in_store_persists_and_mutes_only_target_app() {
-    let dir = std::env::temp_dir().join(format!("niridesk-notif-rule-test-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir_guard = PrivateStage::in_runtime("notif-rule-test").unwrap();
+    let dir = dir_guard.path().to_owned();
+
     let json_path = dir.join("notification_rules.json");
     let mut store = StateStore::open_in_memory().unwrap();
 
@@ -78,7 +79,6 @@ fn silence_app_in_store_persists_and_mutes_only_target_app() {
             .len(),
         1
     );
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -127,9 +127,9 @@ fn dnd_schedule_handles_midnight_wrap_and_corrupt_json() {
     );
 
     // Missing, corrupt, and oversized files safely fall back to default.
-    let dir = std::env::temp_dir().join(format!("niridesk-dnd-sched-test-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir_guard = PrivateStage::in_runtime("dnd-sched-test").unwrap();
+    let dir = dir_guard.path().to_owned();
+
     let path = dir.join("dnd_schedule.json");
     assert_eq!(load_dnd_schedule_from(&path), DndScheduleConfig::default());
 
@@ -151,7 +151,6 @@ fn dnd_schedule_handles_midnight_wrap_and_corrupt_json() {
     let big = vec![b' '; (MAX_DND_SCHEDULE_BYTES + 16) as usize];
     fs::write(&path, big).unwrap();
     assert_eq!(load_dnd_schedule_from(&path), DndScheduleConfig::default());
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -339,15 +338,8 @@ fn fuzz_notification_rules_never_panics() {
 
 #[test]
 fn load_dnd_schedule_degrades_on_symlinked_or_oversized_json() {
-    let tmp = std::env::temp_dir().join(format!(
-        "niridesk-dnd-bounds-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = fs::create_dir_all(&tmp);
+    let tmp_guard = PrivateStage::in_runtime("dnd-bounds-test").unwrap();
+    let tmp = tmp_guard.path().to_owned();
 
     let real_file = tmp.join("real_dnd.json");
     let custom = DndScheduleConfig {
@@ -373,8 +365,6 @@ fn load_dnd_schedule_degrades_on_symlinked_or_oversized_json() {
         DndScheduleConfig::default(),
         "oversized dnd_schedule.json must degrade to defaults"
     );
-
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]
@@ -452,15 +442,8 @@ fn dnd_schedule_wraps_minute_inputs_defaults_partial_json_and_sets_0600() {
     };
     assert!(!clamped.is_quiet_at_minute(1439));
 
-    let dir = std::env::temp_dir().join(format!(
-        "niridesk-dnd-perm-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir_all(&dir).unwrap();
+    let dir_guard = PrivateStage::in_runtime("dnd-perm-test").unwrap();
+    let dir = dir_guard.path().to_owned();
     let path = dir.join("dnd_schedule.json");
 
     // Partial JSON object `{}` fills serde defaults cleanly.
@@ -475,7 +458,6 @@ fn dnd_schedule_wraps_minute_inputs_defaults_partial_json_and_sets_0600() {
     save_dnd_schedule_to(&path, &wrap).unwrap();
     let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -599,15 +581,8 @@ fn swaync_json_import_multiline_body_fault_isolation_and_store_clearing() {
     assert!(build_silence_app_rule(&"猫".repeat(129)).is_err());
 
     // Saving empty list clears both SQLite and JSON so deleted rules are never resurrected.
-    let dir = std::env::temp_dir().join(format!(
-        "niridesk-notif-clear-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir_all(&dir).unwrap();
+    let dir_guard = PrivateStage::in_runtime("notif-clear-test").unwrap();
+    let dir = dir_guard.path().to_owned();
     let json_path = dir.join("notification_rules.json");
     let mut store = StateStore::open_in_memory().unwrap();
     silence_app_in_store("ClearMe", Some(&mut store), Some(&json_path)).unwrap();
@@ -615,5 +590,4 @@ fn swaync_json_import_multiline_body_fault_isolation_and_store_clearing() {
     super::NotificationRulesSnapshot::open(&store,Some(&json_path)).unwrap()
         .save(&mut store,&[]).unwrap();
     assert!(NotificationRuleEngine::load(Some(&store), Some(&json_path)).rules().is_empty());
-    let _ = fs::remove_dir_all(&dir);
 }

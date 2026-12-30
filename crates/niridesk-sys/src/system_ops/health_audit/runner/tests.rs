@@ -3,11 +3,9 @@
 //! `.filter_map`, Layer 1–7 builder invariants, RAII temp-dir root checks, and strict-absolute
 //! root path gating.
 
-use std::env;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::super::super::bootstrap_tier::{BootstrapProfileRecord, BootstrapProfileTier};
 use super::super::super::keyring_audit::{KeyringAuditReport, KeyringPamStatus, KeyringUnlockState};
@@ -43,30 +41,7 @@ type Layer5Case = (bool, bool, AuditSeverity, &'static str, &'static str);
 type Layer6Case = (bool, u32, bool, &'static str, usize, AuditSeverity, &'static str);
 type SwappinessCase = (&'static str, Option<u32>);
 
-static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// RAII temporary directory guard preventing leaked directories on panic or early return.
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn new(prefix: &str) -> Self {
-        let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create isolated temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use crate::fs_safe::transaction::PrivateStage;
 
 fn contains_cjk(text: &str) -> bool {
     text.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
@@ -312,7 +287,7 @@ fn bounded_proc_parsers_enforce_take_after_filter_and_exact_bounds() {
 
 #[test]
 fn bounded_proc_or_sysfs_reader_uses_raii_tempdir_and_follows_symlinks() {
-    let tmp = TempDirGuard::new("niridesk-runner-io");
+    let tmp = PrivateStage::in_runtime("niridesk-runner-io").unwrap();
     let real_file = tmp.path().join("real.txt");
     let link_file = tmp.path().join("link.txt");
     let dangling = tmp.path().join("dangling.txt");
@@ -543,7 +518,7 @@ async fn strict_absolute_paths_and_audit_roots_guard_relative_and_temp_inputs() 
     }
 
     // Isolated RAII temp roots exercise live pacnew scanning and invalid guard/env detection.
-    let tmp = TempDirGuard::new("niridesk-runner-roots");
+    let tmp = PrivateStage::in_runtime("niridesk-runner-roots").unwrap();
     let niri_dir = tmp.path().join("niri");
     let xdg_dir = tmp.path().join("xdg");
     let etc_dir = tmp.path().join("etc");

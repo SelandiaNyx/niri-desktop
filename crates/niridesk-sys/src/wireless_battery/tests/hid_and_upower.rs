@@ -1,10 +1,10 @@
 //! Synthetic UPower mapping, sysfs supply, and BlueZ deduplication fixtures.
 //! These tests never probe the live service bus or a USB endpoint.
 
+use crate::fs_safe::transaction::PrivateStage;
 use super::super::bluetooth_batt::*;
 use super::super::kernel_supply::fixture_targets;
 use super::super::*;
-use super::unique_tmp_dir;
 use crate::dbus_services::{BluetoothDeviceInfo, BluetoothSnapshot};
 use std::fs;
 
@@ -173,7 +173,8 @@ fn maps_upower_device_kinds_states_and_filters_laptop_batteries() {
 
 #[test]
 fn probes_sysfs_power_supply_with_capacity_and_capacity_level() {
-    let tmp = unique_tmp_dir("sysfs-ps");
+    let tmp_guard = PrivateStage::in_runtime("sysfs-ps").unwrap();
+    let tmp = tmp_guard.path().to_owned();
 
     // Primary laptop battery should be excluded (`scope = System`).
     let bat0 = tmp.join("BAT0");
@@ -247,8 +248,6 @@ fn probes_sysfs_power_supply_with_capacity_and_capacity_level() {
         Some(WirelessBatteryLevel::Critical)
     );
     assert_eq!(parse_sysfs_capacity_level("Unknown"), None);
-
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]
@@ -343,7 +342,8 @@ fn deduplicates_across_bluez_upower_and_sysfs_while_keeping_distinct_macs() {
 #[test]
 fn kernel_targets_reject_ambiguous_and_replaced_supplies_without_reading_bystanders() {
     use std::os::unix::fs::symlink;
-    let root = unique_tmp_dir("kernel-target");
+    let root_guard = PrivateStage::in_runtime("kernel-target").unwrap();
+    let root = root_guard.path().to_owned();
     let selected = root.join("hidpp_battery_0");
     let other = root.join("hidpp_battery_1");
     for dir in [&selected, &other] {
@@ -377,7 +377,6 @@ fn kernel_targets_reject_ambiguous_and_replaced_supplies_without_reading_bystand
         fixture_targets(&root)[0].read_confirmed().unwrap().percent,
         Some(20)
     );
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

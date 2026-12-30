@@ -4,7 +4,7 @@
 //! - **What this file owns**: Migration and loopback TCP streaming tests for `ai`.
 //! - **Explicitly does NOT touch**: Uses loopback TCP listeners and in-memory SQLite only.
 
-use std::env;
+use crate::fs_safe::transaction::PrivateStage;
 use std::fs;
 
 use serde_json::json;
@@ -13,18 +13,13 @@ use tokio::net::TcpListener;
 
 use crate::db::StateStore;
 
-use super::super::session_store::current_unix_ms;
 use super::super::sse_parse::parse_sse_or_ndjson_events;
 use super::super::*;
 
 #[test]
 fn migrates_legacy_ai_workspace_and_persists_multi_turn_sqlite_sessions() {
-    let tmp = env::temp_dir().join(format!(
-        "niridesk-ai-migrate-{}-{}",
-        std::process::id(),
-        current_unix_ms()
-    ));
-    fs::create_dir_all(&tmp).unwrap();
+    let tmp_guard = PrivateStage::in_runtime("ai-migrate").unwrap();
+    let tmp = tmp_guard.path().to_owned();
 
     let legacy_json = json!({
         "version": 1,
@@ -87,8 +82,6 @@ fn migrates_legacy_ai_workspace_and_persists_multi_turn_sqlite_sessions() {
     let msgs = mgr.load_messages("legacy-chat-1").unwrap();
     assert_eq!(msgs.len(), 2);
     assert_eq!(msgs[1].content, "Intel Arc B580 uses iHD.");
-
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[tokio::test]
@@ -208,16 +201,11 @@ async fn streams_live_sse_tokens_over_curl_and_supports_mid_stream_cancellation(
 #[tokio::test]
 async fn fault_injection_corrupt_ai_json_and_malformed_sse_ndjson_streams() {
     // 1. Corrupt / truncated `ai-workspace.json` returns explicit deserialize error
-    let tmp = env::temp_dir().join(format!(
-        "niridesk-ai-fault-{}-{}",
-        std::process::id(),
-        current_unix_ms()
-    ));
-    fs::create_dir_all(&tmp).unwrap();
+    let tmp_guard = PrivateStage::in_runtime("ai-fault").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     let bad_cfg = tmp.join("ai-workspace.json");
     fs::write(&bad_cfg, b"{\"version\": 2, \"profiles\": [").unwrap();
     assert!(AiWorkspaceConfig::load_from(&bad_cfg).is_err());
-    let _ = fs::remove_dir_all(&tmp);
 
     // 2. Unit parser resilience against malformed / partial / comment SSE & NDJSON lines
     assert_eq!(parse_sse_or_ndjson_line(""), ParsedStreamChunk::Ignore);

@@ -13,7 +13,7 @@
 //!   environment variables (`PATH`, etc.) and never triggers real power actions.
 
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use niridesk_design::validate_single_language_copy;
@@ -32,32 +32,7 @@ use super::{
 };
 use crate::state::PowerActionKind;
 
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn new(label: &str) -> Self {
-        let unique = format!(
-            "niridesk-power-test-{label}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        );
-        let path = std::env::temp_dir().join(unique);
-        std::fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 
 fn write_mode_file(path: &Path, body: &[u8], mode: u32) {
     std::fs::write(path, body).expect("write test file");
@@ -213,7 +188,7 @@ mpv    1000 user 3333 mpv  idle                               Playing    block
 
 #[test]
 fn has_efi_firmware_at_detects_directory_presence_and_absence() {
-    let guard = TempDirGuard::new("efi");
+    let guard = PrivateStage::in_runtime("efi").unwrap();
     let efi_dir = guard.path().join("efi");
     assert!(!has_efi_firmware_at(&efi_dir));
     std::fs::create_dir_all(&efi_dir).expect("create temp efi dir");
@@ -387,7 +362,7 @@ fn bounded_command_enforces_timeout_output_cap_and_env_clear() {
 
 #[test]
 fn resolve_system_bin_finds_executable_skips_non_exec_and_handles_missing() {
-    let guard = TempDirGuard::new("resolve-bin");
+    let guard = PrivateStage::in_runtime("resolve-bin").unwrap();
     let first = guard.path().join("first");
     let second = guard.path().join("second");
     let third = guard.path().join("third");
@@ -427,7 +402,7 @@ fn resolve_system_bin_finds_executable_skips_non_exec_and_handles_missing() {
 
 #[test]
 fn missing_or_nonexistent_path_degrades_gracefully_for_inhibitors_and_uefi() {
-    let guard = TempDirGuard::new("degrade");
+    let guard = PrivateStage::in_runtime("degrade").unwrap();
     let non_exec_dir = guard.path().join("non-exec");
     let nonexistent_dir = guard.path().join("nonexistent");
     std::fs::create_dir_all(&non_exec_dir).expect("create non-exec dir");
@@ -469,7 +444,7 @@ printf '[{"who":"pacman","uid":0,"user":"root","pid":4242,"comm":"pacman","what"
 
 #[test]
 fn read_proc_uptime_bounded_handles_valid_oversized_symlink_and_missing_paths() {
-    let guard = TempDirGuard::new("proc-uptime-bounded");
+    let guard = PrivateStage::in_runtime("proc-uptime-bounded").unwrap();
 
     // Valid procfs-like content reads cleanly and parses uptime seconds.
     let valid_path = guard.path().join("uptime-valid");

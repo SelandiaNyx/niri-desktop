@@ -5,19 +5,17 @@
 //!   validators, missing-HOME poison stripping, and all four `SessionEnvScope` constructor guards.
 //! - **Explicitly does NOT touch**: Global process environment variables or host configuration.
 
+use crate::fs_safe::transaction::PrivateStage;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command as StdCommand;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::process::Command as TokioCommand;
-
-use crate::fs_safe::private_runtime_or_temp_dir;
 
 use super::super::{
     SAFE_SYSTEM_PATH, SessionEnvScope, apply_sanitized_env_std, apply_sanitized_env_tokio,
@@ -26,11 +24,6 @@ use super::super::{
 };
 use super::sorted_env_pairs;
 
-fn unique_test_root(label: &str) -> PathBuf {
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-    private_runtime_or_temp_dir(&format!("cmd-env-{label}-{}-{nanos}", std::process::id())).unwrap()
-}
-
 fn write_mode_file(path: &Path, mode: u32) {
     fs::write(path, b"#!/bin/sh\nexit 0\n").unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
@@ -38,7 +31,8 @@ fn write_mode_file(path: &Path, mode: u32) {
 
 #[test]
 fn resolve_handles_empty_relative_dotdot_trailing_slash_and_special_dirs() {
-    let root = unique_test_root("segments");
+    let root_guard = PrivateStage::in_runtime("segments").unwrap();
+    let root = root_guard.path().to_owned();
     let primary = root.join("primary");
     let fallback = root.join("fallback");
     let special = root.join("dir with spaces & $ 'quotes'");
@@ -103,13 +97,12 @@ fn resolve_handles_empty_relative_dotdot_trailing_slash_and_special_dirs() {
             "expected rejection for {bad:?}"
         );
     }
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
 fn resolve_handles_exec_bit_variants_and_symlink_targets() {
-    let root = unique_test_root("symlinks");
+    let root_guard = PrivateStage::in_runtime("symlinks").unwrap();
+    let root = root_guard.path().to_owned();
     let primary = root.join("primary");
     let target_dir = root.join("real-dir");
     fs::create_dir_all(&primary).unwrap();
@@ -159,8 +152,6 @@ fn resolve_handles_exec_bit_variants_and_symlink_targets() {
     assert_eq!(resolve_abs_bin_in_path_var("sym-non-exec", Some(p), ""), None);
     assert_eq!(resolve_abs_bin_in_path_var("sym-dir", Some(p), ""), None);
     assert_eq!(resolve_abs_bin_in_path_var("sym-broken", Some(p), ""), None);
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]

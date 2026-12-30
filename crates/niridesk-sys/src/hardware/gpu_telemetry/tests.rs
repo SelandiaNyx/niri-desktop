@@ -5,8 +5,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::mem::{align_of, size_of};
 use std::os::unix::fs::symlink;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use super::xe_ioctl::{DrmXeDeviceQuery, DrmXeMemRegion};
@@ -46,35 +45,7 @@ const _: () = {
     assert!(ALL_17_BIDI.len() == 17);
 };
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// RAII temporary directory scoped to a single test, cleaned up unconditionally on drop.
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "niridesk-gpu-telem-{tag}-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp test dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
+use crate::fs_safe::transaction::PrivateStage;
 
 fn c0_del_c1_chars() -> Vec<char> {
     let mut out = Vec::with_capacity(65);
@@ -119,7 +90,7 @@ fn push_xe_region(buf: &mut Vec<u8>, mem_class: u16, total_size: u64, used: u64)
 
 #[test]
 fn query_xe_vram_ioctl_rejects_nul_missing_regular_dir_and_symlink() {
-    let tmp = TempDir::new("xe-ioctl-err");
+    let tmp = PrivateStage::in_runtime("xe-ioctl-err").unwrap();
     assert!(matches!(
         query_xe_vram_ioctl(tmp.path().join("renderD\0bad")),
         Err(HardwareError::Io(_))
@@ -243,7 +214,7 @@ fn parse_amdgpu_pp_dpm_sclk_handles_edge_cases_and_overflow() {
 #[test]
 fn read_gpu_clocks_and_profile_covers_multi_vendor_drivers_and_saturation() {
     // Intel `xe`: `rp0_freq` preferred over `max_freq`, saturation to u32::MAX, profile cleaned.
-    let xe_tmp = TempDir::new("clocks-xe");
+    let xe_tmp = PrivateStage::in_runtime("clocks-xe").unwrap();
     let xe_gpu = mock_gpu_info(xe_tmp.path(), "xe", "0000:03:00.0");
     let freq_dir = xe_gpu.sysfs_device_path.join("tile0/gt0/freq0");
     fs::create_dir_all(&freq_dir).expect("create xe freq0");
@@ -261,7 +232,7 @@ fn read_gpu_clocks_and_profile_covers_multi_vendor_drivers_and_saturation() {
     assert_eq!(read_gpu_clocks_and_profile(&xe_gpu), (u32::MAX, 1800, 2400, None));
 
     // Intel `i915`: reads `gt/gt0/rps_*_freq_mhz` with saturation.
-    let i915_tmp = TempDir::new("clocks-i915");
+    let i915_tmp = PrivateStage::in_runtime("clocks-i915").unwrap();
     let i915_gpu = mock_gpu_info(i915_tmp.path(), "i915", "0000:00:02.0");
     let gt_dir = i915_gpu.sysfs_card_path.join("gt/gt0");
     fs::create_dir_all(&gt_dir).expect("create i915 gt0");
@@ -271,7 +242,7 @@ fn read_gpu_clocks_and_profile_covers_multi_vendor_drivers_and_saturation() {
     assert_eq!(read_gpu_clocks_and_profile(&i915_gpu), (950, 1100, u32::MAX, None));
 
     // AMD `amdgpu`: hwmon `freq1_input` (> 0) overrides `pp_dpm_sclk` active clock.
-    let amd_tmp = TempDir::new("clocks-amdgpu");
+    let amd_tmp = PrivateStage::in_runtime("clocks-amdgpu").unwrap();
     let amd_gpu = mock_gpu_info(amd_tmp.path(), "amdgpu", "0000:07:00.0");
     fs::write(
         amd_gpu.sysfs_device_path.join("pp_dpm_sclk"),
@@ -288,7 +259,7 @@ fn read_gpu_clocks_and_profile_covers_multi_vendor_drivers_and_saturation() {
 
     // Unknown / NVIDIA / nouveau drivers return zeroed clocks safely without touching sysfs.
     for drv in ["nvidia", "nouveau", ""] {
-        let other_tmp = TempDir::new("clocks-other");
+        let other_tmp = PrivateStage::in_runtime("clocks-other").unwrap();
         let other_gpu = mock_gpu_info(other_tmp.path(), drv, "0000:01:00.0");
         assert_eq!(read_gpu_clocks_and_profile(&other_gpu), (0, 0, 0, None));
     }
@@ -487,7 +458,7 @@ fn fdinfo_cycles_and_engine_ns_cover_all_engines_aliases_and_regressions() {
 
 #[test]
 fn hwmon_discovery_temp_precedence_and_fan_rpm_saturation() {
-    let tmp = TempDir::new("hwmon-matrix");
+    let tmp = PrivateStage::in_runtime("hwmon-matrix").unwrap();
     assert!(find_first_hwmon(tmp.path()).is_none());
 
     let hwmon_root = tmp.path().join("hwmon");

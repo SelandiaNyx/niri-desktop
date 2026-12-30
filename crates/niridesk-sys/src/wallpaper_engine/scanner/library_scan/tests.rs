@@ -4,10 +4,7 @@
 //! classification.
 
 use std::collections::{HashMap, HashSet};
-use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::metadata::{
     MAX_CONTENT_RATING_CHARS, MAX_TAGS, MAX_TAG_CHARS, MAX_TITLE_CHARS,
@@ -34,32 +31,7 @@ const UNICODE_WS_18: [char; 18] = [
     '\u{2002}', '\u{2003}', '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}', '\u{3000}',
 ];
 
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
-
-/// RAII temporary directory uniquely named with PID + monotonic atomic counter.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let dir = env::temp_dir().join(format!(
-            "niridesk-libscan-{label}-{}-{seq}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use crate::fs_safe::transaction::PrivateStage;
 
 /// Build a minimal valid PNG header carrying `(width, height)` in its IHDR chunk.
 fn minimal_png_header(width: u32, height: u32) -> Vec<u8> {
@@ -149,7 +121,7 @@ fn sanitize_wallpaper_text_enforces_scalar_bounds_and_trailing_space_trim() {
 
 #[test]
 fn sanitizes_bidi_control_chars_and_bounds_workshop_and_standalone_metadata() {
-    let root = TempDir::new("bidi");
+    let root = PrivateStage::in_runtime("bidi").unwrap();
     let proj_dir = root.path().join("steamapps/workshop/content/431960/123456");
     fs::create_dir_all(&proj_dir).expect("mkdir proj");
     fs::write(proj_dir.join("bg.mp4"), b"MP4_STUB").expect("write mp4");
@@ -200,7 +172,7 @@ fn sanitizes_bidi_control_chars_and_bounds_workshop_and_standalone_metadata() {
 
 #[test]
 fn parses_workshop_comma_tags_numeric_id_bom_fallback_preview_and_rejects_application() {
-    let root = TempDir::new("parser-modes");
+    let root = PrivateStage::in_runtime("parser-modes").unwrap();
     let state = WallpaperStateFile::default();
 
     // `type: "application"` must always be rejected.
@@ -260,7 +232,7 @@ fn parses_workshop_comma_tags_numeric_id_bom_fallback_preview_and_rejects_applic
 
 #[test]
 fn enforces_scan_depth_dotfile_item_bounds_and_workshop_path_confinement() {
-    let root = TempDir::new("bounds");
+    let root = PrivateStage::in_runtime("bounds").unwrap();
     let state = WallpaperStateFile::default();
 
     // Depth 3 is scanned; depth 4 must be ignored.
@@ -324,7 +296,7 @@ fn enforces_scan_depth_dotfile_item_bounds_and_workshop_path_confinement() {
 fn stops_recursion_at_project_json_and_skips_symlinked_subdirs() {
     use std::os::unix::fs::symlink;
 
-    let root = TempDir::new("recurse-guards");
+    let root = PrivateStage::in_runtime("recurse-guards").unwrap();
     let state = WallpaperStateFile::default();
 
     let proj_dir = root.path().join("proj");
@@ -334,7 +306,7 @@ fn stops_recursion_at_project_json_and_skips_symlinked_subdirs() {
         .expect("write proj");
     fs::write(nested.join("child.png"), b"PNG").expect("write nested child");
 
-    let target = TempDir::new("sym-target");
+    let target = PrivateStage::in_runtime("sym-target").unwrap();
     fs::write(target.path().join("escaped.png"), b"PNG").expect("write target");
     symlink(target.path(), root.path().join("sym_dir")).expect("symlink dir");
 
@@ -388,7 +360,7 @@ fn classifies_resolution_and_aspect_from_tags_and_pixel_dimensions() {
 fn rejects_symlink_standalone_non_media_and_bounds_workshop_id_tags_and_control_paths() {
     use std::os::unix::fs::symlink;
 
-    let root = TempDir::new("parser-sec");
+    let root = PrivateStage::in_runtime("parser-sec").unwrap();
     let state = WallpaperStateFile::default();
 
     let real_img = root.path().join("real.png");
@@ -437,7 +409,7 @@ fn rejects_symlink_standalone_non_media_and_bounds_workshop_id_tags_and_control_
 
 #[test]
 fn handles_video_uppercase_extensions_zero_axis_dimensions_and_missing_paths() {
-    let root = TempDir::new("ext-and-bounds");
+    let root = PrivateStage::in_runtime("ext-and-bounds").unwrap();
     let state = WallpaperStateFile::default();
 
     // Non-existent path and directory must return None cleanly from dimension sniffer.
@@ -498,4 +470,3 @@ fn handles_video_uppercase_extensions_zero_axis_dimensions_and_missing_paths() {
         Some(fs::canonicalize(proj_dir.join("preview.jpg")).expect("canon").as_path())
     );
 }
-

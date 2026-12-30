@@ -13,14 +13,13 @@
 //!     source reader) never spawning `pkexec` on invalid input.
 //! - **Explicitly does NOT touch**: Host `/etc`, `/usr/share/backgrounds`, or Polkit dialogs.
 //! - **Safety & fault-isolation boundaries**: All filesystem fixtures live inside a unique
-//!   self-cleaning RAII temp directory keyed by PID + atomic counter under `std::env::temp_dir()`.
+//!   private stage, whose identity is checked again before cleanup.
 
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 
 use crate::system_ops::SystemOpsError;
 
@@ -62,27 +61,7 @@ fn control_chars_65() -> Vec<char> {
 
 const MAX_GREETER_WALLPAPER_BYTES: u64 = 32 * 1024 * 1024;
 
-struct TempFixtureDir(PathBuf);
-
-impl TempFixtureDir {
-    fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "niridesk-{prefix}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp fixture dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempFixtureDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use crate::fs_safe::transaction::PrivateStage;
 
 #[test]
 fn parses_etc_shells_deduplicating_and_filtering_invalid_lines() {
@@ -363,28 +342,28 @@ fn validates_posix_username_boundaries() {
 
 #[test]
 fn build_chsh_args_enforces_allowlist_syntax_and_executable_file() {
-    let tmp = TempFixtureDir::new("acct-chsh");
-    let exec_shell = tmp.0.join("fake-shell");
+    let tmp = PrivateStage::in_runtime("acct-chsh").unwrap();
+    let exec_shell = tmp.path().join("fake-shell");
     fs::write(&exec_shell, b"#!/bin/sh\n").expect("write exec shell");
     fs::set_permissions(&exec_shell, fs::Permissions::from_mode(0o755))
         .expect("chmod exec shell");
 
-    let nonexec_shell = tmp.0.join("nonexec-shell");
+    let nonexec_shell = tmp.path().join("nonexec-shell");
     fs::write(&nonexec_shell, b"not executable\n").expect("write nonexec shell");
     fs::set_permissions(&nonexec_shell, fs::Permissions::from_mode(0o644))
         .expect("chmod nonexec shell");
 
-    let group_exec = tmp.0.join("group-exec-shell");
+    let group_exec = tmp.path().join("group-exec-shell");
     fs::write(&group_exec, b"#!/bin/sh\n").expect("write group exec shell");
     fs::set_permissions(&group_exec, fs::Permissions::from_mode(0o010))
         .expect("chmod group exec shell");
 
-    let other_exec = tmp.0.join("other-exec-shell");
+    let other_exec = tmp.path().join("other-exec-shell");
     fs::write(&other_exec, b"#!/bin/sh\n").expect("write other exec shell");
     fs::set_permissions(&other_exec, fs::Permissions::from_mode(0o001))
         .expect("chmod other exec shell");
 
-    let symlink_shell = tmp.0.join("link-shell");
+    let symlink_shell = tmp.path().join("link-shell");
     std::os::unix::fs::symlink(&exec_shell, &symlink_shell).expect("symlink shell");
 
     let exec_str = exec_shell.to_string_lossy().into_owned();
@@ -392,8 +371,8 @@ fn build_chsh_args_enforces_allowlist_syntax_and_executable_file() {
     let group_exec_str = group_exec.to_string_lossy().into_owned();
     let other_exec_str = other_exec.to_string_lossy().into_owned();
     let symlink_str = symlink_shell.to_string_lossy().into_owned();
-    let missing_str = tmp.0.join("missing-shell").to_string_lossy().into_owned();
-    let dir_str = tmp.0.to_string_lossy().into_owned();
+    let missing_str = tmp.path().join("missing-shell").to_string_lossy().into_owned();
+    let dir_str = tmp.path().to_string_lossy().into_owned();
     let exact_256 = format!("/{}", "a".repeat(255));
     let overlong_257 = format!("/{}", "a".repeat(256));
 
@@ -464,18 +443,18 @@ mod wallpaper;
 
 #[tokio::test]
 async fn async_polkit_entrypoints_reject_invalid_inputs_before_spawn() {
-    let tmp = TempFixtureDir::new("acct-async-guard");
-    let png = tmp.0.join("ok.png");
+    let tmp = PrivateStage::in_runtime("acct-async-guard").unwrap();
+    let png = tmp.path().join("ok.png");
     fs::write(&png, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").expect("write png");
-    let link = tmp.0.join("sym.png");
+    let link = tmp.path().join("sym.png");
     std::os::unix::fs::symlink(&png, &link).expect("create symlink");
-    let dangling = tmp.0.join("dangling.png");
-    std::os::unix::fs::symlink(tmp.0.join("missing.png"), &dangling).expect("create dangling");
-    let spoofed = tmp.0.join("spoofed.png");
+    let dangling = tmp.path().join("dangling.png");
+    std::os::unix::fs::symlink(tmp.path().join("missing.png"), &dangling).expect("create dangling");
+    let spoofed = tmp.path().join("spoofed.png");
     fs::write(&spoofed, b"not-an-image").expect("write spoofed");
-    let mismatched = tmp.0.join("png_named.jpg");
+    let mismatched = tmp.path().join("png_named.jpg");
     fs::write(&mismatched, b"\x89PNG\r\n\x1a\n").expect("write mismatched");
-    let bmp = tmp.0.join("nope.bmp");
+    let bmp = tmp.path().join("nope.bmp");
 
     assert!(matches!(
         set_user_login_shell_via_polkit("-bad", "/bin/sh").await,
@@ -518,7 +497,7 @@ async fn async_polkit_entrypoints_reject_invalid_inputs_before_spawn() {
         Err(SystemOpsError::Validation(_))
     ));
     assert!(matches!(
-        read_source(&tmp.0),
+        read_source(tmp.path()),
         Err(SystemOpsError::Validation(_))
     ));
 }

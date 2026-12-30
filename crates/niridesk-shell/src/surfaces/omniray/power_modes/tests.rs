@@ -4,8 +4,8 @@ use std::ffi::OsString;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::symlink;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
+use std::sync::atomic::AtomicU64;
 
 use niridesk_sys::{NiriWindow, NiriWindowLayout};
 
@@ -21,33 +21,7 @@ use super::proc_list::{
 };
 use crate::surfaces::omniray::sanitize::is_bidi_format_char;
 
-static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
-
-/// RAII temporary directory unique per process and sequence counter.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let seq = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "niridesk-al20-{tag}-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 
 const ALL_17_BIDI: [char; 17] = [
     '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
@@ -128,9 +102,9 @@ fn bounded_home_file_search_skips_heavy_dirs_refuses_root_and_honors_cancel() {
     assert!(!is_safe_file_search_root(Path::new("/")));
     assert!(search_home_files_bounded(Path::new("/"), "etc", &cancel, 7, 10).is_empty());
 
-    let base =
-        std::env::temp_dir().join(format!("niridesk-omniray-files-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&base);
+    let base_guard = PrivateStage::in_runtime("omniray-files").unwrap();
+    let base = base_guard.path().to_owned();
+
     fs::create_dir_all(base.join("docs")).unwrap();
     fs::create_dir_all(base.join("node_modules/pkg")).unwrap();
     fs::create_dir_all(base.join("target/debug")).unwrap();
@@ -146,16 +120,14 @@ fn bounded_home_file_search_skips_heavy_dirs_refuses_root_and_honors_cancel() {
 
     let cancelled = search_home_files_bounded(&base, "notes", &cancel, 99, 10);
     assert!(cancelled.is_empty());
-
-    let _ = fs::remove_dir_all(&base);
 }
 
 #[test]
 fn file_search_empty_query_hides_dotfiles_and_respects_max_depth() {
     let cancel = AtomicU64::new(1);
-    let base =
-        std::env::temp_dir().join(format!("niridesk-omniray-depth-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&base);
+    let base_guard = PrivateStage::in_runtime("omniray-depth").unwrap();
+    let base = base_guard.path().to_owned();
+
     fs::create_dir_all(base.join("a/b/c/d/e/f")).unwrap();
     fs::write(base.join(".hidden"), "h").unwrap();
     fs::write(base.join("visible.txt"), "v").unwrap();
@@ -170,8 +142,6 @@ fn file_search_empty_query_hides_dotfiles_and_respects_max_depth() {
     assert_eq!(shallow.len(), 1);
     let deep = search_home_files_bounded(&base, "too_deep", &cancel, 1, 10);
     assert!(deep.is_empty());
-
-    let _ = fs::remove_dir_all(&base);
 }
 
 #[test]
@@ -364,7 +334,7 @@ fn file_jump_root_skip_dirs_symlinks_hidden_and_non_utf8_paths() {
     }
 
     let cancel = AtomicU64::new(3);
-    let tmp = TempDir::new("filejump");
+    let tmp = PrivateStage::in_runtime("filejump").unwrap();
     assert!(search_home_files_bounded(tmp.path(), "a", &cancel, 3, 0).is_empty());
     assert!(search_home_files_bounded(&tmp.path().join("missing"), "a", &cancel, 3, 10).is_empty());
 
@@ -405,7 +375,7 @@ fn file_jump_root_skip_dirs_symlinks_hidden_and_non_utf8_paths() {
 #[test]
 fn opener_rejects_c1_and_bidi_and_proc_uses_euid_and_sanitizes_state() {
     use std::os::unix::fs::PermissionsExt;
-    let tmp = TempDir::new("opener-euid");
+    let tmp = PrivateStage::in_runtime("opener-euid").unwrap();
     let exe_dir = tmp.path().join("bin");
     fs::create_dir_all(&exe_dir).unwrap();
     let exe = exe_dir.join("gio");

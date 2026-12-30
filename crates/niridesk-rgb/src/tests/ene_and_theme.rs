@@ -1,11 +1,11 @@
 //! Unit tests for `niridesk-rgb` ENE MS-ARGB packet builders, theme sync resolution, dynamic
 //! palette fallbacks, and desktop lighting mode CLI behavior.
 
+use niridesk_fs::transaction::PrivateStage;
 use std::fs;
 
 use niridesk_design::{ColorMode, EyeCareMode};
 
-use super::make_temp_dir;
 use super::super::*;
 
 #[test]
@@ -60,7 +60,8 @@ fn ene_ms_argb_static_breath_off_brightness_and_direct_packets() {
 
 #[test]
 fn theme_sync_reads_appearance_json_and_resolves_accent_and_secondary() {
-    let dir = make_temp_dir("theme");
+    let dir_guard = PrivateStage::in_runtime("theme").unwrap();
+    let dir = dir_guard.path().to_owned();
     let path = dir.join("appearance.json");
     fs::write(
         &path,
@@ -79,13 +80,12 @@ fn theme_sync_reads_appearance_json_and_resolves_accent_and_secondary() {
     assert_eq!(loaded.preset_id, "niridesk_architectural");
     assert_ne!(loaded.accent, RgbColor::OFF);
     assert_ne!(loaded.secondary, RgbColor::OFF);
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn theme_sync_resolves_track_1b_dynamic_palette_with_hue_and_chroma_tuning() {
-    let dir = make_temp_dir("dyn-theme");
+    let dir_guard = PrivateStage::in_runtime("dyn-theme").unwrap();
+    let dir = dir_guard.path().to_owned();
     let path = dir.join("appearance.json");
     fs::write(
         &path,
@@ -127,8 +127,6 @@ fn theme_sync_resolves_track_1b_dynamic_palette_with_hue_and_chroma_tuning() {
         Some(path.clone()),
     );
     assert_ne!(loaded.accent, untuned.accent);
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -177,7 +175,8 @@ fn theme_sync_dynamic_tuning_clamps_out_of_range_and_non_finite_values() {
 
 #[test]
 fn theme_sync_falls_back_to_static_when_dynamic_inactive() {
-    let dir = make_temp_dir("dyn-inactive");
+    let dir_guard = PrivateStage::in_runtime("dyn-inactive").unwrap();
+    let dir = dir_guard.path().to_owned();
     let path = dir.join("appearance.json");
     fs::write(
         &path,
@@ -200,13 +199,12 @@ fn theme_sync_falls_back_to_static_when_dynamic_inactive() {
     assert_eq!(loaded.color_mode, ColorMode::Light);
     assert_eq!(loaded.wallpaper_seed, None);
     assert_eq!(loaded.dynamic_variant, None);
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn theme_sync_falls_back_to_static_when_dynamic_seed_invalid_or_missing() {
-    let dir = make_temp_dir("dyn-bad-seed");
+    let dir_guard = PrivateStage::in_runtime("dyn-bad-seed").unwrap();
+    let dir = dir_guard.path().to_owned();
     let bad_hex = dir.join("bad_hex.json");
     fs::write(
         &bad_hex,
@@ -226,13 +224,12 @@ fn theme_sync_falls_back_to_static_when_dynamic_seed_invalid_or_missing() {
     let loaded_missing = load_theme_colors_from_path(&missing_seed);
     assert!(!loaded_missing.dynamic_active);
     assert_eq!(loaded_missing.preset_id, "sora");
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn theme_sync_handles_corrupt_and_missing_json_without_panic() {
-    let dir = make_temp_dir("corrupt-json");
+    let dir_guard = PrivateStage::in_runtime("corrupt-json").unwrap();
+    let dir = dir_guard.path().to_owned();
     let corrupt = dir.join("appearance.json");
     fs::write(&corrupt, b"{not valid json!!!").unwrap();
 
@@ -260,8 +257,6 @@ fn theme_sync_handles_corrupt_and_missing_json_without_panic() {
     let loaded_wrong = load_theme_colors_from_path(&wrong_type);
     assert!(!loaded_wrong.dynamic_active);
     assert_eq!(loaded_wrong.preset_id, default_preset_id());
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 fn default_preset_id() -> String {
@@ -360,7 +355,8 @@ fn rgb_mode_human_output_includes_status_and_packet_preview() {
 
 #[test]
 fn rgb_mode_missing_hardware_variant_falls_back_to_zero_byte_dry_run_plan() {
-    let dir = make_temp_dir("dyn-unknown-var");
+    let dir_guard = PrivateStage::in_runtime("dyn-unknown-var").unwrap();
+    let dir = dir_guard.path().to_owned();
     let path = dir.join("appearance.json");
     fs::write(
         &path,
@@ -375,7 +371,6 @@ fn rgb_mode_missing_hardware_variant_falls_back_to_zero_byte_dry_run_plan() {
     let loaded = load_theme_colors_from_path(&path);
     assert!(loaded.dynamic_active);
     assert_eq!(loaded.dynamic_variant.as_deref(), Some("tonal_spot"));
-    let _ = fs::remove_dir_all(&dir);
 
     for mode in DesktopLightingMode::ALL {
         let preset = mode.lighting_preset(&loaded);

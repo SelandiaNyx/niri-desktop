@@ -13,8 +13,6 @@ mod wire;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::listening::{is_public_bind_addr, parse_ss_tulpn_output, probe_listening_ports_in};
 use super::probe_and_polkit::{
@@ -44,38 +42,26 @@ const NON_CONTROL_UNICODE_WHITESPACE: [char; 18] = [
     '\u{205F}', '\u{3000}',
 ];
 
-static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+use crate::fs_safe::transaction::PrivateStage;
 
-struct TempDir(PathBuf);
+struct TempDir(PrivateStage);
 
 impl TempDir {
-    fn new(prefix: &str) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = crate::fs_safe::private_runtime_or_temp_dir("fw-ports-test")
-            .unwrap_or_else(|_| std::env::temp_dir())
-            .join(format!("{prefix}-{}-{nanos}-{seq}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        Self(dir)
+    fn new(label: &str) -> Self {
+        Self(PrivateStage::in_runtime(label).unwrap())
+    }
+
+    fn path(&self) -> &std::path::Path {
+        self.0.path()
     }
 
     fn write_bytes(&self, rel: &str, bytes: &[u8]) -> PathBuf {
-        let path = self.0.join(rel);
+        let path = self.path().join(rel);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).unwrap();
         }
         fs::write(&path, bytes).unwrap();
         path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -241,7 +227,7 @@ fn listening_port_parser_handles_formats_sanitization_and_caps() {
 #[test]
 fn probe_listening_ports_in_reads_mock_proc_with_raii_tempdir() {
     let tmp = TempDir::new("mock-proc");
-    assert!(probe_listening_ports_in(&tmp.0.join("missing")).is_empty());
+    assert!(probe_listening_ports_in(&tmp.path().join("missing")).is_empty());
 
     // TCP: LISTEN (0A) on 127.0.0.1:8080 (inode 1001), duplicate row (inode 1002),
     // ESTABLISHED (01) ignored, and port 0 ignored.
@@ -266,11 +252,11 @@ fn probe_listening_ports_in_reads_mock_proc_with_raii_tempdir() {
     tmp.write_bytes("net/tcp6", tcp6.as_bytes());
     tmp.write_bytes("net/udp", udp.as_bytes());
 
-    let p42_fd = tmp.0.join("42/fd");
-    let p100_fd = tmp.0.join("100/fd");
+    let p42_fd = tmp.path().join("42/fd");
+    let p100_fd = tmp.path().join("100/fd");
     fs::create_dir_all(&p42_fd).unwrap();
     fs::create_dir_all(&p100_fd).unwrap();
-    fs::create_dir_all(tmp.0.join("not-a-pid/fd")).unwrap();
+    fs::create_dir_all(tmp.path().join("not-a-pid/fd")).unwrap();
 
     tmp.write_bytes(
         "42/comm",
@@ -284,7 +270,7 @@ fn probe_listening_ports_in_reads_mock_proc_with_raii_tempdir() {
     symlink("socket:[1009", p42_fd.join("7")).unwrap();
     symlink("socket:[2002]", p100_fd.join("3")).unwrap();
 
-    let ports = probe_listening_ports_in(&tmp.0);
+    let ports = probe_listening_ports_in(tmp.path());
     assert_eq!(ports.len(), 3);
 
     // Sorted by (port, proto, local_addr): 53, 443, 8080.
@@ -311,11 +297,11 @@ fn probe_listening_ports_in_reads_mock_proc_with_raii_tempdir() {
 #[test]
 fn read_ufw_rules_files_bounded_covers_conf_limits_and_invalid_utf8() {
     let tmp = TempDir::new("ufw-bounded");
-    let conf = tmp.0.join("ufw.conf");
-    let v4 = tmp.0.join("user.rules");
-    let v6 = tmp.0.join("user6.rules");
+    let conf = tmp.path().join("ufw.conf");
+    let v4 = tmp.path().join("user.rules");
+    let v6 = tmp.path().join("user6.rules");
 
-    let defaults = tmp.0.join("defaults");
+    let defaults = tmp.path().join("defaults");
     use niridesk_config::firewall::{File, Issue, ufw::Ufw};
     let read = || {
         let (data, _, safe) = Ufw::read_with(|file| {

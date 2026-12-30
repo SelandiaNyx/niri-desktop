@@ -7,9 +7,7 @@
 
 use std::fs;
 use std::os::unix::fs::symlink;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -50,31 +48,11 @@ fn all_c0_c1_controls_65() -> Vec<char> {
         .collect()
 }
 
-struct TempDir(PathBuf);
+use crate::fs_safe::sockets::SocketWorkspace;
 
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(1);
-        let dir = std::env::temp_dir().join(format!(
-            "niridesk-ssh-agent-test-{tag}-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp test dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn new_test_vault(td: &TempDir) -> UnlockedVault {
+fn new_test_vault(td: &SocketWorkspace) -> UnlockedVault {
     PasskeyVaultStore::create_with_passphrase(
-        &td.0.join("passkeys.vault"),
+        &td.path().join("passkeys.vault"),
         b"test-pw",
         MasterKeyBackend::Argon2idPassphrase,
         KdfParams::fast_test(),
@@ -126,7 +104,7 @@ fn key_formatting_fingerprint_and_validation() {
         ssh_sha256_fingerprint(&sk_blob)
     );
 
-    let td = TempDir::new("validate");
+    let td = SocketWorkspace::new().unwrap();
     let mut vault = new_test_vault(&td);
     assert!(create_ssh_key(&mut vault, "   ", SshKeyAlgorithm::SshEd25519, None).is_err());
     assert!(create_ssh_key(&mut vault, "a\nb", SshKeyAlgorithm::SshEd25519, None).is_err());
@@ -137,7 +115,7 @@ fn key_formatting_fingerprint_and_validation() {
 
 #[test]
 fn frame_edge_cases_and_signature_tamper_rejection() {
-    let td = TempDir::new("proto");
+    let td = SocketWorkspace::new().unwrap();
     let mut vault = new_test_vault(&td);
     let rec = create_ssh_key(&mut vault, "dev", SshKeyAlgorithm::SshEd25519, None)
         .expect("create key");
@@ -211,15 +189,15 @@ fn frame_edge_cases_and_signature_tamper_rejection() {
 
 #[test]
 fn socket_bind_and_env_dropin_refuse_symlink_and_non_regular() {
-    let td = TempDir::new("guards");
+    let td = SocketWorkspace::new().unwrap();
     let vault = Arc::new(Mutex::new(new_test_vault(&td)));
     let verify_fn = Arc::new(Mutex::new(|_: &SshSignRequestContext| {
         SshUserVerifyOutcome::Approved
     }));
 
-    let real_file = td.0.join("real.sock");
+    let real_file = td.path().join("real.sock");
     fs::write(&real_file, b"keep").expect("write target");
-    let sym_sock = td.0.join("agent.sock");
+    let sym_sock = td.path().join("agent.sock");
     symlink(&real_file, &sym_sock).expect("create symlink");
     let Err(err) = SshAgentServer::bind(sym_sock, vault, verify_fn) else {
         panic!("expected bind to refuse symlink");
@@ -228,10 +206,10 @@ fn socket_bind_and_env_dropin_refuse_symlink_and_non_regular() {
     assert!(real_file.exists());
 
     // Non-regular directory at env drop-in path must be rejected on disable.
-    let dropin = td.0.join(SSH_AGENT_ENV_DROPIN_REL);
+    let dropin = td.path().join(SSH_AGENT_ENV_DROPIN_REL);
     fs::create_dir_all(&dropin).expect("create dir at dropin path");
-    assert!(!is_ssh_agent_env_dropin_enabled_in(&td.0));
-    match write_ssh_agent_env_dropin_in(&td.0, false) {
+    assert!(!is_ssh_agent_env_dropin_enabled_in(td.path()));
+    match write_ssh_agent_env_dropin_in(td.path(), false) {
         Err(PasskeyError::Io(io_err)) => {
             assert_eq!(io_err.kind(), std::io::ErrorKind::InvalidInput);
         }
@@ -242,7 +220,7 @@ fn socket_bind_and_env_dropin_refuse_symlink_and_non_regular() {
 
 #[test]
 fn ssh_key_rejects_bidi_control_and_bind_refuses_regular_file() {
-    let td = TempDir::new("bidi-sock");
+    let td = SocketWorkspace::new().unwrap();
     let mut vault = new_test_vault(&td);
     let bidi = "\u{061C}\u{200B}\u{202E}\u{2066}\u{2069}\u{FEFF}";
 
@@ -276,7 +254,7 @@ fn ssh_key_rejects_bidi_control_and_bind_refuses_regular_file() {
     assert_eq!(sk_blob, format_openssh_sk_ed25519_pubkey(&[0x42; 32], "ssh:gt", "u").0);
 
     // Regular non-socket file at socket_path must NOT be unlinked by bind()
-    let regular = td.0.join("existing.sock");
+    let regular = td.path().join("existing.sock");
     fs::write(&regular, b"do-not-delete").expect("write regular file");
     let vault_arc = Arc::new(Mutex::new(vault));
     let verify_fn = Arc::new(Mutex::new(|_: &SshSignRequestContext| {
@@ -321,7 +299,7 @@ fn wire_string_codec_empty_exact_and_u32_max_bounds() {
 
 #[test]
 fn key_validation_and_formatters_cover_all_bidi_controls_unicode_ws_and_lengths() {
-    let td = TempDir::new("unicode-matrix");
+    let td = SocketWorkspace::new().unwrap();
     let mut vault = new_test_vault(&td);
     let controls = all_c0_c1_controls_65();
     assert_eq!(controls.len(), 65);
@@ -408,7 +386,7 @@ fn key_validation_and_formatters_cover_all_bidi_controls_unicode_ws_and_lengths(
 
 #[test]
 fn sk_sign_verify_identities_errors_and_counter_overflow() {
-    let td = TempDir::new("sk-proto");
+    let td = SocketWorkspace::new().unwrap();
     let mut vault = new_test_vault(&td);
     let mut locked = false;
 
@@ -561,33 +539,33 @@ fn sk_sign_verify_identities_errors_and_counter_overflow() {
 fn env_dropin_roundtrip_idempotency_and_symlink_rejections() {
     use std::os::unix::fs::PermissionsExt;
 
-    let td = TempDir::new("dropin-rt");
-    assert!(!is_ssh_agent_env_dropin_enabled_in(&td.0));
+    let td = SocketWorkspace::new().unwrap();
+    assert!(!is_ssh_agent_env_dropin_enabled_in(td.path()));
     // Disabling when absent is a clean no-op.
-    assert!(write_ssh_agent_env_dropin_in(&td.0, false).is_ok());
+    assert!(write_ssh_agent_env_dropin_in(td.path(), false).is_ok());
 
-    write_ssh_agent_env_dropin_in(&td.0, true).expect("enable drop-in");
-    assert!(is_ssh_agent_env_dropin_enabled_in(&td.0));
-    let dropin = td.0.join(SSH_AGENT_ENV_DROPIN_REL);
+    write_ssh_agent_env_dropin_in(td.path(), true).expect("enable drop-in");
+    assert!(is_ssh_agent_env_dropin_enabled_in(td.path()));
+    let dropin = td.path().join(SSH_AGENT_ENV_DROPIN_REL);
     let mode = fs::symlink_metadata(&dropin).expect("meta").permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
 
     // Wrong content or oversized content (> 16 KiB) reports disabled.
     fs::write(&dropin, "SSH_AUTH_SOCK=/wrong\n").expect("write wrong");
-    assert!(!is_ssh_agent_env_dropin_enabled_in(&td.0));
+    assert!(!is_ssh_agent_env_dropin_enabled_in(td.path()));
     fs::write(&dropin, "A".repeat(16 * 1024 + 16)).expect("write huge");
-    assert!(!is_ssh_agent_env_dropin_enabled_in(&td.0));
+    assert!(!is_ssh_agent_env_dropin_enabled_in(td.path()));
 
-    write_ssh_agent_env_dropin_in(&td.0, false).expect("disable drop-in");
+    write_ssh_agent_env_dropin_in(td.path(), false).expect("disable drop-in");
     assert!(!dropin.exists());
 
     // Symlinked drop-in is rejected on both read and disable without deleting target.
-    let target = td.0.join("keep.conf");
+    let target = td.path().join("keep.conf");
     fs::write(&target, "SSH_AUTH_SOCK=%t/niridesk-ssh-agent.sock\n").expect("target");
     symlink(&target, &dropin).expect("symlink");
-    assert!(!is_ssh_agent_env_dropin_enabled_in(&td.0));
+    assert!(!is_ssh_agent_env_dropin_enabled_in(td.path()));
     assert!(matches!(
-        write_ssh_agent_env_dropin_in(&td.0, false),
+        write_ssh_agent_env_dropin_in(td.path(), false),
         Err(PasskeyError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput
     ));
     assert!(target.exists());
@@ -603,9 +581,9 @@ fn ssh_agent_server_socket_roundtrip_and_invalid_frame_lengths() {
         .enable_all()
         .build()
         .expect("tokio rt");
-    let td = TempDir::new("sock-rt");
-    fs::set_permissions(&td.0, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
-    let sock = td.0.join("agent.sock");
+    let td = SocketWorkspace::new().unwrap();
+    fs::set_permissions(td.path(), fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    let sock = td.path().join("agent.sock");
     let vault = Arc::new(Mutex::new(new_test_vault(&td)));
     let verify_fn = Arc::new(Mutex::new(|_: &SshSignRequestContext| {
         SshUserVerifyOutcome::Approved

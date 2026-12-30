@@ -278,19 +278,14 @@ pub(crate) fn decode_album_art_rgba(path: &Path, max_px: i32) -> Option<(Vec<u8>
 
 #[cfg(test)]
 mod tests {
+    use niridesk_sys::fs_safe::transaction::PrivateStage;
     use super::validate_local_art_path;
 
     #[cfg(unix)]
     #[test]
     fn validate_local_art_path_rejects_symlinks_and_accepts_regular_files() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!(
-            "niridesk-mpris-symlink-test-{}-{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir_guard = PrivateStage::in_runtime("mpris-symlink-test").unwrap();
+        let dir = dir_guard.path().to_owned();
 
         let target = dir.join("real.png");
         let link = dir.join("link.png");
@@ -302,6 +297,5 @@ mod tests {
         assert_eq!(validate_local_art_path(&target_url), Some(target));
         assert_eq!(validate_local_art_path(&link_url), None);
 
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

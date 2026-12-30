@@ -119,7 +119,7 @@ pub(super) async fn file_mtime_if_changed(
 
 #[cfg(test)]
 mod facade_tests {
-    use std::env;
+    use niridesk_sys::fs_safe::transaction::PrivateStage;
     use std::time::{Duration, SystemTime};
 
     use niridesk_sys::BrightnessController;
@@ -153,14 +153,8 @@ mod facade_tests {
             .enable_time()
             .build()
             .expect("tokio runtime");
-        let tmp = env::temp_dir().join(format!(
-            "niridesk-backend-mtime-test-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
-        let _ = std::fs::remove_file(&tmp);
+        let fixture = PrivateStage::in_runtime("backend-mtime").unwrap();
+        let tmp = fixture.path().join("stamp");
 
         rt.block_on(async {
             let mut last: Option<SystemTime> = None;
@@ -178,7 +172,5 @@ mod facade_tests {
             assert!(file_mtime_if_changed(&tmp, &mut last).await);
             assert_ne!(last, Some(old));
         });
-
-        let _ = std::fs::remove_file(&tmp);
     }
 }

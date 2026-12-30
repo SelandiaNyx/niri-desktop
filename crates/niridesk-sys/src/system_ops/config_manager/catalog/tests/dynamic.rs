@@ -133,7 +133,7 @@ fn catalog_filters_bad_extensions_unsafe_names_non_utf8_sensitive_and_dirs() {
 #[test]
 fn catalog_rejects_sibling_prefix_escape_and_deduplicates_in_etc_aliases() {
     let fx = TempCatalogFixture::new("prefix-alias");
-    let etc_sibling = fx.root.join("etc2");
+    let etc_sibling = fx.root.path().join("etc2");
     let sysctl = fx.etc_dir.join("sysctl.d");
     let udev = fx.etc_dir.join("udev/rules.d");
     let systemd_sys = fx.etc_dir.join("systemd/system");

@@ -8,7 +8,6 @@
 use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::symlink;
-use std::path::PathBuf;
 
 use super::proc_parse::{parse_proc_diskstats, parse_proc_net_dev};
 use super::sampler::compute_resource_io_snapshot;
@@ -24,26 +23,7 @@ use super::super::types::{
     SECTOR_BYTES,
 };
 
-struct TempFixture(PathBuf);
-
-impl TempFixture {
-    fn new(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "niridesk-net-disk-hardening-{tag}-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-}
-
-impl Drop for TempFixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use crate::fs_safe::transaction::PrivateStage;
 
 #[test]
 fn hardens_counter_math_zero_dt_wrap_and_non_finite_rates() {
@@ -68,7 +48,7 @@ fn hardens_counter_math_zero_dt_wrap_and_non_finite_rates() {
     assert_eq!(delta_sector_bytes_rate(base_sectors, cur_sectors, 1.0), 0.0);
 
     // Verify `compute_resource_io_snapshot` saturates cleanly on `NaN`, `0.0`, and counter reset.
-    let tmp = TempFixture::new("math");
+    let tmp = PrivateStage::in_runtime("math").unwrap();
     let prev_net = HashMap::from([(
         "enp1s0".to_string(),
         RawNetDevCounters {
@@ -137,7 +117,7 @@ fn hardens_counter_math_zero_dt_wrap_and_non_finite_rates() {
         let snap = compute_resource_io_snapshot(
             &cur_net,
             &prev_net,
-            &tmp.0,
+            tmp.path(),
             &cur_disks,
             &prev_disks,
             &meta,
@@ -153,7 +133,7 @@ fn hardens_counter_math_zero_dt_wrap_and_non_finite_rates() {
     let snap = compute_resource_io_snapshot(
         &cur_net,
         &prev_net,
-        &tmp.0,
+        tmp.path(),
         &cur_disks,
         &prev_disks,
         &meta,
@@ -202,12 +182,12 @@ fn sanitizes_bidi_control_caps_filter_map_and_follows_sysfs_symlinks() {
     assert_eq!(parsed_disks.len(), MAX_DISKSTATS_ROWS);
     assert_eq!(parsed_disks[0].device, "nvme0n1");
 
-    let tmp = TempFixture::new("sysfs");
-    let sys_net = tmp.0.join("sys_net");
-    let sys_block = tmp.0.join("sys_block");
-    let sys_nvme = tmp.0.join("sys_nvme");
-    let backing_net = tmp.0.join("devices_net_enp3s0");
-    let backing_disk = tmp.0.join("devices_pci_nvme0n1");
+    let tmp = PrivateStage::in_runtime("sysfs").unwrap();
+    let sys_net = tmp.path().join("sys_net");
+    let sys_block = tmp.path().join("sys_block");
+    let sys_nvme = tmp.path().join("sys_nvme");
+    let backing_net = tmp.path().join("devices_net_enp3s0");
+    let backing_disk = tmp.path().join("devices_pci_nvme0n1");
     fs::create_dir_all(&sys_net).unwrap();
     fs::create_dir_all(&sys_block).unwrap();
     fs::create_dir_all(&sys_nvme).unwrap();
@@ -249,7 +229,7 @@ fn sanitizes_bidi_control_caps_filter_map_and_follows_sysfs_symlinks() {
     assert_eq!(nvme.model.as_deref(), Some("Samsung 990PRO"));
 
     // Oversized `/proc` fixture is cleanly rejected by `read_proc_bounded`.
-    let huge = tmp.0.join("huge_proc_net_dev");
+    let huge = tmp.path().join("huge_proc_net_dev");
     fs::write(&huge, vec![b'a'; MAX_PROC_NET_DEV_BYTES + 1]).unwrap();
     assert!(read_proc_bounded(&huge, MAX_PROC_NET_DEV_BYTES).is_none());
 }
@@ -450,10 +430,10 @@ fn parse_proc_diskstats_rejects_malformed_lines_and_handles_extended_cols() {
 
 #[test]
 fn classify_net_interface_and_virtual_bridge_fallback_rules() {
-    let tmp = TempFixture::new("classify-fallback");
-    let sys_net = tmp.0.join("sys_net");
-    let sys_block = tmp.0.join("sys_block");
-    let sys_nvme = tmp.0.join("sys_nvme");
+    let tmp = PrivateStage::in_runtime("classify-fallback").unwrap();
+    let sys_net = tmp.path().join("sys_net");
+    let sys_block = tmp.path().join("sys_block");
+    let sys_nvme = tmp.path().join("sys_nvme");
     fs::create_dir_all(&sys_net).unwrap();
     fs::create_dir_all(&sys_nvme).unwrap();
 

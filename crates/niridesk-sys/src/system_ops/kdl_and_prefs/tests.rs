@@ -5,8 +5,7 @@
 
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::PathBuf;
 
 use super::*;
 use crate::system_ops::command_in_path;
@@ -35,36 +34,11 @@ fn all_65_controls() -> Vec<char> {
     ctrls
 }
 
-/// RAII temporary directory keyed by PID + atomic counter, cleaned up on drop.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = env::temp_dir().join(format!(
-            "niridesk-kdl-{tag}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use crate::fs_safe::transaction::PrivateStage;
 
 #[tokio::test]
 async fn input_and_desktop_kdl_configurators_roundtrip_and_pass_real_niri_validate() {
-    let tmp = TempDir::new("sysops");
+    let tmp = PrivateStage::in_runtime("sysops").unwrap();
     fs::create_dir_all(tmp.path().join("conf")).unwrap();
     let root_cfg = tmp.path().join("config.kdl");
     let input_path = tmp.path().join("conf/input.kdl");
@@ -209,7 +183,7 @@ async fn input_kdl_preserves_tap_button_map_hide_after_inactive_and_warp_mouse()
     assert_eq!(InputSettingsKdl::parse_kdl(&rendered_bare), bare);
 
     if command_in_path("niri") {
-        let tmp_dir = TempDir::new("input-val");
+        let tmp_dir = PrivateStage::in_runtime("input-val").unwrap();
         let tmp_kdl = tmp_dir.path().join("input.kdl");
         fs::write(&tmp_kdl, bare.render_kdl().unwrap()).unwrap();
         validate_niri_config(&tmp_kdl)
@@ -247,7 +221,7 @@ fn fuzz_kdl_parsers_never_panics() {
 
 #[test]
 fn appearance_config_roundtrips_and_clamps_hue_nudge_and_chroma_scale() {
-    let tmp_dir = TempDir::new("app-tuning");
+    let tmp_dir = PrivateStage::in_runtime("app-tuning").unwrap();
     let path = tmp_dir.path().join("appearance.json");
 
     // Legacy JSON missing both fields deserializes cleanly as `None`.
@@ -344,7 +318,7 @@ async fn gestures_and_overview_kdl_roundtrip_and_pass_niri_validate() {
     assert!(bad_desk.render_kdl().is_err());
 
     if command_in_path("niri") {
-        let tmp_dir = TempDir::new("gestures-ov");
+        let tmp_dir = PrivateStage::in_runtime("gestures-ov").unwrap();
         let in_path = tmp_dir.path().join("input.kdl");
         let desk_path = tmp_dir.path().join("desktop-settings.kdl");
         fs::write(&in_path, custom_in.render_kdl().unwrap()).unwrap();
@@ -536,7 +510,7 @@ fn desktop_kdl_validation_boundaries_and_load_parse_edges() {
     assert!(!empty_cmd.render_kdl().unwrap().contains("spawn-at-startup"));
 
     // Missing file returns default; parse handles blocks & caps.
-    let tmp = TempDir::new("load-edges");
+    let tmp = PrivateStage::in_runtime("load-edges").unwrap();
     assert_eq!(DesktopSettingsKdl::load_from(&tmp.path().join("missing.kdl")).unwrap(), base);
     let parsed = DesktopSettingsKdl::parse_kdl(
         "layout {\n  focus-ring { off; }\n  border { on; width 5; }\n  preset-column-widths {\n",

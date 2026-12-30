@@ -13,7 +13,8 @@ use super::super::raster_io::{
     clamp_square_icon_dim, find_icon_file_in_dir, load_icon_theme_as_rgba8,
     load_pixbuf_as_centered_rgba8, resize_rgba8_bilinear,
 };
-use super::{TempDir, minimal_solid_svg};
+use super::minimal_solid_svg;
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 
 type RgbaIcon = (u16, u16, Vec<u8>);
 type IconOutcome = Option<RgbaIcon>;
@@ -45,7 +46,7 @@ const MINIMAL_SOLID_PNG_1X1: &[u8] = &[
 
 #[test]
 fn find_icon_file_in_dir_rejects_traversal_bidi_control_and_relative_dirs() {
-    let root = TempDir::new("find-guards");
+    let root = PrivateStage::in_runtime("find-guards").unwrap();
     let theme_dir = root.path().join("icons");
     fs::create_dir_all(&theme_dir).expect("create theme dir");
     fs::write(root.path().join("secret.png"), b"nope").expect("write secret");
@@ -75,7 +76,7 @@ fn find_icon_file_in_dir_rejects_traversal_bidi_control_and_relative_dirs() {
 
 #[test]
 fn find_icon_file_in_dir_extension_priority_subdirs_and_symlinks() {
-    let root = TempDir::new("find-prio");
+    let root = PrivateStage::in_runtime("find-prio").unwrap();
     let theme_dir = root.path().join("theme");
     let sub_dir = theme_dir.join("32x32");
     fs::create_dir_all(&sub_dir).expect("create sub dir");
@@ -150,7 +151,7 @@ fn find_icon_file_in_dir_extension_priority_subdirs_and_symlinks() {
 
 #[test]
 fn bounded_icon_loader_enforces_file_corrupt_oversize_and_svg_bounds() {
-    let root = TempDir::new("decode-bounds");
+    let root = PrivateStage::in_runtime("decode-bounds").unwrap();
     let dir = root.path();
 
     assert!(load_pixbuf_as_centered_rgba8(dir, 32).is_none());

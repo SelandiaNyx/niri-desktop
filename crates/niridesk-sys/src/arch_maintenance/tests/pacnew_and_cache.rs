@@ -5,6 +5,7 @@
 //!   metadata-only review containment, and stored backup archive listing/read/delete.
 //! - **Safety boundaries**: Strictly temp-dir fixtures; zero real `/etc` mutations.
 
+use crate::fs_safe::transaction::PrivateStage;
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
@@ -12,12 +13,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 use super::super::*;
-use super::unique_tmp_dir;
 use crate::system_ops::SystemOpsError;
 
 #[test]
 fn scans_pacnew_pacsave_respecting_depth_bounds_permissions_and_symlinks() {
-    let tmp = unique_tmp_dir("pac-scan");
+    let tmp_guard = PrivateStage::in_runtime("pac-scan").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     let etc_dir = tmp.join("etc");
     let outside_dir = tmp.join("outside");
     fs::create_dir_all(&etc_dir).unwrap();
@@ -138,13 +139,12 @@ fn scans_pacnew_pacsave_respecting_depth_bounds_permissions_and_symlinks() {
     let limited = scan_pac_files_in_with_limits(&etc_dir, 4, 2);
     assert!(limited.truncated_by_limit);
     assert!(limited.scanned_entries <= 2);
-
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]
 fn pacnew_validation_and_separate_archive_enforce_containment() {
-    let tmp = unique_tmp_dir("pac-resolve");
+    let tmp_guard = PrivateStage::in_runtime("pac-resolve").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     let etc_dir = tmp.join("etc");
     let bak_dir = tmp.join("backups");
     let outside = tmp.join("outside");
@@ -242,13 +242,12 @@ fn pacnew_validation_and_separate_archive_enforce_containment() {
         .unwrap();
     assert_eq!(bidi_item.spec_id, "specid");
     assert_eq!(bidi_item.backup_id, "999 .bak");
-
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]
 fn config_backups_sorting_cleanup_containment_and_pac_exclusion() {
-    let tmp = unique_tmp_dir("bak-edge");
+    let tmp_guard = PrivateStage::in_runtime("bak-edge").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     let bak_root = tmp.join("backups");
     let etc_dir = tmp.join("etc");
     fs::create_dir_all(&etc_dir).unwrap();
@@ -358,6 +357,4 @@ fn config_backups_sorting_cleanup_containment_and_pac_exclusion() {
     fs::write(etc_dir.join("new.pacsave"), "plain").unwrap();
     assert_eq!(scan_pac_files_in(&etc_dir).entries.len(), 2);
     assert_eq!(list_all_config_backups_in(&bak_root, 50).len(), count);
-
-    let _ = fs::remove_dir_all(&tmp);
 }

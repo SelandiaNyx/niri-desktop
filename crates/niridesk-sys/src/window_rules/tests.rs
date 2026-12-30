@@ -4,10 +4,8 @@
 //! - **Safety boundaries**: Uses isolated temp directories; never mutates live Niri configs or
 //!   dispatches desktop notifications.
 
+use crate::fs_safe::transaction::PrivateStage;
 use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::db::{NewNotification, StateStore};
 use crate::system_ops::command_in_path;
@@ -23,18 +21,6 @@ use super::validation::{
     CUSTOM_WINDOW_RULES_BEGIN_MARKER, CUSTOM_WINDOW_RULES_END_MARKER, CustomWindowRule,
     escape_kdl_string, validate_custom_window_rule, validate_window_rule_regex,
 };
-
-fn unique_temp_dir(prefix: &str) -> PathBuf {
-    static SEQ: AtomicU64 = AtomicU64::new(1);
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let dir = std::env::temp_dir().join(format!("{prefix}-{}-{ts}-{seq}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
-}
 
 #[test]
 fn regex_validation_accepts_complex_niri_patterns_and_rejects_malformed() {
@@ -184,7 +170,8 @@ async fn reviewed_window_rules_write_atomically_and_block_an_invalid_tree() {
     if !command_in_path("niri") {
         return;
     }
-    let dir = unique_temp_dir("niridesk-win-rules-io");
+    let dir_guard = PrivateStage::in_runtime("win-rules-io").unwrap();
+    let dir = dir_guard.path().to_owned();
     let niri_dir = dir.join("niri");
     let conf_dir = niri_dir.join("conf");
     fs::create_dir_all(&conf_dir).unwrap();
@@ -241,13 +228,12 @@ async fn reviewed_window_rules_write_atomically_and_block_an_invalid_tree() {
         fs::read_to_string(conf_dir.join("custom-window-rules.kdl")).unwrap(),
         after_clear
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn notification_history_sqlite_helpers_and_notify_send_args_work() {
-    let dir = unique_temp_dir("niridesk-notif-hist");
+    let dir_guard = PrivateStage::in_runtime("notif-hist").unwrap();
+    let dir = dir_guard.path().to_owned();
     let db_path = dir.join("shell.db");
 
     // Missing DB returns empty vec gracefully
@@ -318,13 +304,12 @@ fn notification_history_sqlite_helpers_and_notify_send_args_work() {
     );
     assert!(build_notify_send_args("", "Summary", "Body", 1).is_err());
     assert!(build_notify_send_args("App", "", "Body", 1).is_err());
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
 async fn custom_window_rules_read_rejects_oversized_kdl() {
-    let dir = unique_temp_dir("niridesk-window-rules-oversize");
+    let dir_guard = PrivateStage::in_runtime("window-rules-oversize").unwrap();
+    let dir = dir_guard.path().to_owned();
     let root = dir.join("niri");
     fs::create_dir_all(root.join("conf")).unwrap();
     fs::write(root.join("config.kdl"), "include \"conf/custom-window-rules.kdl\"\n").unwrap();
@@ -333,7 +318,6 @@ async fn custom_window_rules_read_rejects_oversized_kdl() {
     fs::write(&path, big).unwrap();
     let manager = crate::ConfigFilesManager::new(root, &dir, dir.join("history"));
     assert!(Snapshot::open(&manager).await.is_err());
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -467,7 +451,8 @@ fn notify_args_and_history_boundary_cases() {
     assert!(build_notify_send_args("App", "Sum", &"b".repeat(4097), 1).is_err());
 
     // Missing DB clear returns Ok(0); limit=0 clamps to 1 row on populated DB.
-    let dir = unique_temp_dir("niridesk-notif-bounds");
+    let dir_guard = PrivateStage::in_runtime("notif-bounds").unwrap();
+    let dir = dir_guard.path().to_owned();
     let db_path = dir.join("shell.db");
     assert_eq!(clear_notification_history_from(&db_path).unwrap(), 0);
     let store = StateStore::open_wal(&db_path).unwrap();
@@ -491,7 +476,6 @@ fn notify_args_and_history_boundary_cases() {
     let rows = load_recent_notification_history_from(&db_path, 0).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].app_name, "App2");
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

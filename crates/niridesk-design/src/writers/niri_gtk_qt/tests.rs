@@ -1,9 +1,8 @@
 //! Unit tests for Niri `theme.kdl` validation, KDE/Qt/GTK INI merging, and GNOME color suggestions.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 use crate::contrast::Rgb;
@@ -11,22 +10,7 @@ use crate::gtk_css::GtkVersion;
 use crate::presets::all_presets;
 use crate::tokens::{ColorMode, EyeCareMode};
 
-static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// RAII temporary directory scoped by PID and monotonic `AtomicU64` sequence number.
-struct TempDir(PathBuf);
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("niridesk-niri-gtk-qt-{label}-{}-{seq}", std::process::id()));
-        fs::create_dir_all(&path).expect("create temp test dir");
-        Self(path)
-    }
-    fn path(&self) -> &Path { &self.0 }
-}
-impl Drop for TempDir {
-    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
-}
+use niridesk_fs::transaction::PrivateStage;
 
 /// 17 Bidi / zero-width format characters (ALM, LRM, RLM, LRE..RLO, LRI..PDI, ZW*, WJ, BOM).
 const BIDI_CHARS: [char; 17] = [
@@ -49,7 +33,7 @@ fn has_niri_cli() -> bool {
 
     #[test]
     fn render_niri_kdl_includes_ai_and_toast_rules_and_validates_with_niri() {
-        let sandbox = TempDir::new("kdl-validate");
+        let sandbox = PrivateStage::in_runtime("kdl-validate").unwrap();
         let has_niri = has_niri_cli();
 
         for preset in all_presets() {
@@ -210,7 +194,7 @@ fn niri_kdl_rail_style_frost_ring_blur_sat_and_non_finite_guards() {
     assert!(render_niri_kdl(&light_warm).contains("saturation 1.06"));
 
     if has_niri_cli() {
-        let dir = TempDir::new("kdl-spine");
+        let dir = PrivateStage::in_runtime("kdl-spine").unwrap();
         for (name, content) in [("spine.kdl", &spine), ("floating.kdl", &floating)] {
             let p = dir.path().join(name);
             fs::write(&p, content).unwrap();

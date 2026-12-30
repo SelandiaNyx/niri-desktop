@@ -451,40 +451,23 @@ mod tests {
 
     use super::*;
 
-    struct TempDirGuard(PathBuf);
-    impl Drop for TempDirGuard {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
     #[test]
     fn read_string_bounded_enforces_limit_utf8_and_follows_symlinks() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "niridesk-cap-disc-{}-{nanos}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp dir");
-        let tmp = TempDirGuard(dir);
+        let tmp = niridesk_fs::transaction::PrivateStage::in_runtime("encoder-probe").unwrap();
 
-        let boot = tmp.0.join("boot_vga");
+        let boot = tmp.path().join("boot_vga");
         fs::write(&boot, "1\n").expect("write boot_vga");
         assert_eq!(read_string_bounded(&boot, 2).expect("exact limit"), "1\n");
 
         let err = read_string_bounded(&boot, 1).expect_err("oversize must fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
-        let bad_utf8 = tmp.0.join("bad_utf8");
+        let bad_utf8 = tmp.path().join("bad_utf8");
         fs::write(&bad_utf8, [0xc3, 0x28]).expect("write bad utf8");
         let err = read_string_bounded(&bad_utf8, 16).expect_err("invalid utf8 must fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
-        let link = tmp.0.join("boot_vga_link");
+        let link = tmp.path().join("boot_vga_link");
         symlink(&boot, &link).expect("create symlink");
         assert_eq!(
             read_string_bounded(&link, MAX_SYSFS_ATTR_BYTES).expect("symlink must follow"),

@@ -11,12 +11,9 @@ use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::os::unix::fs::symlink;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use niridesk_design::{tr, validate_single_language_copy};
 use niridesk_ipc::UiLocale;
-use niridesk_sys::fs_safe::private_runtime_or_temp_dir;
 
 use super::helpers::{
     MAX_PROC_SWAPS_BYTES, ZRAM_ALGO_PRESETS, ZRAM_SIZE_PRESETS,
@@ -43,32 +40,7 @@ fn all_65_control_chars() -> Vec<char> {
         .collect()
 }
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-        let root = private_runtime_or_temp_dir("zram-maint-proc-swaps-test")
-            .expect("allocate private test root");
-        let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let path = root.join(format!("{prefix}-{}-{seq}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create isolated test dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 
 #[test]
 fn unicode_test_tables_have_exact_canonical_cardinalities() {
@@ -328,7 +300,7 @@ fn inherited_and_custom_values_do_not_select_a_default() {
 
 #[test]
 fn read_proc_swaps_bounded_enforces_limits_symlinks_types_and_utf8() {
-    let dir = TempDir::new("bounded-read");
+    let dir = PrivateStage::in_runtime("bounded-read").unwrap();
 
     let valid_path = dir.path().join("swaps-valid.txt");
     let sample = "Filename\tType\tSize\tUsed\tPriority\n/dev/zram0\tpartition\t1024\t0\t100\n";

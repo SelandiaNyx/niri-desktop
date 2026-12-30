@@ -3,9 +3,7 @@
 //! 65 C0+DEL+C1 controls, and Fish WCAG contrast floors.
 
 use std::fs;
-use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::contrast::Rgb;
 use crate::presets::{all_presets, default_preset};
@@ -20,30 +18,7 @@ const ALL_17_BIDI: [char; 17] = [
     '\u{FEFF}',
 ];
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "niridesk-terminals-editors-{}-{tag}-{id}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use niridesk_fs::transaction::PrivateStage;
 
 fn all_65_controls() -> Vec<char> {
     let mut out = Vec::with_capacity(65);
@@ -118,7 +93,7 @@ fn nvim_palette_lua_matches_full_schema_escapes_adversarial_strings_and_parses_i
         "bright_white",
     ];
 
-    let sandbox = TempDir::new("nvim-lua");
+    let sandbox = PrivateStage::in_runtime("nvim-lua").unwrap();
     let mut lua_files = Vec::new();
     for preset in all_presets() {
         for mode in [ColorMode::Dark, ColorMode::Light] {
@@ -277,7 +252,7 @@ fn yazi_theme_toml_matches_v26_9_1_schema_omits_icon_and_parses_as_valid_toml() 
         "filetype",
     ];
 
-    let sandbox = TempDir::new("yazi-toml");
+    let sandbox = PrivateStage::in_runtime("yazi-toml").unwrap();
     let mut toml_files = Vec::new();
     for preset in all_presets() {
         for mode in [ColorMode::Dark, ColorMode::Light] {

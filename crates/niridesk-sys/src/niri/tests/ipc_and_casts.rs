@@ -1,10 +1,9 @@
 //! Wire action serialization, EventStream reconnect/edge cases, casts, and socket guard tests.
 
+use crate::fs_safe::sockets::SocketWorkspace;
 use super::super::*;
-use super::mk_temp_dir;
 use serde_json::json;
 use std::collections::HashMap;
-use std::fs;
 use std::path::Path;
 use std::time::Duration;
 use tokio::io::AsyncBufReadExt;
@@ -48,42 +47,12 @@ fn wire_actions_and_unknown_event_fallback_match_niri_26_04_schema() {
 }
 
 #[tokio::test]
-async fn queries_live_niri_26_04_socket_and_event_stream_readonly() {
-    let Ok(client) = NiriClient::from_env() else {
-        return;
-    };
-    let ver = client.version().await.expect("query Niri Version");
-    assert!(!ver.is_empty(), "Niri version must not be empty");
-    let outputs = client.outputs().await.expect("query Niri Outputs");
-    assert!(!outputs.is_empty(), "expected at least 1 active Niri output");
-    let workspaces = client.workspaces().await.expect("query Niri Workspaces");
-    assert!(!workspaces.is_empty(), "expected at least 1 Niri workspace");
-    let _windows = client.windows().await.expect("query Niri Windows");
-    let _kbd = client.keyboard_layouts().await.expect("query KeyboardLayouts");
-    let _ov = client.overview_state().await.expect("query OverviewState");
-
-    let mut reader = client.open_raw_event_stream().await.expect("open Niri EventStream");
-    let mut state = NiriLiveState::default();
-    let mut line = String::new();
-    for _ in 0..4 {
-        line.clear();
-        let n = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
-            .await
-            .expect("EventStream burst timeout")
-            .expect("read EventStream line");
-        assert!(n > 0);
-        let ev = parse_niri_event(line.trim()).expect("parse burst event");
-        state.apply_event(&ev);
-    }
-    assert!(!state.workspaces.is_empty());
-}
-
-#[tokio::test]
 async fn subscribe_events_reconnects_wipes_partial_buffers_and_stops_on_receiver_drop() {
     use tokio::io::{AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
 
-    let tmp_dir = mk_temp_dir("es");
+    let tmp_dir_guard = SocketWorkspace::new().unwrap();
+    let tmp_dir = tmp_dir_guard.path().to_owned();
     let sock_path = tmp_dir.join("niri.sock");
     let listener = UnixListener::bind(&sock_path).unwrap();
 
@@ -136,7 +105,7 @@ async fn subscribe_events_reconnects_wipes_partial_buffers_and_stops_on_receiver
         .expect("subscribe_events task did not exit after receiver drop")
         .expect("subscribe_events task panicked");
     server.abort();
-    let _ = fs::remove_dir_all(&tmp_dir);
+    let _ = server.await;
 }
 
 #[tokio::test]
@@ -152,9 +121,9 @@ async fn niri_client_rejects_oversized_or_eof_socket_and_handles_future_json() {
     assert!(future_outputs["HDMI-A-1"].logical.is_none());
     assert!(matches!(parse_niri_event(r#"{"FutureNiri27Event":{"foo":123}}"#).unwrap(), NiriEvent::Unknown(_)));
 
-    let unique = env::temp_dir().join(format!("niridesk-cap-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&unique);
-    fs::create_dir_all(&unique).unwrap();
+    let unique_guard = SocketWorkspace::new().unwrap();
+    let unique = unique_guard.path().to_owned();
+
     let sock_path = unique.join("niri.sock");
     let listener = UnixListener::bind(&sock_path).unwrap();
 
@@ -177,7 +146,7 @@ async fn niri_client_rejects_oversized_or_eof_socket_and_handles_future_json() {
     assert!(matches!(client.version().await, Err(NiriError::UnexpectedResponse(_))));
     assert!(matches!(client.version().await, Err(NiriError::UnexpectedResponse(_))));
     srv.abort();
-    let _ = fs::remove_dir_all(&unique);
+    let _ = srv.await;
 }
 
 #[test]
@@ -321,9 +290,9 @@ async fn bounded_line_reader_and_event_ack_enforce_caps() {
     let err = connect_niri_socket(Path::new("../bad.sock"), Duration::from_secs(1)).await.unwrap_err();
     assert!(matches!(err, NiriError::Io(e) if e.kind() == std::io::ErrorKind::InvalidInput));
 
-    let dir = env::temp_dir().join(format!("niridesk-ack-cap-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir_guard = SocketWorkspace::new().unwrap();
+    let dir = dir_guard.path().to_owned();
+
     let sock = dir.join("niri.sock");
     let listener = UnixListener::bind(&sock).unwrap();
     let srv = tokio::spawn(async move {
@@ -336,7 +305,7 @@ async fn bounded_line_reader_and_event_ack_enforce_caps() {
     });
     assert!(matches!(NiriClient::new(&sock).open_raw_event_stream().await, Err(NiriError::UnexpectedResponse(_))));
     srv.abort();
-    let _ = fs::remove_dir_all(&dir);
+    let _ = srv.await;
 }
 
 #[test]

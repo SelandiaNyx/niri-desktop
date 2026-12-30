@@ -7,8 +7,6 @@ use std::ffi::CString;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::descriptor::{HidReportKind, parse_report_descriptor};
 use crate::ene_argb::{ENE_MS_ARGB_PID, ENE_VID};
@@ -27,33 +25,7 @@ use super::types::{
     AccessStatus, DevicePermissions, KnownDriver, MAXSUN_COMPANION_PID, MAXSUN_COMPANION_VID,
 };
 
-static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
-
-/// RAII temporary directory scoped by PID and monotonic counter.
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let seq = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("nd-rgb-{label}-{}-{seq}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp test dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
+use niridesk_fs::transaction::PrivateStage;
 
 fn perms_with_status(status: AccessStatus) -> DevicePermissions {
     DevicePermissions {
@@ -180,7 +152,7 @@ fn sanitize_sysfs_text_strips_all_17_bidi_all_65_controls_and_collapses_18_unico
 
 #[test]
 fn read_trimmed_bounds_nonblock_symlinks_utf8_and_hex_edges() {
-    let dir = TempDir::new("probe-io");
+    let dir = PrivateStage::in_runtime("probe-io").unwrap();
 
     // Bidi + control + newline sanitization via file read.
     let poisoned = dir.path().join("product");
@@ -327,7 +299,7 @@ DRIVER=usbhid\r\n";
 
 #[test]
 fn inspect_permissions_handles_missing_and_mode_bits() {
-    let dir = TempDir::new("probe-perms");
+    let dir = PrivateStage::in_runtime("probe-perms").unwrap();
 
     let missing = inspect_permissions(&dir.path().join("nonexistent"));
     assert_eq!(missing.status, AccessStatus::MissingNode);
@@ -495,7 +467,7 @@ fn classify_device_uses_report_descriptors_and_known_driver_helpers_roundtrip() 
 
 #[test]
 fn probe_hidraw_devices_from_reads_usb_parents_descriptor_and_sorts_numerically() {
-    let dir = TempDir::new("probe-sort");
+    let dir = PrivateStage::in_runtime("probe-sort").unwrap();
     let missing = dir.path().join("does-not-exist");
     assert!(
         probe_hidraw_devices_from(&missing, dir.path(), false)
@@ -635,7 +607,7 @@ fn reject_shape_mismatches_even_on_known_interfaces() {
 
 #[test]
 fn incomplete_discovery_never_exposes_a_partial_selection() {
-    let root = TempDir::new("hidraw-overflow");
+    let root = PrivateStage::in_runtime("hidraw-overflow").unwrap();
     for index in 0..=1024 {
         fs::write(root.path().join(format!("hidraw{index}")), b"").unwrap();
     }

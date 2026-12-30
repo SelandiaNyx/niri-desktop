@@ -6,10 +6,10 @@
 //! - **Safety boundaries**: Strictly read-only / temporary fixture directories; zero live daemon
 //!   restarts or system mutations.
 
+use crate::fs_safe::transaction::PrivateStage;
 use std::fs;
 
 use super::super::*;
-use super::make_temp_dir;
 
 #[test]
 fn parses_real_input_devices_and_filters_acpi_and_alsa_noise() {
@@ -180,7 +180,8 @@ B: KEY=fffffffffffffffe
 
 #[test]
 fn probes_proc_input_fixture_file_and_handles_missing_gracefully() {
-    let dir = make_temp_dir("proc-input");
+    let dir_guard = PrivateStage::in_runtime("proc-input").unwrap();
+    let dir = dir_guard.path().to_owned();
     let missing = dir.join("missing");
     assert!(probe_input_devices_from(&missing).is_empty());
 
@@ -194,8 +195,6 @@ fn probes_proc_input_fixture_file_and_handles_missing_gracefully() {
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].category, InputDeviceCategory::Mouse);
     assert_eq!(list[0].vid_pid(), "046d:c077");
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -237,7 +236,8 @@ Name=mozc
     assert_eq!(parsed.groups.len(), 2);
     assert_eq!(parsed.groups[0].items[1].layout.as_deref(), Some("us"));
 
-    let dir = make_temp_dir("fcitx5-diag");
+    let dir_guard = PrivateStage::in_runtime("fcitx5-diag").unwrap();
+    let dir = dir_guard.path().to_owned();
     let cfg_root = dir.join("config");
     let proc_root = dir.join("proc");
     fs::create_dir_all(cfg_root.join("fcitx5")).unwrap();
@@ -280,8 +280,6 @@ Name=mozc
     assert!(!diag_missing.profile_exists);
     assert_eq!(diag_missing.running_pid, None);
     assert!(diag_missing.profile.configured_ims.is_empty());
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -369,7 +367,8 @@ fn fcitx5_profile_handles_ordering_fallbacks_malformed_and_utf8_cap() {
 
 #[test]
 fn fcitx5_pid_probe_filters_uid_ignores_argv_and_rejects_ambiguity() {
-    let dir = make_temp_dir("fcitx5-edge");
+    let dir_guard = PrivateStage::in_runtime("fcitx5-edge").unwrap();
+    let dir = dir_guard.path().to_owned();
     assert_eq!(probe_fcitx5_pid_in(&dir.join("missing"), Some(1000)), None);
 
     let proc_root = dir.join("proc");
@@ -399,6 +398,4 @@ fn fcitx5_pid_probe_filters_uid_ignores_argv_and_rejects_ambiguity() {
     fs::write(proc_root.join("900/comm"), "fcitx5\n").expect("set matching name");
     assert_eq!(probe_fcitx5_pid_in(&proc_root, Some(1000)), Some(900));
     assert_eq!(probe_fcitx5_pid_in(&proc_root, None), None);
-
-    let _ = fs::remove_dir_all(&dir);
 }

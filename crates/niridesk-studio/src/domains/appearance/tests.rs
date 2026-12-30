@@ -7,7 +7,6 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use niridesk_design::{
     ColorMode, EyeCareMode, PRESETS, UiLocale as DesignLocale, find_preset, tr,
@@ -23,29 +22,7 @@ use super::sync_hooks::compact_theme_badge_label;
 use super::{format_wcag_contrast_badge, identity_account, subtab_labels, themes_presets};
 use crate::domains::sanitize::sanitize_single_line;
 
-static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// RAII temporary directory scoped by PID and monotonic counter; always removed on drop.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 
 fn to_design_locale(loc: UiLocale) -> DesignLocale {
     match loc {
@@ -205,7 +182,7 @@ fn appearance_all_subtabs_ui_copy_passes_strict_single_language_audit() {
 
 #[test]
 fn resolve_active_greeter_wallpaper_image_handles_static_preview_and_missing_cases() {
-    let tmp = TempDir::new("niridesk-greeter-wp-test");
+    let tmp = PrivateStage::in_runtime("niridesk-greeter-wp-test").unwrap();
     let ws = tmp.path().join("workshop/123");
     std::fs::create_dir_all(&ws).unwrap();
 
@@ -323,7 +300,7 @@ fn resolve_active_greeter_wallpaper_image_handles_static_preview_and_missing_cas
 
 #[test]
 fn resolve_active_greeter_wallpaper_rejects_traversal_absolute_symlink_and_oversized_json() {
-    let tmp = TempDir::new("niridesk-greeter-sec-test");
+    let tmp = PrivateStage::in_runtime("niridesk-greeter-sec-test").unwrap();
     let escape_png = tmp.path().join("escape.png");
     std::fs::write(&escape_png, b"secret").unwrap();
 
@@ -413,7 +390,7 @@ fn resolve_active_greeter_wallpaper_rejects_traversal_absolute_symlink_and_overs
 
 #[test]
 fn resolve_active_greeter_wallpaper_matches_library_item_by_canonical_key_and_media_path() {
-    let tmp = TempDir::new("niridesk-greeter-lib-test");
+    let tmp = PrivateStage::in_runtime("niridesk-greeter-lib-test").unwrap();
     let media = tmp.path().join("scene.mp4");
     let lib_preview = tmp.path().join("lib-preview.jpg");
     let fb_preview = tmp.path().join("fb-preview.png");

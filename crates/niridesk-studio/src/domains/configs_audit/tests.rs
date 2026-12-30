@@ -4,12 +4,11 @@
 //!
 //! - **What this file owns**: Pure, display-free unit tests executed under `cargo test --lib`.
 //! - **Does NOT own**: Production UI builders or GTK display-dependent widget tests.
-//! - **Safety boundaries**: Zero `env::set_var`, zero hardcoded host paths, clean RAII `TempDir`.
+//! - **Safety boundaries**: Zero `env::set_var`, zero hardcoded host paths, exclusive `PrivateStage` fixtures.
 
 use std::fs;
 use std::os::unix::fs::DirBuilderExt;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::PathBuf;
 
 use niridesk_design::{UiLocale as DesignLocale, validate_single_language_copy};
 use niridesk_ipc::{StudioTab, UiLocale};
@@ -57,37 +56,7 @@ fn is_forbidden_display_char(ch: char) -> bool {
     ch.is_control() || CANONICAL_17_BIDI.contains(&ch)
 }
 
-/// Minimal RAII temporary directory isolated per test by PID and monotonic counter.
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "niridesk-configs-audit-{label}-{}-{id}",
-            std::process::id()
-        ));
-        // Drop may only remove a directory we created ourselves.
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&path)
-            .expect("create isolated temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 
 fn sample_pac_entry() -> PacFileEntry {
     PacFileEntry {
@@ -421,7 +390,7 @@ fn sanitize_audit_text_strips_bidi17_controls65_collapses_ws18_and_caps_1024() {
 
 #[test]
 fn localize_snapshot_title_handles_bidi17_controls65_ws18_and_idx_overflow() {
-    let dir = TempDir::new("snap");
+    let dir = PrivateStage::in_runtime("snap").unwrap();
     let make_meta = |label: &str| ConfigSnapshotMeta {
         id: "manual-123".into(),
         label: label.into(),
@@ -463,7 +432,7 @@ fn localize_snapshot_title_handles_bidi17_controls65_ws18_and_idx_overflow() {
 
 #[test]
 fn doctor_bundle_helpers_enforce_extensions_strict_json_and_bidi_rejection() {
-    let dir = TempDir::new("doctor");
+    let dir = PrivateStage::in_runtime("doctor").unwrap();
     let base = dir.path().join("report");
     assert_eq!(
         ensure_tar_gz_extension(base.clone()),
@@ -547,7 +516,7 @@ async fn portable_v2_carries_each_public_preset_without_freeform_fields() {
 
     // The design catalog and the closed migration schema live on opposite
     // sides of the GTK boundary. Compare them here, using the actual codec.
-    let tmp = TempDir::new("portable-presets");
+    let tmp = PrivateStage::in_runtime("portable-presets").unwrap();
     let roots = PortableBundleRoots {
         niri_dir: tmp.path().join("niri"),
         xdg_config_dir: tmp.path().join("config"),

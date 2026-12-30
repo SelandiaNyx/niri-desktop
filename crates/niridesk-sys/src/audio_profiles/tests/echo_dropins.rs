@@ -7,7 +7,7 @@ use std::os::unix::fs::symlink;
 
 #[tokio::test]
 async fn echo_cancel_dropin_roundtrips_and_toggles_cleanly_in_temp_dir() {
-    let tmp = TempDir::new("niridesk-echo-cancel-test");
+    let tmp = PrivateStage::in_runtime("niridesk-echo-cancel-test").unwrap();
     let custom = EchoCancelOptions {
         noise_suppression: true,
         gain_control: false,
@@ -60,7 +60,7 @@ async fn echo_cancel_dropin_roundtrips_and_toggles_cleanly_in_temp_dir() {
 
 #[test]
 fn echo_cancel_write_and_probe_handle_corrupt_oversized_and_blocked_paths() {
-    let tmp = TempDir::new("niridesk-echo-cancel-edge");
+    let tmp = PrivateStage::in_runtime("niridesk-echo-cancel-edge").unwrap();
     let conf_path = tmp.path().join(PIPEWIRE_ECHO_CANCEL_REL);
 
     // Absent drop-in yields default options.
@@ -117,7 +117,7 @@ fn echo_cancel_write_and_probe_handle_corrupt_oversized_and_blocked_paths() {
     assert_eq!(sym_st.options, EchoCancelOptions::default());
 
     // Parent path blocked by regular file must return Err on enable.
-    let blocked = TempDir::new("niridesk-echo-cancel-blocked");
+    let blocked = PrivateStage::in_runtime("niridesk-echo-cancel-blocked").unwrap();
     fs::write(blocked.path().join("pipewire"), b"not-a-dir").unwrap();
     assert!(
         ConfigFilesManager::isolated_audio_manager(blocked.path())

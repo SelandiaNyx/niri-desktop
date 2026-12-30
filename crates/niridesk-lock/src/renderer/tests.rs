@@ -1,5 +1,6 @@
 //! Unit tests for `niridesk-lock::renderer`.
 
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 use gdk_pixbuf::{Colorspace, Pixbuf};
 use niridesk_backdrop::{
     BackdropCache, capsule_corner_radius, control_corner_radius, extract_rgb_tight,
@@ -27,7 +28,6 @@ use crate::state_loader::ClockSnapshot;
         ColorMode, EyeCareMode, all_presets, default_preset, find_preset,
         validate_single_language_copy,
     };
-
 
     #[test]
     fn every_lockscreen_string_passes_strict_single_language_copy_validator() {
@@ -438,17 +438,9 @@ use crate::state_loader::ClockSnapshot;
     #[test]
     fn render_offscreen_preview_png_sets_0600_and_rejects_symlinks() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let dir = std::env::temp_dir().join(format!(
-            "niridesk-lock-png-safe-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir_guard = PrivateStage::in_runtime("lock-png-safe").unwrap();
+        let dir = dir_guard.path().to_owned();
         let target = dir.join("preview.png");
         let link = dir.join("preview-link.png");
         std::fs::write(&target, b"keep-me").unwrap();
@@ -475,7 +467,7 @@ use crate::state_loader::ClockSnapshot;
         assert_eq!(mode, 0o600);
         let bytes = std::fs::read(&fresh).unwrap();
         assert_eq!(&bytes[0..8], b"\x89PNG\r\n\x1a\n");
-        let _ = std::fs::remove_dir_all(&dir);
+
     }
 
     #[test]
@@ -516,4 +508,3 @@ use crate::state_loader::ClockSnapshot;
         .unwrap();
         assert_eq!(cr.status(), Ok(()));
     }
-

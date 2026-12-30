@@ -1,12 +1,9 @@
 //! Isolated menu parser, display, path and fallback inventory fixtures.
 //! No host firmware, services, configuration or boot secrets are read.
 
-use std::env;
 use std::fs;
 use std::os::unix::fs::symlink;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::Path;
 
 use super::config_parse::{parse_efi_loader_info, parse_grub_var, resolve_boot_relative_path};
 use super::kernel_scan::{scan_installed, scan_systemd_boot_entries};
@@ -26,35 +23,7 @@ const ALL_18_NON_CONTROL_UNICODE_WS: [char; 18] = [
     '\u{205F}', '\u{3000}',
 ];
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let path = env::temp_dir().join(format!(
-            "niridesk-probe-{tag}-{}-{seq}-{nanos}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use crate::fs_safe::transaction::PrivateStage;
 
 fn all_65_c0_c1_controls() -> Vec<char> {
     let mut out = Vec::with_capacity(65);
@@ -142,7 +111,7 @@ INNER_SINGLE='a'b'\n\
 
 #[test]
 fn scan_snapper_configs_dir_filters_invalid_and_puts_root_first() {
-    let tmp = TempDir::new("snapper");
+    let tmp = PrivateStage::in_runtime("snapper").unwrap();
     assert!(scan_snapper_configs_dir(&tmp.path().join("missing")).is_empty());
 
     let max_valid = "c".repeat(64);
@@ -166,7 +135,7 @@ fn scan_snapper_configs_dir_filters_invalid_and_puts_root_first() {
 
 #[test]
 fn loader_info_rejects_trailing_garbage_symlinks_and_disguised_controls() {
-    let tmp = TempDir::new("info");
+    let tmp = PrivateStage::in_runtime("info").unwrap();
     let path = tmp.path().join("efi");
     write_efivar_utf16(&path, "systemd-boot 257");
     assert_eq!(
@@ -198,7 +167,7 @@ fn loader_info_rejects_trailing_garbage_symlinks_and_disguised_controls() {
 
 #[test]
 fn malformed_bls_paths_never_fall_back_to_an_unrelated_image() {
-    let tmp = TempDir::new("bls");
+    let tmp = PrivateStage::in_runtime("bls").unwrap();
     let dir = tmp.path().join("loader/entries");
     fs::create_dir_all(&dir).unwrap();
     let source = tmp.path().join("other");
@@ -246,7 +215,7 @@ fn malformed_bls_paths_never_fall_back_to_an_unrelated_image() {
 
 #[test]
 fn installed_versions_are_distinct_and_only_exact_release_matches() {
-    let tmp = TempDir::new("modules");
+    let tmp = PrivateStage::in_runtime("modules").unwrap();
     let boot = tmp.path().join("boot");
     let mods = tmp.path().join("modules");
     for version in ["6.1.1-arch1", "6.1.2-arch1"] {

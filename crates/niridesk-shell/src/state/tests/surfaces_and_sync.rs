@@ -2,7 +2,7 @@
 //!
 //! - **What this file owns**: Display-free verification of `theme_catalog` initial resolution,
 //!   legacy opacity flags, hue/chroma clamping, appearance fallbacks, and raster image filtering.
-//! - **Explicitly does NOT touch**: Never initializes GTK or touches host files (uses `TempDirGuard`).
+//! - **Explicitly does NOT touch**: Never initializes GTK or touches host files (uses `PrivateStage`).
 
 use niridesk_design::{
     ColorMode, CornerProfile, DynamicThemeRequest, DynamicVariant, EyeCareMode, MAX_CHROMA_SCALE,
@@ -12,7 +12,7 @@ use niridesk_design::{
 use niridesk_sys::UserDesktopState;
 use niridesk_sys::apps_and_store::state_store::WallpaperPlaylistItem;
 
-use super::TempDirGuard;
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 use super::super::*;
 
 #[test]
@@ -210,15 +210,15 @@ fn theme_catalog_appearance_fallbacks_and_raster_filter() {
     assert_eq!(dyn_light.ui_sans_family, "Inter");
     assert_ne!(dyn_dark.mode, dyn_light.mode);
 
-    let temp = TempDirGuard::new("raster_filter");
-    let png_path = temp.0.join("wall.png");
-    let jpg_upper = temp.0.join("wall.JPG");
-    let webp_mixed = temp.0.join("wall.WebP");
-    let txt_path = temp.0.join("notes.txt");
-    let svg_path = temp.0.join("icon.svg");
-    let gif_path = temp.0.join("anim.gif");
-    let no_ext = temp.0.join("wallpaper");
-    let sub_dir = temp.0.join("subdir.png");
+    let temp = PrivateStage::in_runtime("raster_filter").unwrap();
+    let png_path = temp.path().join("wall.png");
+    let jpg_upper = temp.path().join("wall.JPG");
+    let webp_mixed = temp.path().join("wall.WebP");
+    let txt_path = temp.path().join("notes.txt");
+    let svg_path = temp.path().join("icon.svg");
+    let gif_path = temp.path().join("anim.gif");
+    let no_ext = temp.path().join("wallpaper");
+    let sub_dir = temp.path().join("subdir.png");
     for p in [&png_path, &jpg_upper, &webp_mixed, &txt_path, &svg_path, &gif_path, &no_ext] {
         assert!(std::fs::write(p, b"stub").is_ok());
     }
@@ -232,7 +232,7 @@ fn theme_catalog_appearance_fallbacks_and_raster_filter() {
     assert!(!is_supported_raster_image(&gif_path));
     assert!(!is_supported_raster_image(&no_ext));
     assert!(!is_supported_raster_image(&sub_dir));
-    assert!(!is_supported_raster_image(&temp.0.join("missing.png")));
+    assert!(!is_supported_raster_image(&temp.path().join("missing.png")));
 
     let mut wp_state = UserDesktopState::default();
     wp_state.wallpaper.selection.path = png_path.display().to_string();

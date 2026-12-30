@@ -4,13 +4,13 @@
 //!
 //! - **What this file owns**: Offline unit tests for `qr_scan::{payload, runner, format_and_copy}`.
 //! - **What this file does NOT own**: Live Wayland capture or host `zbarimg` execution.
-//! - **Safety boundaries**: Zero `env::set_var`, zero hardcoded host paths, clean RAII `TempDir`.
+//! - **Safety boundaries**: Zero `env::set_var`, zero hardcoded host paths, exclusive private fixtures.
 
+use niridesk_fs::transaction::PrivateStage;
 use std::env;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use niridesk_design::{UiLocale, validate_single_language_copy};
@@ -35,34 +35,6 @@ fn controls_65() -> Vec<char> {
         .chain(0x7F..=0x9F)
         .map(char::from)
         .collect()
-}
-
-/// Minimal RAII temporary directory isolated per test by PID and monotonic counter.
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = env::temp_dir().join(format!(
-            "niridesk-qr-scan-{label}-{}-{id}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create isolated temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
 }
 
 #[test]
@@ -359,7 +331,7 @@ fn toast_formatters_cover_empty_multi_clipboard_states_and_all_errors() {
 
 #[test]
 fn missing_zbarimg_in_empty_path_degrades_gracefully() {
-    let temp = TempDir::new("empty-path");
+    let temp = PrivateStage::in_runtime("qr-empty-path").unwrap();
     let nonexec = temp.path().join("zbarimg");
     fs::write(&nonexec, "#!/bin/sh\n").expect("write stub");
     fs::set_permissions(&nonexec, fs::Permissions::from_mode(0o644)).expect("chmod 644");
@@ -403,7 +375,7 @@ fn qr_poll_interval_scales_responsively_including_max_duration() {
 
 #[test]
 fn isolated_runner_rejects_invalid_and_unsafe_binary_paths() {
-    let temp = TempDir::new("bad-bins");
+    let temp = PrivateStage::in_runtime("qr-bad-bins").unwrap();
     let nonexec = temp.path().join("nonexec");
     fs::write(&nonexec, "#!/bin/sh\n").expect("write nonexec");
     fs::set_permissions(&nonexec, fs::Permissions::from_mode(0o644)).expect("chmod 644");

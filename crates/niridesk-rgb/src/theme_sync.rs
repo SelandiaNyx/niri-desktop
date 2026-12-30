@@ -343,20 +343,14 @@ pub fn resolve_theme_colors(
 
 #[cfg(test)]
 mod tests {
+    use niridesk_fs::transaction::PrivateStage;
     use super::*;
     use std::fs;
 
     #[test]
     fn theme_sync_falls_back_on_symlinked_or_oversized_appearance_json() {
-        let dir = std::env::temp_dir().join(format!(
-            "niridesk-rgb-theme-bounds-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).unwrap();
+        let dir_guard = PrivateStage::in_runtime("rgb-theme-bounds").unwrap();
+        let dir = dir_guard.path().to_owned();
         let real = dir.join("real.json");
         fs::write(&real, r#"{"preset":"sakura","color_mode":"light"}"#).unwrap();
         let link = dir.join("link.json");
@@ -372,6 +366,5 @@ mod tests {
         let huge_colors = load_theme_colors_from_path(&huge);
         assert_eq!(huge_colors.preset_id, expected_default.preset_id);
 
-        let _ = fs::remove_dir_all(&dir);
     }
 }

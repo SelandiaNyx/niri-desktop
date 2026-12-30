@@ -7,6 +7,7 @@
 //! - **Explicitly does NOT own**: Mirrorlist/probe/user-env tests or symlink archive guard
 //!   (`mirrors_and_probe.rs`).
 
+use crate::fs_safe::transaction::PrivateStage;
 use std::fs;
 use std::path::PathBuf;
 
@@ -25,7 +26,6 @@ use super::super::{
     PortableBundleAction as Action, PortableBundlePreview as Preview,
     PortableBundleStatus as Status, PortableScope as Scope,
 };
-use super::unique_tmp_dir;
 
 #[tokio::test]
 async fn portable_bundle_export_preview_import_excludes_machine_files_and_blocks_tarslip() {
@@ -66,7 +66,8 @@ async fn portable_bundle_export_preview_import_excludes_machine_files_and_blocks
     }
 
     // 2. End-to-end export -> preview -> transactional import -> backup verification
-    let tmp = unique_tmp_dir("portable-bundle");
+    let tmp_guard = PrivateStage::in_runtime("portable-bundle").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     let src_roots = PortableBundleRoots {
         niri_dir: tmp.join("src/niri"),
         xdg_config_dir: tmp.join("src/config"),
@@ -217,7 +218,6 @@ async fn portable_bundle_export_preview_import_excludes_machine_files_and_blocks
             .await
             .is_err()
     );
-    fs::remove_dir_all(&tmp).unwrap();
 }
 
 #[tokio::test]
@@ -229,7 +229,8 @@ async fn bundle_import_rejects_duplicate_manifest_entries_and_curdir_paths() {
         "niri/config.kdl"
     );
 
-    let tmp = unique_tmp_dir("bundle-dup-manifest");
+    let tmp_guard = PrivateStage::in_runtime("bundle-dup-manifest").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     let dst_roots = PortableBundleRoots {
         niri_dir: tmp.join("dst/niri"),
         xdg_config_dir: tmp.join("dst/config"),
@@ -283,14 +284,14 @@ async fn bundle_import_rejects_duplicate_manifest_entries_and_curdir_paths() {
         matches!(err, SystemOpsError::Validation(ref msg) if msg.contains("duplicate manifest entry")),
         "expected duplicate manifest Validation error, got {err:?}"
     );
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[tokio::test]
 async fn bundle_import_rejects_gzip_bomb_before_unbounded_decompression() {
     use std::io::Write;
 
-    let tmp = unique_tmp_dir("bundle-gzip-bomb");
+    let tmp_guard = PrivateStage::in_runtime("bundle-gzip-bomb").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     let dst_roots = PortableBundleRoots {
         niri_dir: tmp.join("dst/niri"),
         xdg_config_dir: tmp.join("dst/config"),
@@ -314,14 +315,14 @@ async fn bundle_import_rejects_gzip_bomb_before_unbounded_decompression() {
         matches!(err, SystemOpsError::Validation(_)),
         "expected Validation error for gzip bomb, got {err:?}"
     );
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[tokio::test]
 async fn bundle_import_rejects_fifo_len_mismatch_and_bad_env_and_export_skips_symlink_dir() {
     use std::os::unix::ffi::OsStrExt;
 
-    let tmp = unique_tmp_dir("bundle-sec-extra");
+    let tmp_guard = PrivateStage::in_runtime("bundle-sec-extra").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     let dst_roots = PortableBundleRoots {
         niri_dir: tmp.join("dst/niri"),
         xdg_config_dir: tmp.join("dst/config"),
@@ -438,6 +439,4 @@ async fn bundle_import_rejects_fifo_len_mismatch_and_bad_env_and_export_skips_sy
         exported.manifest.files[0].archive_path,
         Scope::Idle.archive()
     );
-
-    let _ = fs::remove_dir_all(&tmp);
 }

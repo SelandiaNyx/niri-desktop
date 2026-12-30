@@ -7,28 +7,13 @@
 //! - **Does NOT own**: Live hardware queries or privileged actions.
 //! - **Safety boundary**: Uses isolated temp dirs cleaned up before exit; zero host mutation.
 
-use std::env;
+use crate::fs_safe::transaction::PrivateStage;
 use std::fs;
 use std::os::unix::fs::symlink;
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::sanitize::{is_valid_block_dev_path, sanitize_single_line};
 use super::smartctl_lsblk::probe_single_smartctl_readonly;
 use super::*;
-
-fn unique_tmp_dir(tag: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let p = env::temp_dir().join(format!(
-        "niridesk-smart-nvme-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&p);
-    fs::create_dir_all(&p).unwrap();
-    p
-}
 
 #[test]
 fn sanitizes_bidi_control_whitespace_order_and_follows_sysfs_symlinks() {
@@ -63,7 +48,8 @@ fn sanitizes_bidi_control_whitespace_order_and_follows_sysfs_symlinks() {
 
     // Sysfs reads MUST follow `/sys/class/nvme/*` directory symlinks while sanitizing dirty attrs
     // and rejecting oversized sysfs attribute files cleanly.
-    let tmp = unique_tmp_dir("symlink-sanitize");
+    let tmp_guard = PrivateStage::in_runtime("symlink-sanitize").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     let sys_block = tmp.join("sys_block");
     let sys_nvme = tmp.join("sys_nvme");
     let real_ctrl = tmp.join("pci_real_nvme0");
@@ -92,8 +78,6 @@ fn sanitizes_bidi_control_whitespace_order_and_follows_sysfs_symlinks() {
     assert_eq!(devs[0].serial, None);
     assert!((devs[0].temp_c.unwrap() - 42.5).abs() < 0.01);
     assert_eq!(devs[0].temp_crit_c, None);
-
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]
@@ -160,21 +144,6 @@ const ALL_17_BIDI_CHARS: [char; 17] = [
     '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
     '\u{FEFF}',
 ];
-
-fn unique_neutral_tmp_dir(tag: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    // Omit `usb`, `virtio`, `ata`, and `nvme` from the base path so `sd*` transport detection
-    // tests only match the targeted symlink segment.
-    let p = env::temp_dir().join(format!(
-        "niridesk-blk-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&p);
-    fs::create_dir_all(&p).unwrap();
-    p
-}
 
 #[test]
 fn block_name_controller_vendor_model_and_sanitize_boundaries() {
@@ -265,7 +234,8 @@ fn block_name_controller_vendor_model_and_sanitize_boundaries() {
     assert_eq!(compose_vendor_model(None, None, "vdb"), "vdb");
 
     // Sysfs scalar readers.
-    let tmp = unique_neutral_tmp_dir("attrs");
+    let tmp_guard = PrivateStage::in_runtime("attrs").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     fs::write(tmp.join("empty"), "   \n").unwrap();
     fs::write(tmp.join("neg"), "-40000\n").unwrap();
     fs::write(tmp.join("bad"), "abc\n").unwrap();
@@ -275,12 +245,13 @@ fn block_name_controller_vendor_model_and_sanitize_boundaries() {
     assert_eq!(read_sysfs_u64(&tmp.join("bad")), None);
     assert_eq!(read_sysfs_i64(&tmp.join("neg")), Some(-40_000));
     assert_eq!(read_sysfs_i64(&tmp.join("bad")), None);
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]
 fn sysfs_probe_handles_transports_temp_bounds_fallbacks_and_filters() {
-    let tmp = unique_neutral_tmp_dir("transports");
+    // Keep the label free of bus names so only the synthetic sysfs links select a transport.
+    let tmp_guard = PrivateStage::in_runtime("transports").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     let sys_block = tmp.join("sys_block");
     let sys_nvme = tmp.join("sys_nvme");
     fs::create_dir_all(&sys_block).unwrap();
@@ -405,8 +376,6 @@ fn sysfs_probe_handles_transports_temp_bounds_fallbacks_and_filters() {
     assert_eq!(vda.transport, "virtio");
     assert_eq!(vda.media_kind, DriveMediaKind::SataOrVirtualSsd);
     assert_eq!(vda.dev_path, "/dev/vda");
-
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]

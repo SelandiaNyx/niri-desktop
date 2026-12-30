@@ -1,13 +1,10 @@
 //! Unit tests for Omni-Ray app icon path cache, atomic decode permit, and safe icon resolution.
 
 use std::os::unix::fs::symlink;
-use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
 use super::*;
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const BIDI_CONTROLS: [char; 17] = [
     '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
@@ -107,26 +104,7 @@ fn decode_path_cached_with<T: Clone>(
     }
 }
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "niridesk-omni-icons-{tag}-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::create_dir_all(&dir);
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 
 #[test]
 fn icon_path_cache_bounds_positive_and_negative_entries_fifo() {
@@ -288,22 +266,22 @@ fn decode_path_cached_with_bounds_concurrent_decodes_across_threads() {
 
 #[test]
 fn decode_icon_bitmap_from_path_handles_svg_symlink_and_safety_guards() {
-    let dir = TempDir::new("svg-safety");
+    let dir = PrivateStage::in_runtime("svg-safety").unwrap();
     let svg_body = br##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" fill="#39c5bb"/></svg>"##;
-    let svg_path = dir.0.join("valid.svg");
-    let svg_link = dir.0.join("link.svg");
-    let dangling = dir.0.join("dangling.svg");
-    let txt_path = dir.0.join("notes.txt");
-    let empty_svg = dir.0.join("empty.svg");
-    let big_svg = dir.0.join("big.svg");
-    let bad_target_link = dir.0.join("escape.svg");
+    let svg_path = dir.path().join("valid.svg");
+    let svg_link = dir.path().join("link.svg");
+    let dangling = dir.path().join("dangling.svg");
+    let txt_path = dir.path().join("notes.txt");
+    let empty_svg = dir.path().join("empty.svg");
+    let big_svg = dir.path().join("big.svg");
+    let bad_target_link = dir.path().join("escape.svg");
 
     let _ = std::fs::write(&svg_path, svg_body);
     let _ = std::fs::write(&txt_path, svg_body);
     let _ = std::fs::write(&empty_svg, b"");
     let _ = std::fs::write(&big_svg, vec![b' '; 2 * 1024 * 1024 + 16]);
     let _ = symlink(&svg_path, &svg_link);
-    let _ = symlink(dir.0.join("missing.svg"), &dangling);
+    let _ = symlink(dir.path().join("missing.svg"), &dangling);
     let _ = symlink(&txt_path, &bad_target_link);
 
     let bmp = decode_icon_bitmap_from_path(&svg_path);
@@ -322,9 +300,9 @@ fn decode_icon_bitmap_from_path_handles_svg_symlink_and_safety_guards() {
     assert!(decode_icon_bitmap_from_path(&txt_path).is_none());
     assert!(decode_icon_bitmap_from_path(&empty_svg).is_none());
     assert!(decode_icon_bitmap_from_path(&big_svg).is_none());
-    assert!(decode_icon_bitmap_from_path(&dir.0).is_none());
+    assert!(decode_icon_bitmap_from_path(dir.path()).is_none());
     assert!(decode_icon_bitmap_from_path(Path::new("relative.svg")).is_none());
-    assert!(decode_icon_bitmap_from_path(&dir.0.join("../valid.svg")).is_none());
+    assert!(decode_icon_bitmap_from_path(&dir.path().join("../valid.svg")).is_none());
     assert!(decode_icon_bitmap_from_path(Path::new("/tmp/bad\0.svg")).is_none());
 }
 
@@ -498,22 +476,22 @@ fn in_flight_permit_handles_saturation_and_over_limit_counter() {
 
 #[test]
 fn decode_icon_bitmap_from_path_handles_corrupt_case_and_symlink_chain() {
-    let dir = TempDir::new("decode-edges");
+    let dir = PrivateStage::in_runtime("decode-edges").unwrap();
     let svg_body = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#39c5bb"/></svg>"##;
 
-    let upper_svg = dir.0.join("ICON.SVG");
-    let chain_1 = dir.0.join("chain1.svg");
-    let chain_2 = dir.0.join("chain2.svg");
-    let dir_link = dir.0.join("dir_link.svg");
-    let corrupt_png = dir.0.join("corrupt.png");
-    let corrupt_svg = dir.0.join("corrupt.svg");
-    let bad_ext = dir.0.join("icon.pdf");
-    let no_ext = dir.0.join("iconfile");
+    let upper_svg = dir.path().join("ICON.SVG");
+    let chain_1 = dir.path().join("chain1.svg");
+    let chain_2 = dir.path().join("chain2.svg");
+    let dir_link = dir.path().join("dir_link.svg");
+    let corrupt_png = dir.path().join("corrupt.png");
+    let corrupt_svg = dir.path().join("corrupt.svg");
+    let bad_ext = dir.path().join("icon.pdf");
+    let no_ext = dir.path().join("iconfile");
 
     let _ = std::fs::write(&upper_svg, svg_body);
     let _ = symlink(&upper_svg, &chain_1);
     let _ = symlink(&chain_1, &chain_2);
-    let _ = symlink(&dir.0, &dir_link);
+    let _ = symlink(dir.path(), &dir_link);
     let _ = std::fs::write(&corrupt_png, b"not-a-valid-png");
     let _ = std::fs::write(&corrupt_svg, b"<svg><unclosed");
     let _ = std::fs::write(&bad_ext, svg_body);

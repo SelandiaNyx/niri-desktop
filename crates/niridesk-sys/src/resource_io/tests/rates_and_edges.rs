@@ -25,7 +25,7 @@ fn hardens_fd_bidi_sanitization_socket_hex_and_row_caps() {
 
     // Bidi-spoofed interface name must not alias onto a real sysfs interface directory.
     let tmp = TempRoot::new("bidi-iface");
-    let sys_net = tmp.0.join("sys_net");
+    let sys_net = tmp.path().join("sys_net");
     let lo_dir = sys_net.join("lo");
     fs::create_dir_all(&lo_dir).unwrap();
     fs::write(lo_dir.join("type"), "772\n").unwrap();
@@ -35,7 +35,7 @@ fn hardens_fd_bidi_sanitization_socket_hex_and_row_caps() {
     );
 
     // FD targets, `notable_files`, and `device_paths` strip canonical 17-char Bidi + controls.
-    let pid_dir = tmp.0.join("777");
+    let pid_dir = tmp.path().join("777");
     let fd_dir = pid_dir.join("fd");
     fs::create_dir_all(&fd_dir).unwrap();
     symlink(
@@ -45,7 +45,7 @@ fn hardens_fd_bidi_sanitization_socket_hex_and_row_caps() {
     .unwrap();
     symlink("/dev/hidraw0\u{202E}\x07", fd_dir.join("1")).unwrap();
 
-    let res = inspect_process_resources_in(777, &tmp.0);
+    let res = inspect_process_resources_in(777, tmp.path());
     match res.fds {
         ProcessFdAccess::Available(b) => {
             assert_eq!(b.notable_files, vec!["/tmp/doc.txt"]);
@@ -237,7 +237,7 @@ fn decodes_all_socket_states_protocols_dedup_and_table_loading() {
 
     // Load combined `/proc/net/{tcp,tcp6,udp,udp6}` table with `tcp6` and `udp6` absent.
     let tmp = TempRoot::new("net-table");
-    let net_dir = tmp.0.join("net");
+    let net_dir = tmp.path().join("net");
     fs::create_dir_all(&net_dir).unwrap();
     fs::write(
         net_dir.join("tcp"),
@@ -249,7 +249,7 @@ fn decodes_all_socket_states_protocols_dedup_and_table_loading() {
         "0: 00000000:0035 00000000:0000 07 0:0 0:0 0 1000 0 202\n",
     )
     .unwrap();
-    let table = load_proc_net_socket_table_in(&tmp.0);
+    let table = load_proc_net_socket_table_in(tmp.path());
     assert_eq!(table.len(), 2);
     assert_eq!(table.get(&201).map(|e| e.state), Some(SocketState::Listen));
     assert_eq!(table.get(&202).map(|e| e.state), Some(SocketState::Bound));
@@ -287,7 +287,7 @@ fn categorizes_fd_targets_edge_cases_and_bidi_order() {
 #[test]
 fn inspect_process_fd_cap_exact_256_257_sorting_dedup_and_sanitization() {
     let tmp = TempRoot::new("fd-bounds");
-    let proc_root = &tmp.0;
+    let proc_root = tmp.path();
 
     // Negative PIDs degrade cleanly to NotFound.
     for bad_pid in [-1, i32::MIN] {
@@ -373,11 +373,11 @@ fn inspect_process_fd_cap_exact_256_257_sorting_dedup_and_sanitization() {
 #[test]
 fn sampler_handles_backward_clock_missing_files_and_post_reset_recovery() {
     let tmp = TempRoot::new("sampler-edge");
-    let proc_net_dev = tmp.0.join("proc_net_dev");
-    let proc_diskstats = tmp.0.join("proc_diskstats");
-    let sys_net = tmp.0.join("sys_net");
-    let sys_block = tmp.0.join("sys_block");
-    let sys_nvme = tmp.0.join("sys_nvme");
+    let proc_net_dev = tmp.path().join("proc_net_dev");
+    let proc_diskstats = tmp.path().join("proc_diskstats");
+    let sys_net = tmp.path().join("sys_net");
+    let sys_block = tmp.path().join("sys_block");
+    let sys_nvme = tmp.path().join("sys_nvme");
     fs::create_dir_all(&sys_net).unwrap();
     fs::create_dir_all(&sys_block).unwrap();
     fs::create_dir_all(&sys_nvme).unwrap();
@@ -389,8 +389,8 @@ fn sampler_handles_backward_clock_missing_files_and_post_reset_recovery() {
 
     // Missing /proc files produce an empty snapshot without panicking.
     let mut missing = ResourceIoSampler::with_paths(
-        tmp.0.join("missing_net"),
-        tmp.0.join("missing_disk"),
+        tmp.path().join("missing_net"),
+        tmp.path().join("missing_disk"),
         sys_net.clone(),
         sys_block.clone(),
         sys_nvme.clone(),

@@ -13,11 +13,15 @@
 
 use std::collections::BTreeMap;
 use std::env;
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use super::exec::{ProbeEnv, find_in_path, has_sanitized_bin, run_bounded_cmd_with_env};
 use crate::doctor::redact::{RedactionContext, redact_text};
 use crate::doctor::types::{DoctorEnvAudit, DoctorUnitStatus, NiriValidateResult};
+
+#[cfg(test)]
+mod tests;
 
 const MAX_JOURNAL_BYTES: usize = 64 * 1024;
 
@@ -63,13 +67,17 @@ const KEY_BINARIES: &[&str] = &[
 ];
 
 pub(super) fn resolve_niri_config_path() -> Option<PathBuf> {
-    // Per XDG Base Directory Spec, relative paths must be ignored rather than passed to tools.
-    env::var_os("XDG_CONFIG_HOME")
+    config_path(env::var_os("XDG_CONFIG_HOME"), env::var_os("HOME"))
+}
+
+// Resolve inputs independently of the process environment. In particular,
+// a relative root must never reach an external validator or the current cwd.
+fn config_path(xdg: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
+    xdg
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| {
-            env::var_os("HOME")
-                .map(PathBuf::from)
+            home.map(PathBuf::from)
                 .filter(|p| p.is_absolute())
                 .map(|h| h.join(".config"))
         })
@@ -77,8 +85,15 @@ pub(super) fn resolve_niri_config_path() -> Option<PathBuf> {
 }
 
 pub(super) async fn probe_niri_validate(ctx: &RedactionContext) -> (NiriValidateResult, usize) {
+    validate_at(resolve_niri_config_path(), ctx).await
+}
+
+async fn validate_at(
+    resolved: Option<PathBuf>,
+    ctx: &RedactionContext,
+) -> (NiriValidateResult, usize) {
     let mut redactions = 0_usize;
-    let Some(cfg) = resolve_niri_config_path() else {
+    let Some(cfg) = resolved else {
         return (
             NiriValidateResult {
                 status: "config_missing".into(),

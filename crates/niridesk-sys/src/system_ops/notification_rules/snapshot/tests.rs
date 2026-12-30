@@ -4,30 +4,15 @@
 use super::*;
 use crate::system_ops::notification_rules::{build_silence_app_rule, silence_app_in_store};
 use std::fs;
-use std::os::unix::fs::DirBuilderExt;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-struct Fixture(PathBuf);
+struct Fixture(crate::fs_safe::transaction::PrivateStage);
 
 impl Fixture {
     fn new() -> Self {
-        static ID: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "nd-rules-{}-{}",
-            std::process::id(),
-            ID.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-        Self(dir)
+        Self(crate::fs_safe::transaction::PrivateStage::in_runtime("rules").unwrap())
     }
     fn path(&self) -> PathBuf {
-        self.0.join("rules.json")
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        self.0.path().join("rules.json")
     }
 }
 
@@ -48,7 +33,7 @@ fn duplicated_extension_fields_never_collapse_on_a_structured_edit() {
 #[test]
 fn independent_wal_connections_and_reopened_sessions_observe_one_revision() {
     let dir = Fixture::new();
-    let path = dir.0.join("rules.db");
+    let path = dir.0.path().join("rules.db");
     let legacy = dir.path();
     let mut studio = StateStore::open_wal(&path).unwrap();
     let mut shell = StateStore::open_wal(&path).unwrap();
@@ -62,7 +47,7 @@ fn independent_wal_connections_and_reopened_sessions_observe_one_revision() {
     assert_eq!(latest.rules().len(), 1);
     assert_eq!(latest.undo_rules(), Some([].as_slice()));
     drop((studio, shell));
-    let mut other = StateStore::open_wal(dir.0.join("other.db")).unwrap();
+    let mut other = StateStore::open_wal(dir.0.path().join("other.db")).unwrap();
     assert!(
         matches!(old.save(&mut other, &[]),Err(SystemOpsError::Io(e)) if e.kind() == ErrorKind::AlreadyExists)
     );

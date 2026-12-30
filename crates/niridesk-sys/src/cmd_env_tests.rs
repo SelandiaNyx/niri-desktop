@@ -13,11 +13,10 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command as StdCommand;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::process::Command as TokioCommand;
 
-use crate::fs_safe::private_runtime_or_temp_dir;
+use crate::fs_safe::transaction::PrivateStage;
 
 use super::{
     SAFE_SYSTEM_PATH, SessionEnvScope, apply_sanitized_env_std, apply_sanitized_env_tokio,
@@ -76,9 +75,8 @@ fn resolve_rejects_unsafe_binary_names() {
 
 #[test]
 fn resolve_searches_absolute_path_then_fallback_and_checks_exec_bit() {
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-    let root = private_runtime_or_temp_dir(&format!("cmd-env-test-{}-{nanos}", std::process::id()))
-        .unwrap();
+    let fixture = PrivateStage::in_runtime("cmd-env").unwrap();
+    let root = fixture.path();
     let primary = root.join("primary");
     let fallback = root.join("fallback");
     fs::create_dir_all(&primary).unwrap();
@@ -123,8 +121,6 @@ fn resolve_searches_absolute_path_then_fallback_and_checks_exec_bit() {
 
     let sh_path = resolve_abs_bin_in_path("sh").expect("sh must resolve via PATH or fallback");
     assert!(sh_path.is_absolute());
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]

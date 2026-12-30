@@ -3,8 +3,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::library_scan::scan_dir_recursive;
 use super::*;
@@ -23,29 +21,7 @@ const ALL_18_UNICODE_WS: [char; 18] = [
     '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
 ];
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-        let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "niridesk-wp-scan-{tag}-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).unwrap();
-        Self { path }
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
+use crate::fs_safe::transaction::PrivateStage;
 
 fn c0_c1_controls() -> impl Iterator<Item = char> {
     ('\u{0000}'..='\u{001F}')
@@ -55,8 +31,8 @@ fn c0_c1_controls() -> impl Iterator<Item = char> {
 
 #[test]
 fn parses_steam_vdf_workshop_431960_project_and_preserves_extra_wallpaper_json_fields() {
-    let tmp = TempDir::new("vdf-workshop");
-    let workshop_item_dir = tmp.path.join("steamapps/workshop/content/431960/3031680243");
+    let tmp = PrivateStage::in_runtime("vdf-workshop").unwrap();
+    let workshop_item_dir = tmp.path().join("steamapps/workshop/content/431960/3031680243");
     fs::create_dir_all(&workshop_item_dir).unwrap();
 
     // Create a valid 3840x2160 PNG header as `preview.png` + `scene.pkg`
@@ -73,7 +49,7 @@ fn parses_steam_vdf_workshop_431960_project_and_preserves_extra_wallpaper_json_f
     fs::write(workshop_item_dir.join("project.json"), project_json).unwrap();
 
     // Verify `application` type is rejected safely
-    let app_dir = tmp.path.join("steamapps/workshop/content/431960/9999999");
+    let app_dir = tmp.path().join("steamapps/workshop/content/431960/9999999");
     fs::create_dir_all(&app_dir).unwrap();
     fs::write(
         app_dir.join("project.json"),
@@ -113,7 +89,7 @@ fn parses_steam_vdf_workshop_431960_project_and_preserves_extra_wallpaper_json_f
             }
         }
     });
-    let state_file_path = tmp.path.join("wallpaper.json");
+    let state_file_path = tmp.path().join("wallpaper.json");
     fs::write(&state_file_path, serde_json::to_vec(&raw_state).unwrap()).unwrap();
 
     let loaded = WallpaperStateFile::load_from(&state_file_path).unwrap();
@@ -121,7 +97,7 @@ fn parses_steam_vdf_workshop_431960_project_and_preserves_extra_wallpaper_json_f
 
     let snap = scan_wallpaper_roots_isolated(
         &loaded,
-        &[tmp.path.join("steamapps/workshop/content/431960")],
+        &[tmp.path().join("steamapps/workshop/content/431960")],
     );
     assert_eq!(snap.items.len(), 1, "Scene parsed and Application skipped");
     let item = &snap.items[0];
@@ -145,9 +121,9 @@ fn parses_steam_vdf_workshop_431960_project_and_preserves_extra_wallpaper_json_f
 fn hardcoded_local_dir_and_sha256_import_dedup_work() {
     assert!(default_local_wallpapers_dir().ends_with("Pictures/Wallpapers"));
 
-    let tmp = TempDir::new("dedup");
-    let dest = tmp.path.join("Wallpapers");
-    let src_dir = tmp.path.join("Incoming");
+    let tmp = PrivateStage::in_runtime("dedup").unwrap();
+    let dest = tmp.path().join("Wallpapers");
+    let src_dir = tmp.path().join("Incoming");
     fs::create_dir_all(&dest).unwrap();
     fs::create_dir_all(&src_dir).unwrap();
 
@@ -191,8 +167,8 @@ fn loads_live_user_wallpaper_json_and_steam_workshop_431960_readonly() {
 
 #[test]
 fn streaming_sha256_fingerprint_matches_in_memory_and_dry_run_duplicates_are_safe() {
-    let tmp = TempDir::new("stream-sha256");
-    let tmp_hash_file = tmp.path.join("stream.bin");
+    let tmp = PrivateStage::in_runtime("stream-sha256").unwrap();
+    let tmp_hash_file = tmp.path().join("stream.bin");
     let payload = vec![0x5A_u8; 200 * 1024 + 137];
     fs::write(&tmp_hash_file, &payload).unwrap();
     let (len, digest, exact) = file_content_fingerprint_sha256(&tmp_hash_file).unwrap();
@@ -200,7 +176,7 @@ fn streaming_sha256_fingerprint_matches_in_memory_and_dry_run_duplicates_are_saf
     assert_eq!(len, payload.len() as u64);
     assert_eq!(digest, sha256_hex(&payload));
 
-    let wp_dir = tmp.path.join("local");
+    let wp_dir = tmp.path().join("local");
     fs::create_dir_all(&wp_dir).unwrap();
     let orig = wp_dir.join("01-niridesk.png");
     let dup = wp_dir.join("02-nd-copy.png");
@@ -208,7 +184,7 @@ fn streaming_sha256_fingerprint_matches_in_memory_and_dry_run_duplicates_are_saf
     fs::write(&orig, dup_bytes).unwrap();
     fs::write(&dup, dup_bytes).unwrap();
 
-    let corrupt_path = tmp.path.join("wallpaper.json");
+    let corrupt_path = tmp.path().join("wallpaper.json");
     fs::write(&corrupt_path, b"{\"active_wallpaper\": ").unwrap();
     assert!(WallpaperStateFile::load_from(&corrupt_path).is_err());
 
@@ -269,8 +245,8 @@ fn fuzz_parse_vdf_library_paths_never_panics() {
 fn oversized_project_json_and_symlink_cycles_are_safely_rejected() {
     use std::os::unix::fs::symlink;
 
-    let unique_dir = TempDir::new("symlinks");
-    let unique = &unique_dir.path;
+    let unique_dir = PrivateStage::in_runtime("symlinks").unwrap();
+    let unique = unique_dir.path();
 
     let big_dir = unique.join("big_proj");
     fs::create_dir_all(&big_dir).unwrap();
@@ -318,8 +294,8 @@ fn vdf_caps_and_import_bidi_and_symlink_fingerprint_guards_work() {
     assert_eq!(parsed.len(), 64);
     assert!(parsed.iter().all(|p| !p.contains('\x07') && p.len() <= 4096));
 
-    let unique_dir = TempDir::new("sec");
-    let unique = &unique_dir.path;
+    let unique_dir = PrivateStage::in_runtime("sec").unwrap();
+    let unique = unique_dir.path();
     let dest = unique.join("dest");
     let src_dir = unique.join("src");
     fs::create_dir_all(&dest).unwrap();
@@ -393,11 +369,11 @@ fn vdf_edge_cases_escapes_boundaries_and_c0_c1_bidi_audit() {
 fn discover_steam_libraries_deduplicates_canonical_paths_and_handles_missing_home() {
     use std::os::unix::fs::symlink;
 
-    let tmp = TempDir::new("discover-steam");
-    let fake_home = tmp.path.join("home");
+    let tmp = PrivateStage::in_runtime("discover-steam").unwrap();
+    let fake_home = tmp.path().join("home");
     let primary = fake_home.join(".local/share/Steam");
     let steamapps = primary.join("steamapps");
-    let secondary = tmp.path.join("ext-steam");
+    let secondary = tmp.path().join("ext-steam");
     fs::create_dir_all(&steamapps).unwrap();
     fs::create_dir_all(&secondary).unwrap();
 
@@ -409,7 +385,7 @@ fn discover_steam_libraries_deduplicates_canonical_paths_and_handles_missing_hom
         "\"libraryfolders\"\n{{\n\t\"0\"\n\t{{\n\t\t\"path\" \"{}\"\n\t}}\n\t\"1\"\n\t{{\n\t\t\"path\" \"{}\"\n\t}}\n\t\"2\"\n\t{{\n\t\t\"path\" \"{}\"\n\t}}\n}}\n",
         primary.display(),
         secondary.display(),
-        tmp.path.join("nonexistent-lib").display(),
+        tmp.path().join("nonexistent-lib").display(),
     );
     fs::write(steamapps.join("libraryfolders.vdf"), vdf).unwrap();
 
@@ -421,14 +397,14 @@ fn discover_steam_libraries_deduplicates_canonical_paths_and_handles_missing_hom
             fs::canonicalize(&secondary).unwrap(),
         ]
     );
-    assert!(discover_steam_libraries(Some(&tmp.path.join("no-such-home"))).is_empty());
+    assert!(discover_steam_libraries(Some(&tmp.path().join("no-such-home"))).is_empty());
 }
 
 #[test]
 fn import_handles_errors_collisions_dot_fallback_and_bidi_control_stripping() {
-    let tmp = TempDir::new("import-edges");
-    let dest = tmp.path.join("dest");
-    let src = tmp.path.join("src");
+    let tmp = PrivateStage::in_runtime("import-edges").unwrap();
+    let dest = tmp.path().join("dest");
+    let src = tmp.path().join("src");
     fs::create_dir_all(&dest).unwrap();
     fs::create_dir_all(&src).unwrap();
 
@@ -453,7 +429,7 @@ fn import_handles_errors_collisions_dot_fallback_and_bidi_control_stripping() {
     fs::write(&c1, b"PAYLOAD_ONE").unwrap();
     let (p1, ok1) = import_file_to_wallpapers_dir(&c1, &dest).unwrap();
     assert!(ok1 && p1.file_name().unwrap() == "dup.png");
-    let c2 = tmp.path.join("dup.png");
+    let c2 = tmp.path().join("dup.png");
     fs::write(&c2, b"PAYLOAD_TWO").unwrap();
     let (p2, ok2) = import_file_to_wallpapers_dir(&c2, &dest).unwrap();
     assert!(ok2 && p2.file_name().unwrap() == "dup-2.png");
@@ -476,43 +452,43 @@ fn import_handles_errors_collisions_dot_fallback_and_bidi_control_stripping() {
 
 #[test]
 fn fingerprint_covers_empty_64kib_large_sparse_and_rejects_directories() {
-    let tmp = TempDir::new("fp-bounds");
+    let tmp = PrivateStage::in_runtime("fp-bounds").unwrap();
 
-    let empty = tmp.path.join("empty.bin");
+    let empty = tmp.path().join("empty.bin");
     fs::write(&empty, b"").unwrap();
     let (len, digest, exact) = file_content_fingerprint_sha256(&empty).unwrap();
     assert!(exact && len == 0 && digest == sha256_hex(b""));
 
-    let chunk_64k = tmp.path.join("64k.bin");
+    let chunk_64k = tmp.path().join("64k.bin");
     let buf = vec![0xA5_u8; 64 * 1024];
     fs::write(&chunk_64k, &buf).unwrap();
     let (len, digest, exact) = file_content_fingerprint_sha256(&chunk_64k).unwrap();
     assert!(exact && len == 65_536 && digest == sha256_hex(&buf));
 
     // Sparse file strictly above `FULL_SHA256_MAX_BYTES` (64 MiB) triggers `large:` sampling path.
-    let sparse = tmp.path.join("big.mp4");
+    let sparse = tmp.path().join("big.mp4");
     let f = fs::File::create(&sparse).unwrap();
     f.set_len(64 * 1024 * 1024 + 1).unwrap();
     drop(f);
     let (len, fp, exact) = file_content_fingerprint_sha256(&sparse).unwrap();
     assert!(!exact && len == 64 * 1024 * 1024 + 1 && fp.starts_with("large:"));
 
-    assert!(file_content_fingerprint_sha256(&tmp.path).is_err());
-    assert!(find_local_wallpaper_duplicates(&tmp.path.join("missing")).unwrap().is_empty());
-    assert_eq!(deduplicate_local_wallpapers_dir(&tmp.path.join("missing")).unwrap(), 0);
+    assert!(file_content_fingerprint_sha256(tmp.path()).is_err());
+    assert!(find_local_wallpaper_duplicates(&tmp.path().join("missing")).unwrap().is_empty());
+    assert_eq!(deduplicate_local_wallpapers_dir(&tmp.path().join("missing")).unwrap(), 0);
 }
 
 #[test]
 fn workshop_parser_rejects_malformed_json_escapes_and_handles_types_and_standalone_media() {
     use std::os::unix::fs::symlink;
 
-    let tmp = TempDir::new("workshop-edges");
+    let tmp = PrivateStage::in_runtime("workshop-edges").unwrap();
     let state = WallpaperStateFile::default();
-    let outside = tmp.path.join("outside.png");
+    let outside = tmp.path().join("outside.png");
     fs::write(&outside, b"OUTSIDE").unwrap();
 
     // Non-object JSON & malformed JSON return None.
-    let bad_dir = tmp.path.join("bad_proj");
+    let bad_dir = tmp.path().join("bad_proj");
     fs::create_dir_all(&bad_dir).unwrap();
     let bad_json = bad_dir.join("project.json");
     for raw in ["[]", "\"str\"", "123", "{bad"] {
@@ -525,7 +501,7 @@ fn workshop_parser_rejects_malformed_json_escapes_and_handles_types_and_standalo
     assert!(parse_workshop_project_dir(&bad_dir, &bad_json, &state).is_none());
 
     // Traversal `file`/`preview` falls back safely; comma-separated tags + integer workshopid work.
-    let wp_dir = tmp.path.join("123456");
+    let wp_dir = tmp.path().join("123456");
     fs::create_dir_all(&wp_dir).unwrap();
     let wp_json = wp_dir.join("project.json");
     let mut tags_vec: Vec<String> = (0..80).map(|i| format!("tag{i}")).collect();
@@ -551,20 +527,20 @@ fn workshop_parser_rejects_malformed_json_escapes_and_handles_types_and_standalo
     assert_ne!(item.media_path, outside);
 
     // Standalone media descriptor: rejects symlink/unsupported, sanitizes `_`/`-` & Bidi.
-    let img = tmp.path.join("my_cool-\u{202E}art.png");
+    let img = tmp.path().join("my_cool-\u{202E}art.png");
     fs::write(&img, b"PNG_BYTES").unwrap();
     let desc = describe_standalone_media_file(&img, &state).unwrap();
     assert_eq!(desc.title, "my cool art");
     assert_eq!(desc.effective_preview_image(), Some(img.as_path()));
-    let sym = tmp.path.join("sym.png");
+    let sym = tmp.path().join("sym.png");
     symlink(&img, &sym).unwrap();
     assert!(describe_standalone_media_file(&sym, &state).is_none());
-    let txt = tmp.path.join("note.txt");
+    let txt = tmp.path().join("note.txt");
     fs::write(&txt, b"hi").unwrap();
     assert!(describe_standalone_media_file(&txt, &state).is_none());
 
     // Dedup skips dotfiles, symlinks, and directories containing `project.json`.
-    let dedup_dir = tmp.path.join("dedup_skip");
+    let dedup_dir = tmp.path().join("dedup_skip");
     let proj_sub = dedup_dir.join("ws_item");
     fs::create_dir_all(&proj_sub).unwrap();
     fs::write(dedup_dir.join("a.png"), b"SAME").unwrap();

@@ -7,31 +7,17 @@ use crate::net_advanced::{
 };
 use std::os::unix::fs::{PermissionsExt, symlink};
 
-struct Fixture(PathBuf);
+struct Fixture(crate::fs_safe::transaction::PrivateStage);
 impl Fixture {
     fn new() -> Self {
-        let base = crate::fs_safe::private_runtime_or_temp_dir("env-profile-test").unwrap();
-        let path = base.join(format!(
-            "{}-{}-x ' & % $ \\",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
-        Self(path)
+        let stage = crate::fs_safe::transaction::PrivateStage::in_runtime("env-test x ' & % $ \\").unwrap();
+        Self(stage)
     }
     fn file(&self, kind: Kind) -> PathBuf {
-        self.0.join("environment.d").join(kind.leaf())
+        self.0.path().join("environment.d").join(kind.leaf())
     }
     fn open(&self, kind: Kind) -> Snapshot {
         Snapshot::at(kind, &self.file(kind)).unwrap()
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -158,7 +144,7 @@ fn colliding_proxy_aliases_multiline_and_unreadable_records_fail_closed() {
     fs::write(&p, [0xff]).unwrap();
     assert!(apply_system_proxy_config_at(&p, &proxy()).is_err());
     fs::write(&p, "# old\n").unwrap();
-    symlink(&f.0, p.parent().unwrap().join(".niridesk-history")).unwrap();
+    symlink(f.0.path(), p.parent().unwrap().join(".niridesk-history")).unwrap();
     assert!(apply_system_proxy_config_at(&p, &proxy()).is_err());
     assert_eq!(fs::read_to_string(&p).unwrap(), "# old\n");
 }
@@ -174,7 +160,7 @@ fn changed_directory_unsafe_links_and_record_replacement_are_rejected() {
     let history = saved.history.join(saved.record_name(saved.parent.unwrap()));
     fs::write(&history, "{}").unwrap();
     assert!(saved.undo().is_err());
-    let other = f.0.join("alias");
+    let other = f.0.path().join("alias");
     fs::hard_link(&p, &other).unwrap();
     assert!(Snapshot::at(Kind::Variables, &p).is_err());
     fs::remove_file(&other).unwrap();

@@ -16,8 +16,6 @@ use std::os::fd::FromRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::RgbError;
 use crate::sanitize::BIDI_ALL_17;
@@ -36,8 +34,6 @@ use super::{
 type PipePair = (File, File);
 type IoctlPair = (libc::Ioctl, u32);
 
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
 /// Canonical Unicode `White_Space` scalars (25 total: 5 ASCII C0, ASCII space, C1 NEL, 18 others).
 const UNICODE_WHITESPACE_ALL: [char; 25] = [
     '\u{0009}', '\u{000A}', '\u{000B}', '\u{000C}', '\u{000D}', '\u{0020}', '\u{0085}', '\u{00A0}',
@@ -46,36 +42,7 @@ const UNICODE_WHITESPACE_ALL: [char; 25] = [
     '\u{3000}',
 ];
 
-/// RAII temporary directory removed automatically on drop (including test panics).
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "niridesk-rgb-hidraw-{prefix}-{}-{stamp}-{seq}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
+use niridesk_fs::transaction::PrivateStage;
 
 fn make_pipe_pair() -> PipePair {
     let mut fds = [0 as libc::c_int; 2];
@@ -410,7 +377,7 @@ fn hidraw_feature_and_info_ioctls_guard_lengths_and_fail_cleanly_on_pipe() {
 
 #[test]
 fn open_guards_reject_missing_regular_dir_symlink_and_fifo_without_blocking() {
-    let dir = TempDir::new("open-guards");
+    let dir = PrivateStage::in_runtime("open-guards").unwrap();
 
     // Non-existent path -> DeviceNotFound.
     let missing = dir.path().join("does-not-exist");

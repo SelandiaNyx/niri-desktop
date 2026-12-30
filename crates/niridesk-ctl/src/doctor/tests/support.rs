@@ -14,7 +14,8 @@ use tar::Archive;
 
 #[test]
 fn no_free_text_or_pid_in_any_export_even_for_library_reports() {
-    let dir = temp_dir("free-text");
+    let fixture = temp_dir("free-text");
+    let dir = fixture.path();
     let path = dir.join("报告 'a' & 1 % $ \\.tar.gz");
     let mut report = sample_report();
     let marker = "FixturePrivateTitle";
@@ -87,12 +88,12 @@ fn no_free_text_or_pid_in_any_export_even_for_library_reports() {
             let _: serde_json::Value = serde_json::from_str(&body).unwrap();
         }
     }
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn refuse_existing_files_racing_names_and_symlinked_parents() {
-    let dir = temp_dir("new-name");
+    let fixture = temp_dir("new-name");
+    let dir = fixture.path();
     let folder = dir.join("reports");
     fs::create_dir(&folder).unwrap();
     fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
@@ -124,12 +125,12 @@ fn refuse_existing_files_racing_names_and_symlinked_parents() {
         Target::select(&folder.join("shared.tgz"), None),
         Err(Issue::Folder)
     ));
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn bind_parent_identity_before_probes_and_reject_replacement() {
-    let dir = temp_dir("folder-change");
+    let fixture = temp_dir("folder-change");
+    let dir = fixture.path();
     let selected = dir.join("selected");
     fs::create_dir(&selected).unwrap();
     let info = fs::metadata(&selected).unwrap();
@@ -145,7 +146,6 @@ fn bind_parent_identity_before_probes_and_reject_replacement() {
     ));
     assert!(!path.exists());
     assert!(!dir.join("moved/new.tgz").exists());
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

@@ -46,16 +46,11 @@ async fn volume_and_brightness_cli_parsing_and_set_execution_are_consistent() {
     }
 
     // 3. Daemon Error in `volume set` fails closed cleanly
-    let unique = std::env::temp_dir().join(format!(
-        "niridesk-ctl-set-err-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&unique);
-    std::fs::create_dir_all(&unique).unwrap();
+    let unique = niridesk_fs::sockets::SocketWorkspace::for_listener().unwrap();
     let bad_sock = unique.join("bad-daemon.sock");
     let (ev_tx, _) = tokio::sync::broadcast::channel::<niridesk_ipc::DaemonEvent>(4);
     let listener = niridesk_ipc::bind_unix_listener(&bad_sock).await.unwrap();
-    let bad_srv = niridesk_ipc::spawn_ipc_server(listener, ev_tx, |_req| async {
+    let bad_srv = niridesk_ipc::spawn_ipc_server_with_shutdown(listener, Some(&bad_sock), ev_tx, |_req| async {
         niridesk_ipc::DaemonResponse::Error {
             code: niridesk_ipc::ErrorCode::SubsystemUnavailable,
             message: "audio unavailable".into(),
@@ -68,32 +63,26 @@ async fn volume_and_brightness_cli_parsing_and_set_execution_are_consistent() {
         .expect_err("daemon Error response must fail closed");
     assert!(matches!(err, CtlError::Daemon { .. }));
 
-    bad_srv.abort();
-    let _ = std::fs::remove_dir_all(&unique);
+    bad_srv.shutdown().await;
 }
 
 #[tokio::test]
 async fn offline_socket_diagnostics_and_json_status_errors_propagate_cleanly() {
-    let missing_sock = std::path::PathBuf::from("/tmp/niridesk-nonexistent-ctl-test.sock");
+    let unique = niridesk_fs::sockets::SocketWorkspace::for_listener().unwrap();
+    let missing_sock = unique.join("missing.sock");
     let mut offline_inv = parse_cli(["--json", "ping"]).unwrap();
     offline_inv.socket_path = Some(missing_sock.clone());
     let err = execute_invocation(offline_inv)
         .await
         .expect_err("offline socket must return Ipc error");
     let err_msg = err.to_string();
-    assert!(err_msg.contains("niridesk-nonexistent-ctl-test.sock"));
+    assert!(err_msg.contains("missing.sock"));
 
     // JSON perf-status / record-status consistently propagate DaemonResponse::Error
-    let unique = std::env::temp_dir().join(format!(
-        "niridesk-ctl-json-status-err-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&unique);
-    std::fs::create_dir_all(&unique).unwrap();
     let sock = unique.join("daemon.sock");
     let (ev_tx, _) = tokio::sync::broadcast::channel::<niridesk_ipc::DaemonEvent>(4);
     let listener = niridesk_ipc::bind_unix_listener(&sock).await.unwrap();
-    let srv = niridesk_ipc::spawn_ipc_server(listener, ev_tx, |_req| async {
+    let srv = niridesk_ipc::spawn_ipc_server_with_shutdown(listener, Some(&sock), ev_tx, |_req| async {
         niridesk_ipc::DaemonResponse::Error {
             code: niridesk_ipc::ErrorCode::SubsystemUnavailable,
             message: "status unavailable".into(),
@@ -115,8 +104,7 @@ async fn offline_socket_diagnostics_and_json_status_errors_propagate_cleanly() {
         ));
     }
 
-    srv.abort();
-    let _ = std::fs::remove_dir_all(&unique);
+    srv.shutdown().await;
 }
 
 #[tokio::test]

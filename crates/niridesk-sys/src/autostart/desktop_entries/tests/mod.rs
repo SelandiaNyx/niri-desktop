@@ -1,13 +1,9 @@
 //! Focused unit tests for `autostart::desktop_entries`, split by domain
 //! (`parsing_and_paths` and `toggles_and_security`).
 
-use std::env;
-use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::apps_and_store::DesktopAppEntry;
-use crate::system_ops::current_unix_ms;
 
 mod parsing_and_paths;
 mod toggles_and_security;
@@ -22,25 +18,17 @@ const ALL_17_BIDI_CHARS: [char; 17] = [
 
 struct TempDir {
     root: PathBuf,
+    // Test scanners take &[PathBuf]. Keep the owning stage alongside the path.
+    _stage: crate::fs_safe::transaction::PrivateStage,
 }
 
 impl TempDir {
     fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(1);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = env::temp_dir().join(format!(
-            "niridesk-desktop-entries-test-{label}-{}-{}-{seq}",
-            std::process::id(),
-            current_unix_ms()
-        ));
-        fs::create_dir_all(&root).unwrap();
-        Self { root }
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
+        let stage = crate::fs_safe::transaction::PrivateStage::in_runtime(label).unwrap();
+        Self {
+            root: stage.path().to_owned(),
+            _stage: stage,
+        }
     }
 }
 

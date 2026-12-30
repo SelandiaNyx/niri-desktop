@@ -370,41 +370,25 @@ fn read_self_open_fds() -> u32 {
 mod tests {
     use super::{MAX_PROC_STATUS_BYTES, parse_vm_rss_kib, read_proc_file_bounded};
     use std::fs;
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    struct TempFile(PathBuf);
-    impl Drop for TempFile {
-        fn drop(&mut self) {
-            let _ = fs::remove_file(&self.0);
-        }
-    }
-
-    fn temp_path(tag: &str) -> TempFile {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        TempFile(std::env::temp_dir().join(format!(
-            "nd-mock-state-{}-{tag}-{id}",
-            std::process::id()
-        )))
-    }
+    use std::path::Path;
 
     #[test]
     fn read_proc_file_bounded_enforces_limit_utf8_and_reads_proc_self_status() {
-        let ok = temp_path("exact");
-        assert!(fs::write(&ok.0, b"abcd").is_ok());
-        assert_eq!(read_proc_file_bounded(&ok.0, 4).as_deref(), Some("abcd"));
+        let fixture = niridesk_fs::transaction::PrivateStage::in_runtime("mock-status").unwrap();
+        let ok = fixture.path().join("exact");
+        assert!(fs::write(&ok, b"abcd").is_ok());
+        assert_eq!(read_proc_file_bounded(&ok, 4).as_deref(), Some("abcd"));
 
-        let over = temp_path("over");
-        assert!(fs::write(&over.0, b"abcde").is_ok());
-        assert_eq!(read_proc_file_bounded(&over.0, 4), None);
+        let over = fixture.path().join("over");
+        assert!(fs::write(&over, b"abcde").is_ok());
+        assert_eq!(read_proc_file_bounded(&over, 4), None);
 
-        let bad_utf8 = temp_path("utf8");
-        assert!(fs::write(&bad_utf8.0, [0xff, 0xfe]).is_ok());
-        assert_eq!(read_proc_file_bounded(&bad_utf8.0, 16), None);
+        let bad_utf8 = fixture.path().join("utf8");
+        assert!(fs::write(&bad_utf8, [0xff, 0xfe]).is_ok());
+        assert_eq!(read_proc_file_bounded(&bad_utf8, 16), None);
 
-        let missing = temp_path("missing");
-        assert_eq!(read_proc_file_bounded(&missing.0, 16), None);
+        let missing = fixture.path().join("missing");
+        assert_eq!(read_proc_file_bounded(&missing, 16), None);
 
         let status = Path::new("/proc/self/status");
         if status.exists() {

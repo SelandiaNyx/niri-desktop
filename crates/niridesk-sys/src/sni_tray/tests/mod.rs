@@ -3,24 +3,15 @@
 mod menu_and_icons;
 mod watcher_and_items;
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
-pub(super) struct TempProcRoot(pub(super) std::path::PathBuf);
+pub(super) struct TempProcRoot(crate::fs_safe::transaction::PrivateStage);
 
 impl TempProcRoot {
     pub(super) fn new(tag: &str) -> Self {
-        let unique = format!(
-            "niridesk_sni_proc_{}_{}_{}",
-            tag,
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        );
-        let path = std::env::temp_dir().join(unique);
-        std::fs::create_dir_all(&path).unwrap();
-        Self(path)
+        Self(crate::fs_safe::transaction::PrivateStage::in_runtime(tag).unwrap())
+    }
+
+    pub(super) fn path(&self) -> &std::path::Path {
+        self.0.path()
     }
 
     pub(super) fn write_pid(
@@ -30,7 +21,7 @@ impl TempProcRoot {
         cmdline: &[&str],
         exe_target: Option<&str>,
     ) {
-        let dir = self.0.join(pid.to_string());
+        let dir = self.path().join(pid.to_string());
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("comm"), format!("{comm}\n")).unwrap();
         if !cmdline.is_empty() {
@@ -45,11 +36,5 @@ impl TempProcRoot {
             #[cfg(unix)]
             let _ = std::os::unix::fs::symlink(target, dir.join("exe"));
         }
-    }
-}
-
-impl Drop for TempProcRoot {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }

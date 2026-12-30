@@ -1,13 +1,13 @@
 //! Synthetic roots and immutable in-memory reviews only. No session
 //! activation, network request, real package utility or privileged write.
 
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 use super::{helpers::explanation, *};
 use niridesk_design::validate_single_language_copy;
 use niridesk_sys::{ConfigFilesManager, MIRROR_PAGE_SIZE, MirrorIssue};
 use std::{
     fs,
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
-    time::{SystemTime, UNIX_EPOCH},
+    os::unix::fs::PermissionsExt,
 };
 
 #[test]
@@ -62,15 +62,9 @@ fn widgets(root: &impl IsA<gtk4::Widget>) -> Vec<gtk4::Widget> {
 
 #[test]
 fn mirror_pages_and_review_are_bounded_bilingual_and_release_the_controller() {
-    let root = std::env::temp_dir().join(format!(
-        "mirror-view-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let root_guard = PrivateStage::in_runtime("mirror-view").unwrap();
+    let root = root_guard.path().to_owned();
+
     fs::create_dir(root.join("pacman.d")).unwrap();
     let config = root.join("pacman.conf");
     let list = root.join("pacman.d/mirrorlist");
@@ -100,7 +94,6 @@ fn mirror_pages_and_review_are_bounded_bilingual_and_release_the_controller() {
     fs::write(config, "[options]\nInclude = /etc/private\n").unwrap();
     let unknown = MirrorWorkspace::open_in(manager).unwrap();
     assert!(unknown.issue().is_some());
-    fs::remove_dir_all(&root).unwrap();
 
     crate::run_on_adw_test_thread(move || {
         let overlay = gtk4::Overlay::new();

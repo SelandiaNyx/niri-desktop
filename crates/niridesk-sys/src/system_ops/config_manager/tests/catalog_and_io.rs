@@ -7,8 +7,8 @@
 //! - **Explicitly does NOT own**: Backup sequencing/pruning, isolated Wave drop-in lifecycle,
 //!   or undo/rollback tests (`diff_and_rollback.rs`).
 
+use crate::fs_safe::transaction::PrivateStage;
 use super::super::*;
-use crate::system_ops::current_unix_ms;
 
 #[test]
 fn strict_toml_and_ini_validation_catches_malformed_syntax() {
@@ -20,12 +20,9 @@ fn strict_toml_and_ini_validation_catches_malformed_syntax() {
 
 #[tokio::test]
 async fn full_os_config_discovery_security_guards_validation_and_polkit_args() {
-    let tmp = env::temp_dir().join(format!(
-        "niridesk-fullos-cfg-{}-{}",
-        std::process::id(),
-        current_unix_ms()
-    ));
-    let _ = fs::remove_dir_all(&tmp);
+    let tmp_guard = PrivateStage::in_runtime("fullos-cfg").unwrap();
+    let tmp = tmp_guard.path().to_owned();
+
     let niri_dir = tmp.join("niri");
     let xdg_dir = tmp.join("home/.config");
     let home_dir = tmp.join("home");
@@ -268,17 +265,12 @@ async fn full_os_config_discovery_security_guards_validation_and_polkit_args() {
     let meta = create_config_backup_bytes(&bak_dir, "etc.pacman", b"[options]\nColor\n").unwrap();
     assert!(meta.backup_path.is_file());
     assert_eq!(mgr.list_backups("etc.pacman").len(), 1);
-
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[tokio::test]
 async fn zed_jsonc_and_isolated_catalog_validate_cleanly() {
-    let tmp = env::temp_dir().join(format!(
-        "niridesk-zed-jsonc-{}-{}",
-        std::process::id(),
-        current_unix_ms()
-    ));
+    let tmp_guard = PrivateStage::in_runtime("zed-jsonc").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     let niri_dir = tmp.join("niri");
     let xdg_dir = tmp.join("xdg");
     let bak_dir = tmp.join("backups");
@@ -340,5 +332,4 @@ async fn zed_jsonc_and_isolated_catalog_validate_cleanly() {
             .await
             .unwrap();
     }
-    let _ = fs::remove_dir_all(&tmp);
 }

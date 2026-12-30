@@ -7,19 +7,16 @@
 //! - **Explicitly does NOT own**: Full-OS catalog discovery, `is_sensitive_etc_path` matrix,
 //!   or live host self-validation (`catalog_and_io.rs`).
 
+use crate::fs_safe::transaction::PrivateStage;
 use std::os::unix::fs::PermissionsExt;
 
 use super::super::backups::prune_old_backups;
 use super::super::*;
-use crate::system_ops::current_unix_ms;
 
 #[tokio::test]
 async fn config_manager_diff_backup_and_undo_reject_read_only_targets() {
-    let tmp = env::temp_dir().join(format!(
-        "niridesk-cfgmgr-{}-{}",
-        std::process::id(),
-        current_unix_ms()
-    ));
+    let tmp_guard = PrivateStage::in_runtime("cfgmgr").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     let niri_dir = tmp.join("niri");
     let xdg_dir = tmp.join("xdg");
     let state_dir = tmp.join("state");
@@ -76,14 +73,13 @@ async fn config_manager_diff_backup_and_undo_reject_read_only_targets() {
             .unwrap()
             .contains("gaps 28")
     );
-
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[tokio::test]
 async fn same_ms_config_backups_never_collide_and_large_diff_bounds_output() {
-    let tmp = env::temp_dir().join(format!("niridesk-backup-seq-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp);
+    let tmp_guard = PrivateStage::in_runtime("backup-seq").unwrap();
+    let tmp = tmp_guard.path().to_owned();
+
     let niri_dir = tmp.join("niri");
     let xdg_dir = tmp.join("xdg");
     let bak_dir = tmp.join("backups");
@@ -133,18 +129,13 @@ async fn same_ms_config_backups_never_collide_and_large_diff_bounds_output() {
     assert!(!prune_dir.join("999.bak").exists());
     assert!(prune_dir.join("1000.bak").exists());
     assert!(prune_dir.join("1001.bak").exists());
-
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[tokio::test]
 async fn isolated_wave_dropins_discovery_parent_creation_backup_symlinks_and_validation() {
-    let tmp = env::temp_dir().join(format!(
-        "niridesk-wave-dropins-{}-{}",
-        std::process::id(),
-        current_unix_ms()
-    ));
-    let _ = fs::remove_dir_all(&tmp);
+    let tmp_guard = PrivateStage::in_runtime("wave-dropins").unwrap();
+    let tmp = tmp_guard.path().to_owned();
+
     let niri_dir = tmp.join("niri");
     let xdg_dir = tmp.join("xdg");
     let etc_dir = tmp.join("etc");
@@ -372,17 +363,12 @@ async fn isolated_wave_dropins_discovery_parent_creation_backup_symlinks_and_val
         mgr.read_config_text("etc.modprobe_blacklist_niridesk"),
         Err(SystemOpsError::PermissionDenied(_))
     ));
-
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[tokio::test]
 async fn config_manager_rejects_oversized_reads_and_symlinked_backups() {
-    let tmp = env::temp_dir().join(format!(
-        "niridesk-cfg-mgr-bounds-{}-{}",
-        std::process::id(),
-        current_unix_ms()
-    ));
+    let tmp_guard = PrivateStage::in_runtime("cfg-mgr-bounds").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     let niri_dir = tmp.join("niri");
     let xdg_cfg = tmp.join("config");
     let backups_dir = tmp.join("backups");
@@ -411,5 +397,4 @@ async fn config_manager_rejects_oversized_reads_and_symlinked_backups() {
         fs::read_to_string(&huge_path).unwrap(),
         "[window]\nopacity = 1.0\n"
     );
-    let _ = fs::remove_dir_all(&tmp);
 }

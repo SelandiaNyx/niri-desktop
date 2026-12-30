@@ -274,7 +274,7 @@ fn resolves_informative_process_name_from_proc_and_handles_generic_interpreters(
     // 1. Direct non-generic comm name
     root.write_pid(100, "fcitx5", &["/usr/bin/fcitx5"], None);
     assert_eq!(
-        resolve_process_name_from_proc_in(&root.0, 100).as_deref(),
+        resolve_process_name_from_proc_in(root.path(), 100).as_deref(),
         Some("fcitx5")
     );
 
@@ -286,7 +286,7 @@ fn resolves_informative_process_name_from_proc_and_handles_generic_interpreters(
         Some("/usr/bin/python3.13"),
     );
     assert_eq!(
-        resolve_process_name_from_proc_in(&root.0, 101).as_deref(),
+        resolve_process_name_from_proc_in(root.path(), 101).as_deref(),
         Some("blueman-applet")
     );
 
@@ -298,7 +298,7 @@ fn resolves_informative_process_name_from_proc_and_handles_generic_interpreters(
         None,
     );
     assert_eq!(
-        resolve_process_name_from_proc_in(&root.0, 102).as_deref(),
+        resolve_process_name_from_proc_in(root.path(), 102).as_deref(),
         Some("discord")
     );
 
@@ -313,7 +313,7 @@ fn resolves_informative_process_name_from_proc_and_handles_generic_interpreters(
         None,
     );
     assert_eq!(
-        resolve_process_name_from_proc_in(&root.0, 103).as_deref(),
+        resolve_process_name_from_proc_in(root.path(), 103).as_deref(),
         Some("AzurPromilia.exe")
     );
 
@@ -325,7 +325,7 @@ fn resolves_informative_process_name_from_proc_and_handles_generic_interpreters(
         Some("/usr/lib/electron34/electron"),
     );
     assert_eq!(
-        resolve_process_name_from_proc_in(&root.0, 104).as_deref(),
+        resolve_process_name_from_proc_in(root.path(), 104).as_deref(),
         Some("vesktop")
     );
 
@@ -337,7 +337,7 @@ fn resolves_informative_process_name_from_proc_and_handles_generic_interpreters(
         Some("/opt/mytray/mytray-daemon"),
     );
     assert_eq!(
-        resolve_process_name_from_proc_in(&root.0, 105).as_deref(),
+        resolve_process_name_from_proc_in(root.path(), 105).as_deref(),
         Some("mytray-daemon")
     );
 
@@ -349,7 +349,7 @@ fn resolves_informative_process_name_from_proc_and_handles_generic_interpreters(
         None,
     );
     assert_eq!(
-        resolve_process_name_from_proc_in(&root.0, 106).as_deref(),
+        resolve_process_name_from_proc_in(root.path(), 106).as_deref(),
         Some("sync-tray.jar")
     );
 
@@ -361,12 +361,12 @@ fn resolves_informative_process_name_from_proc_and_handles_generic_interpreters(
         Some("/usr/bin/telegram-desktop"),
     );
     assert_eq!(
-        resolve_process_name_from_proc_in(&root.0, 107).as_deref(),
+        resolve_process_name_from_proc_in(root.path(), 107).as_deref(),
         Some("telegram-desktop")
     );
 
     // 9. Missing PID returns None
-    assert_eq!(resolve_process_name_from_proc_in(&root.0, 9999), None);
+    assert_eq!(resolve_process_name_from_proc_in(root.path(), 9999), None);
 }
 
 #[test]

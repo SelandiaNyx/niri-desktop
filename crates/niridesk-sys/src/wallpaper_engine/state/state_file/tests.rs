@@ -2,19 +2,15 @@
 //! favorites/playlist/root deduplication, per-wallpaper & per-output override precedence,
 //! Workshop `scene_properties` filtering, and embedded root hints.
 
-use std::env;
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Map, Value};
 
 use super::super::{WallpaperFitMode, WallpaperOutputOverride, WallpaperSelectionEntry};
 use super::WallpaperStateFile;
-
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 17 Unicode bidirectional formatting characters.
 const BIDI_CONTROLS: [char; 17] = [
@@ -42,34 +38,11 @@ fn control_chars() -> Vec<char> {
     out
 }
 
-/// RAII temporary directory scoped by PID and monotonic `AtomicU64`.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = env::temp_dir().join(format!(
-            "niridesk-wp-statefile-{label}-{}-{seq}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use crate::fs_safe::transaction::PrivateStage;
 
 #[test]
 fn save_to_writes_0600_roundtrips_extra_and_load_from_handles_bom_errors_and_limits() {
-    let dir = TempDir::new("io");
+    let dir = PrivateStage::in_runtime("io").unwrap();
     let nested_path = dir.path().join("nested").join("wallpaper.json");
 
     let mut st = WallpaperStateFile {
@@ -203,7 +176,7 @@ fn favorites_playlist_queue_and_roots_handle_dedup_bounds_and_unicode_ws() {
     assert!(st.playlist.items.is_empty());
 
     // Roots reject empty & all 18 Unicode whitespace-only strings and dedup canonical paths.
-    let dir = TempDir::new("roots");
+    let dir = PrivateStage::in_runtime("roots").unwrap();
     assert!(st.add_root_path(dir.path()));
     assert!(!st.add_root_path(dir.path()));
     assert!(!st.add_root_path(Path::new("")));
@@ -213,7 +186,7 @@ fn favorites_playlist_queue_and_roots_handle_dedup_bounds_and_unicode_ws() {
     }
     #[cfg(unix)]
     {
-        let alias_dir = TempDir::new("roots_alias");
+        let alias_dir = PrivateStage::in_runtime("roots_alias").unwrap();
         let link = alias_dir.path().join("alias");
         symlink(dir.path(), &link).expect("symlink root");
         assert!(!st.add_root_path(&link));

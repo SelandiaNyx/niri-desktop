@@ -1,13 +1,11 @@
 //! Focused unit tests for `desktop_sessions` submodules (`types`, `exec_parser`, `discovery`,
 //! and `selection`).
 //!
-//! Zero-GTK test boundary: uses RAII temporary directories keyed by PID + monotonic `AtomicU64`
-//! sequence and never mutates process `PATH` or host `/usr/share/*-sessions`.
+//! Private stages isolate synthetic session directories. This test never mutates process `PATH` or host `/usr/share/*-sessions`.
 
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::PathBuf;
 
 use super::*;
 
@@ -29,31 +27,7 @@ fn all_65_c0_c1_controls() -> impl Iterator<Item = char> {
         .chain('\u{0080}'..='\u{009F}')
 }
 
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "niridesk-greeter-{tag}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp test dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 
 fn owned_args(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| (*s).to_string()).collect()
@@ -338,7 +312,7 @@ fn exec_parser_handles_oversized_exec_lines_and_discovery_cap() {
     ));
 
     // Directory discovery rejects `.desktop` files exceeding the 256 KiB bounded read cap.
-    let base = TempDirGuard::new("oversized");
+    let base = PrivateStage::in_runtime("oversized").unwrap();
     let oversized_exec = "a".repeat(260 * 1024);
     let oversized_desktop = format!("[Desktop Entry]\nName=Huge\nExec=huge {oversized_exec}\n");
     fs::write(base.path().join("huge.desktop"), oversized_desktop).unwrap();
@@ -403,7 +377,7 @@ fn executable_exists_checks_permissions_dirs_nul_and_dot_segments() {
         assert!(!executable_exists(bad), "expected false for {bad:?}");
     }
 
-    let base = TempDirGuard::new("exec-check");
+    let base = PrivateStage::in_runtime("exec-check").unwrap();
     let exec_u = base.path().join("exec-user");
     let exec_g = base.path().join("exec-group");
     let exec_o = base.path().join("exec-other");
@@ -433,9 +407,9 @@ fn executable_exists_checks_permissions_dirs_nul_and_dot_segments() {
 
 #[test]
 fn discover_sessions_deduplicates_per_kind_ignores_non_desktop_and_follows_symlinks() {
-    let wl_dir_a = TempDirGuard::new("wl-a");
-    let wl_dir_b = TempDirGuard::new("wl-b");
-    let x11_dir = TempDirGuard::new("x11");
+    let wl_dir_a = PrivateStage::in_runtime("wl-a").unwrap();
+    let wl_dir_b = PrivateStage::in_runtime("wl-b").unwrap();
+    let x11_dir = PrivateStage::in_runtime("x11").unwrap();
 
     // Same stem with different case deduplicates within Wayland (first sorted wins).
     fs::write(wl_dir_a.path().join("Alpha.desktop"), "[Desktop Entry]\nName=AlphaA\nExec=alpha-a\n").unwrap();

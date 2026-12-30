@@ -1,22 +1,16 @@
 //! Detached bilingual widgets and a private config tree. No access to the
 //! real service, configuration, devices or authorization mechanisms.
 
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 use super::*;
 use std::fs;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::os::unix::fs::PermissionsExt;
 
 #[test]
 fn bluez_setting_private_widget_preview_and_lifetime() {
-    let root = std::env::temp_dir().join(format!(
-        "nd-bluez-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let root_guard = PrivateStage::in_runtime("nd-bluez").unwrap();
+    let root = root_guard.path().to_owned();
+
     fs::create_dir(root.join("bluetooth")).unwrap();
     let path = root.join("bluetooth/main.conf");
     let original = "[General]\nExperimental=true\nAlias=Fixture\n";
@@ -74,5 +68,4 @@ fn bluez_setting_private_widget_preview_and_lifetime() {
     });
     assert_eq!(fs::read_to_string(path).unwrap(), original);
     assert!(!root.join("backup").exists());
-    fs::remove_dir_all(root).unwrap();
 }

@@ -22,7 +22,8 @@ use super::super::resolvers::{
     resolve_app_icon_rgba8, resolve_sni_tray_icon_rgba8, resolve_ui_slot_icon_rgba8,
 };
 use super::super::ui_specs::{UiIconKind, UiIconSpec, build_ui_icon_specs, compute_ui_slot_hash};
-use super::{TempDir, minimal_solid_svg};
+use super::minimal_solid_svg;
+use niridesk_sys::fs_safe::transaction::PrivateStage;
 
 fn base_sni_item(icon_name: &str) -> SniItemSnapshot {
     SniItemSnapshot {
@@ -90,7 +91,7 @@ fn ephemeral_model() -> ShellModel {
 
 #[test]
 fn resolve_sni_tray_icon_validates_paths_clamps_pixmap_and_handles_fcitx() {
-    let root = TempDir::new("sni-resolve");
+    let root = PrivateStage::in_runtime("sni-resolve").unwrap();
 
     for bad in ["../nonexistent-niridesk-icon.png", "relative/path/no-icon.png", ""] {
         assert!(resolve_sni_tray_icon_rgba8(&base_sni_item(bad), 26).is_none());
@@ -306,7 +307,7 @@ fn ui_specs_cover_all_branches_and_slot_hashes_are_nonzero_and_sensitive() {
 
 #[test]
 fn resolve_ui_slot_and_app_icons_handle_unknown_and_traversal_entries() {
-    let root = TempDir::new("resolve-ui-app");
+    let root = PrivateStage::in_runtime("resolve-ui-app").unwrap();
     let mut model = ephemeral_model();
 
     assert!(resolve_ui_slot_icon_rgba8(&model, "no-such-slot", 24).is_none());

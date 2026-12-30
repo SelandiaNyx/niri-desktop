@@ -5,15 +5,13 @@
 //!   `probe::command_exists_in_path` (zero daemon calls, zero `env::set_var`, zero host paths).
 //! - **Does NOT own**: Native `libpulse` daemon access (`cards/probe.rs`) or
 //!   echo-cancel drop-in management (`audio_profiles/echo_cancel.rs`).
-//! - **Safety boundaries**: Filesystem tests use an RAII `TempDir` guard with unique PID + atomic
-//!   counter cleanup so parallel tests and panics never leak directories.
+//! - **Safety boundaries**: Private stages isolate parallel tests. A stale fixture
+//!   name cannot authorize recursive deletion of unrelated files.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Map, Value, json};
 
@@ -72,29 +70,7 @@ const NON_CONTROL_UNICODE_WHITESPACE: [char; 18] = [
     '\u{205F}', '\u{3000}',
 ];
 
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// RAII temporary directory guard preventing leaked fixtures on panic or parallel runs.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        assert!(fs::create_dir_all(&dir).is_ok());
-        Self(dir)
-    }
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use crate::fs_safe::transaction::PrivateStage;
 
 const fn const_str_eq(a: &str, b: &str) -> bool {
     let (ab, bb) = (a.as_bytes(), b.as_bytes());
@@ -498,7 +474,7 @@ fn validate_pactl_identifier_matrix_rejects_bidi_controls_unicode_ws_and_flags()
 
 #[test]
 fn command_exists_in_path_enforces_safety_precedence_and_symlinks() {
-    let tmp = TempDir::new("niridesk-cards-path-test");
+    let tmp = PrivateStage::in_runtime("niridesk-cards-path-test").unwrap();
     let dir1 = tmp.path().join("first 'αβ' 目录");
     let dir2 = tmp.path().join("second");
     assert!(fs::create_dir_all(dir1.join("mock-audio-bin")).is_ok());

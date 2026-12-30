@@ -1,5 +1,6 @@
 //! Isolated environment drop-in boundaries and symlink rejection. Mirror
 //! editor and policy cases live in workspace.rs and niridesk-config.
+use crate::fs_safe::transaction::PrivateStage;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
@@ -9,7 +10,6 @@ use super::super::user_env_dropin::{
     validate_posix_env_key,
 };
 use super::super::{MAX_USER_ENV_VALUE_BYTES, MAX_USER_ENV_VARS};
-use super::unique_tmp_dir;
 use crate::system_ops::SystemOpsError;
 
 #[test]
@@ -118,7 +118,8 @@ fn user_env_key_value_boundaries_quoting_roundtrip_and_presets() {
 
 #[test]
 fn user_env_0600_overwrite_symlink_parent_and_invalid_save_preservation() {
-    let tmp = unique_tmp_dir("user-env-edge");
+    let tmp_guard = PrivateStage::in_runtime("user-env-edge").unwrap();
+    let tmp = tmp_guard.path().to_owned();
     let env_dir = tmp.join("environment.d");
     fs::create_dir_all(&env_dir).unwrap();
     let user_file = env_dir.join("61-niridesk-user-env.conf");
@@ -170,5 +171,4 @@ fn user_env_0600_overwrite_symlink_parent_and_invalid_save_preservation() {
         Err(SystemOpsError::Validation(_))
     ));
     assert_eq!(fs::read_to_string(&user_file).unwrap(), saved_before);
-    let _ = fs::remove_dir_all(&tmp);
 }

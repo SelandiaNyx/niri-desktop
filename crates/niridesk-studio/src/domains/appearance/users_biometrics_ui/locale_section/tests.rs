@@ -35,17 +35,14 @@ fn regional_labels_do_not_mix_languages() {
 use libadwaita::prelude::*;
 use std::{
     fs,
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
-    path::PathBuf,
+    os::unix::fs::PermissionsExt,
     time::{Duration, Instant},
 };
 
-struct Fixture(PathBuf);
+struct Fixture(niridesk_sys::fs_safe::transaction::PrivateStage);
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!("nd-console-review-{}", std::process::id()));
-        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
-        let fixture = Self(root);
+        let fixture = Self(niridesk_sys::fs_safe::transaction::PrivateStage::in_runtime("console-review").unwrap());
         for (name, value) in [
             (
                 "etc/vconsole.conf",
@@ -55,17 +52,12 @@ impl Fixture {
             ("usr/share/kbd/keymaps/pc/de.map", "map"),
             ("usr/share/kbd/consolefonts/example.psfu.gz", "font"),
         ] {
-            let file = fixture.0.join(name);
+            let file = fixture.0.path().join(name);
             fs::create_dir_all(file.parent().unwrap()).unwrap();
             fs::write(&file, value).unwrap();
             fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
         }
         fixture
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 fn find<T: IsA<gtk4::Widget>>(root: &impl IsA<gtk4::Widget>) -> Vec<T> {
@@ -105,7 +97,7 @@ fn mapped_console_review_requires_the_same_selection_and_opening() {
     let fixture = Fixture::new();
     crate::run_on_adw_test_thread(move || {
         let (preview, _) = StudioRuntime::initialize_fast(true).unwrap();
-        let runtime = preview.with_config_fixture(&fixture.0);
+        let runtime = preview.with_config_fixture(fixture.0.path());
         let host = gtk4::Overlay::new();
         let coord = DomainCoordinator::new(
             libadwaita::ToastOverlay::new(),
