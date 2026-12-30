@@ -34,8 +34,8 @@ pub(super) const CARDS: &[StaticCardSpec] = &[
         card_id: "perf-hwmon-matrix",
         zh: "全系统 hwmon 温度与风扇转速矩阵",
         en: "Full-System hwmon Thermal & Fan RPM Matrix",
-        sub_zh: "按处理器、显卡、存储与主板分类监控全机传感器温度与风扇 RPM 转速",
-        sub_en: "Monitor full-system hwmon temperatures and fan RPM sensors across CPU, GPU, storage, and motherboard",
+        sub_zh: "查看处理器、显卡和主板的温度与风扇转速，按需读取其他传感器或选择磁盘",
+        sub_en: "Check CPU, GPU and board sensors, read other sensors on demand or choose a drive",
         kw: "hwmon temperature thermal fan rpm sensors cpu gpu nvme motherboard 温度 风扇 转速 传感器 散热",
     },
     StaticCardSpec {

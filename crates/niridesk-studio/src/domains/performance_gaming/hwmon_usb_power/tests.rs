@@ -145,22 +145,22 @@ fn hwmon_usb_power_static_copy_obeys_strict_single_language_rules() {
             "Full-System hwmon Thermal & Fan Matrix",
         ),
         (
-            "实时读取处理器、显卡、固态存储与主板芯片传感器温度与风扇转速。",
-            "Inspect live CPU, GPU, NVMe storage, and motherboard thermal and fan RPM telemetry from hwmon.",
+            "刷新只读取可识别的处理器、显卡和主板传感器。选择存储可逐盘检查，其他传感器可单独读取。",
+            "Refresh checks recognized CPU, GPU and board sensors. Choose Storage to check a drive or review other sensors individually.",
         ),
         ("探测中…", "Probing..."),
         ("刷新传感器", "Refresh"),
         (
-            "正在后台采集全系统 hwmon 传感器数据…",
-            "Collecting full-system hwmon sensor telemetry in the background...",
+            "正在读取可识别的传感器…",
+            "Reading recognized sensors…",
         ),
         (
-            "当前环境未读取到可读的 hwmon 温度或风扇传感器（常见于虚拟机或受限驱动）。",
-            "No readable hwmon temperature or fan sensors were found on this machine.",
+            "暂无可自动读取的温度或风扇数据。",
+            "No automatic temperature or fan readings available.",
         ),
         (
             "当前筛选分类下暂无传感器读数，可切换至「全部」查看。",
-            "No sensors match this category; switch to All to view every detected sensor.",
+            "Select All to view readings in other categories.",
         ),
         ("探测失败", "Probe Failed"),
         // usb_power_card.rs

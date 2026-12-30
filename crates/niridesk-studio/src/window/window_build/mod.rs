@@ -52,7 +52,7 @@ pub fn build_studio_window(
 ) -> StudioShell {
     let init_cfg = runtime.theme_state.borrow().clone();
     let init_loc = init_cfg.locale;
-    let chrome = build_studio_chrome(app, &init_cfg, initial, initial_tab);
+    let chrome = build_studio_chrome(app, &init_cfg, initial, initial_tab, runtime.gallery);
 
     let coord = DomainCoordinator::new(
         chrome.toast_overlay.clone(),
@@ -61,9 +61,8 @@ pub fn build_studio_window(
     );
     coord.set_locale(init_loc);
     coord.set_reduced_motion(init_cfg.reduced_motion);
-    // Treat pre-hydrated snapshots (e.g. `StudioRuntime::initialize()` in `--self-test` /
-    // screenshots) as already hydrated so Home secondary probes run right away without waiting
-    // for a second rebuild pass; cold-start `initialize_fast()` sets this inside `apply_hydrated_fn`.
+    // Diagnostic snapshots may be hydrated already. Gallery exports never
+    // request the deferred live probes triggered by ordinary startup.
     coord.set_hydrated(initial.health_audit.is_some() || initial.telemetry.is_some());
     let data_state: Rc<RefCell<StudioInitialData>> = Rc::new(RefCell::new(initial.clone()));
 

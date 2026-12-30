@@ -162,8 +162,8 @@ pub use crate::system_ops::{
     probe_storage_overview, query_default_apps, query_journalctl_logs, read_system_timezone,
     read_waydroid_effective_cpuset, render_mangohud_config,
     run_seven_layer_health_audit, sanitize_journal_message, set_cpu_affinity_pref, set_default_app,
-    set_gpu_app_routing_pref, systemctl_is_active, terminate_user_process, udisks2_mount_removable,
-    udisks2_unmount_removable, update_waydroid_lxc_cpuset_text, validate_notification_regex,
+    set_gpu_app_routing_pref, systemctl_is_active, terminate_user_process,
+    update_waydroid_lxc_cpuset_text, validate_notification_regex,
     waydroid_cpu, waydroid_subapp_android_package,
 };
 pub use crate::systemd_ctrl::*;

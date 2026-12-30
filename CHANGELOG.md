@@ -5,6 +5,11 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Studio startup, storage and gallery exports
+
+- Move overview readings off the GTK thread. Load partition sizes and individual sensors on request. Distinguish unmounting one filesystem from removing a whole drive.
+- Export 28 demo screenshots in two languages with no live hydration. Wait for a fresh frame for each page and reject duplicate frames, stale paths and existing file names.
+
 ### Container scheduling
 
 - Review and reduce a running local container's CPU range or time quota. Undo checks the same instance, its parent limits and the value written.

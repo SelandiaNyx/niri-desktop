@@ -1,16 +1,16 @@
-//! Systemd unit/journald queries, `/proc/mounts` + UDisks2 removable drives, symlink-safe user
+//! Systemd unit/journald queries, passive mount metadata, reviewed media actions, symlink-safe user
 //! caches, read-only Arch Linux `pacman` inventory, and container/security probes facade.
 //!
 //! Decomposed into five cohesive leaf modules:
 //! - `systemd_journal`: `SystemdUnitAction`, `SystemdServiceInfo`, user-unit control,
 //!   ANSI-sanitizing `journalctl -o json` parser and query helper.
-//! - `storage_drives`: `RemovableDriveInfo`, `StorageOverview`, `/proc/mounts` unescaping,
-//!   UDisks2 + sysfs removable drive enumeration, and mount/unmount safety guards.
+//! - `storage_drives`: passive mountinfo and sysfs inventory. Capacity and
+//!   UDisks2 actions require separate, non-serialized device receipts.
 //! - `user_caches`: symlink-refusing `~/.cache/thumbnails` and Trash inspection/cleanup.
 //! - `packages_and_virt`: pacman local DB parser, optional tool detection, local inventory, container/virt & remote/security probes.
 //! - `tests`: unit tests migrated verbatim from the former `storage_and_packages.rs` monolith.
 //!
-//! - **Backward compatibility**: Re-exports every public symbol from `system_ops::*`.
+//! Path-based removable drive actions are deliberately unavailable.
 
 mod packages_and_virt;
 mod storage_drives;
@@ -26,8 +26,8 @@ pub use packages_and_virt::{
     probe_containers_and_virt, probe_remote_and_security,
 };
 pub use storage_drives::{
-    RemovableDriveInfo, StorageOverview, collect_udisks2_removable, probe_storage_overview,
-    udisks2_mount_removable, udisks2_unmount_removable, unescape_proc_mounts_field,
+    CapacityQuery, MediaAction, RemovableDriveInfo, RemovableQuery, RemovableReview, StorageIssue,
+    StorageOverview, probe_storage_overview, unescape_proc_mounts_field,
 };
 pub use systemd_journal::{
     JournalLogEntry, JournalLogFilter, SystemdServiceInfo, SystemdUnitAction,

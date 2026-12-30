@@ -79,7 +79,11 @@ pub(super) fn build_capture_record_widgets(
     set_badge_state(
         &rec_badge,
         BadgeKind::Neutral,
-        tr(loc, "检测中…", "Checking..."),
+        if runtime.gallery {
+            tr(loc, "只读预览", "Read-only preview")
+        } else {
+            tr(loc, "检测中…", "Checking...")
+        },
     );
     cap_actions.append(&rec_badge);
 

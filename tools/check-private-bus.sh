@@ -19,7 +19,7 @@ base="/proc/$$/fd/$slot"
 [[ $work -ef $base ]]
 cleanup() {
     local file name
-    for name in dns-fixture profiles-fixture bluez-fixture power-fixture session; do
+    for name in storage-fixture dns-fixture profiles-fixture bluez-fixture power-fixture session; do
         for file in bus bus.conf results; do
             if [[ -e $base/$name/$file ]]; then
                 unlink -- "$base/$name/$file"
@@ -63,6 +63,11 @@ EOF_BUS
         # Dedicated owner for radio, peer and discovery lifecycle reviews.
         command=(env "DBUS_SESSION_BUS_ADDRESS=unix:path=$base/no-session"
             "NIRIDESK_BLUEZ_FIXTURE_BUS=unix:path=$target/bus")
+    elif [[ $group == storage-fixture ]]; then
+        # The storage client only accepts this explicit test socket. Neither
+        # default bus is present while the fake disk service owns its name.
+        command=(env -u DBUS_SESSION_BUS_ADDRESS -u DBUS_SYSTEM_BUS_ADDRESS
+            "NIRIDESK_STORAGE_TEST_BUS=unix:path=$target/bus")
     elif [[ $group == power-fixture ]]; then
         command=(env NIRIDESK_PRIVATE_PPD_TEST=1)
     else
@@ -93,3 +98,5 @@ wire_tests power-fixture \
     dbus_services::power_logind::power_profiles::tests::private_ppd_policy_conflict_rollback_and_exact_undo \
     dbus_services::power_logind::power_profiles::tests::private_ppd_manual_override_and_late_foreign_hold_take_priority \
     dbus_services::power_logind::power_profiles::tests::private_ppd_legacy_endpoint_and_last_moment_competing_hold
+wire_tests storage-fixture \
+    system_ops::storage_and_packages::storage_drives::udisks::tests::private_storage_single_volume_review_and_guarded_requests

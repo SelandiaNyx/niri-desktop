@@ -157,6 +157,13 @@ pub(in crate::domains::packages_security) fn build_app_store_card(
                 flow_w.remove(&child);
             }
 
+            if rt_c.gallery {
+                badge_w.set_text(tr(loc, "演示预览", "Demo preview"));
+                sum_w.set_text(tr(loc, "演示时不读取本机已安装的软件。", "The demo does not read installed software."));
+                flow_w.set_visible(false);
+                empty_w.set_visible(false);
+                return;
+            }
             if !shared_c.curated_loaded.get() {
                 badge_w.set_text(tr(loc, "扫描中…", "Scanning…"));
                 sum_w.set_text(tr(

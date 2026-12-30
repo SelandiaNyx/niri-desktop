@@ -329,3 +329,43 @@ fn public_stamp_rejects_aliases_hidden_permissions_and_noncanonical_paths() {
     fs::hard_link(&file, root.0.join("copy")).unwrap();
     assert!(check("nested/file").is_err());
 }
+
+#[test]
+fn create_conflict_never_opens_or_reads_an_unreviewed_file() {
+    use rustix::fs::inotify;
+    use std::mem::MaybeUninit;
+
+    let root = Scratch::new();
+    let directory = root.open();
+    let file = OsStr::new("other");
+    let path = root.0.join(file);
+    directory.require_absent(file).unwrap();
+    fs::write(&path, "private").unwrap();
+    let watch = inotify::init(inotify::CreateFlags::NONBLOCK).unwrap();
+    inotify::add_watch(
+        &watch,
+        &path,
+        inotify::WatchFlags::OPEN | inotify::WatchFlags::ACCESS,
+    )
+    .unwrap();
+    let mut buf = [MaybeUninit::uninit(); 512];
+    let mut events = inotify::Reader::new(watch, &mut buf);
+    assert_eq!(
+        directory.require_absent(file).unwrap_err().kind(),
+        ErrorKind::AlreadyExists
+    );
+    let err = directory
+        .lock()
+        .unwrap()
+        .replace(file, 1024, None, Some((b"mine", 0o600)), |_| Ok(()))
+        .err()
+        .unwrap();
+    assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+    assert!(matches!(events.next(), Err(rustix::io::Errno::WOULDBLOCK)));
+    assert_eq!(fs::read(&path).unwrap(), b"private");
+    assert!(events.next().is_ok());
+    symlink("missing", root.0.join("link")).unwrap();
+    for name in ["link", "../other", "dir/other", "."] {
+        assert!(directory.require_absent(OsStr::new(name)).is_err());
+    }
+}

@@ -88,6 +88,13 @@ impl DomainCoordinator {
         }
     }
 
+    /// A hidden subpage can own a registered widget whose last allocation is
+    /// nonempty. Both the map state and the allocation must match the export.
+    pub(crate) fn mapped_card(&self, card_id: &str) -> bool {
+        self.upgrade_card(card_id)
+            .is_some_and(|(_, card)| card.is_mapped() && card.width() > 0 && card.height() > 0)
+    }
+
     fn upgrade_card(&self, card_id: &str) -> Option<(gtk4::ScrolledWindow, gtk4::Widget)> {
         let (sc_w, card_w) = self.cards.borrow().get(card_id)?.clone();
         Some((sc_w.upgrade()?, card_w.upgrade()?))

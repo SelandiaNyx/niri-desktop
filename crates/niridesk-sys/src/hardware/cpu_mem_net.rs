@@ -152,10 +152,6 @@ pub fn sample_disk_statvfs(mount_point: impl AsRef<Path>) -> io::Result<DiskTele
     })
 }
 
-pub(crate) fn sample_nvme_thermals_only() -> Vec<ThermalSensor> {
-    sample_hwmon_thermals_matching(&["nvme"])
-}
-
 pub(super) fn sample_nvme_and_dimm_thermals() -> Vec<ThermalSensor> {
     sample_hwmon_thermals_matching(&["nvme", "spd5118", "jc42"])
 }

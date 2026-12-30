@@ -1,18 +1,21 @@
 //! Card `"perf-hwmon-matrix"` (`"sensors"` sub-tab) — full-system `hwmon` thermal & fan matrix.
 //!
 //! - **What this file owns**: [`build_hwmon_matrix_card`] with category filter pills, live
-//!   temperature/RPM level bars, and background `probe_all_hwmon_sensors` refresh.
+//!   temperature/RPM level bars and restricted Studio refresh. Storage
+//!   opens the existing drive health card. Unknown chips stay on demand.
 //! - **Does NOT own**: USB/battery/logind controls (`usb_power_card.rs`).
 //! - **Safety boundaries**: Strictly read-only async probing; dynamic sensor/chip names carry
 //!   `.nd-user-content`.
+
+mod deferred;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
-use niridesk_ipc::UiLocale;
-use niridesk_sys::{HwmonSensorReading, probe_all_hwmon_sensors};
+use niridesk_ipc::{StudioTab, UiLocale};
+use niridesk_sys::{HwmonSensorReading, hardware_control::probe_studio_sensors};
 
 use crate::domains::{
     BadgeKind, DomainCoordinator, build_list, build_section_card, clear_box_children,
@@ -33,8 +36,8 @@ pub fn build_hwmon_matrix_card(runtime: &StudioRuntime, coord: &DomainCoordinato
         ),
         Some(tr(
             loc,
-            "实时读取处理器、显卡、固态存储与主板芯片传感器温度与风扇转速。",
-            "Inspect live CPU, GPU, NVMe storage, and motherboard thermal and fan RPM telemetry from hwmon.",
+            "刷新只读取可识别的处理器、显卡和主板传感器。选择存储可逐盘检查，其他传感器可单独读取。",
+            "Refresh checks recognized CPU, GPU and board sensors. Choose Storage to check a drive or review other sensors individually.",
         )),
     );
 
@@ -75,8 +78,8 @@ pub fn build_hwmon_matrix_card(runtime: &StudioRuntime, coord: &DomainCoordinato
     init_row.add_css_class("nd-row");
     let init_lbl = gtk4::Label::new(Some(tr(
         loc,
-        "正在后台采集全系统 hwmon 传感器数据…",
-        "Collecting full-system hwmon sensor telemetry in the background...",
+        "正在读取可识别的传感器…",
+        "Reading recognized sensors…",
     )));
     init_lbl.add_css_class("nd-caption");
     init_lbl.set_halign(gtk4::Align::Start);
@@ -93,6 +96,8 @@ pub fn build_hwmon_matrix_card(runtime: &StudioRuntime, coord: &DomainCoordinato
         .child(&list_box)
         .build();
     body.append(&list_scroller);
+    let custom = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    body.append(&custom);
 
     let cached_sensors: Rc<RefCell<Vec<HwmonSensorReading>>> = Rc::new(RefCell::new(Vec::new()));
     let probed_once = Rc::new(Cell::new(false));
@@ -113,8 +118,8 @@ pub fn build_hwmon_matrix_card(runtime: &StudioRuntime, coord: &DomainCoordinato
                 cb.set_text(tr(loc, "探测中…", "Probing..."));
                 let lbl = gtk4::Label::new(Some(tr(
                     loc,
-                    "正在后台采集全系统 hwmon 传感器数据…",
-                    "Collecting full-system hwmon sensor telemetry in the background...",
+                    "正在读取可识别的传感器…",
+                    "Reading recognized sensors…",
                 )));
                 lbl.add_css_class("nd-caption");
                 lbl.set_halign(gtk4::Align::Start);
@@ -135,8 +140,8 @@ pub fn build_hwmon_matrix_card(runtime: &StudioRuntime, coord: &DomainCoordinato
             if all.is_empty() {
                 let empty = gtk4::Label::new(Some(tr(
                     loc,
-                    "当前环境未读取到可读的 hwmon 温度或风扇传感器（常见于虚拟机或受限驱动）。",
-                    "No readable hwmon temperature or fan sensors were found on this machine.",
+                    "暂无可自动读取的温度或风扇数据。",
+                    "No automatic temperature or fan readings available.",
                 )));
                 empty.add_css_class("nd-caption");
                 empty.set_halign(gtk4::Align::Start);
@@ -150,7 +155,7 @@ pub fn build_hwmon_matrix_card(runtime: &StudioRuntime, coord: &DomainCoordinato
                 let empty = gtk4::Label::new(Some(tr(
                     loc,
                     "当前筛选分类下暂无传感器读数，可切换至「全部」查看。",
-                    "No sensors match this category; switch to All to view every detected sensor.",
+                    "Select All to view readings in other categories.",
                 )));
                 empty.add_css_class("nd-caption");
                 empty.set_halign(gtk4::Align::Start);
@@ -246,6 +251,18 @@ pub fn build_hwmon_matrix_card(runtime: &StudioRuntime, coord: &DomainCoordinato
     };
 
     for (filt, btn) in raw_filter_btns {
+        if filt == HwmonFilter::Storage {
+            let jump = coord.clone();
+            btn.set_tooltip_text(Some(tr(
+                loc,
+                "选择磁盘并检查健康状态",
+                "Choose a drive for a health check",
+            )));
+            btn.connect_clicked(move |_| {
+                jump.navigate_to(StudioTab::StorageServices, "storage-smart-fstab")
+            });
+            continue;
+        }
         let target = filt;
         let filt_r = Rc::clone(&active_filter);
         let all_b = Rc::clone(&filter_btns);
@@ -262,6 +279,13 @@ pub fn build_hwmon_matrix_card(runtime: &StudioRuntime, coord: &DomainCoordinato
     }
 
     let run_probe: Rc<dyn Fn()> = {
+        let deferred = deferred::Panel {
+            rt: runtime.clone(),
+            coord: coord.clone(),
+            loc,
+            generation: Rc::new(Cell::new(0)),
+        };
+        let custom = custom.downgrade();
         let rt_p = runtime.clone();
         let coord_p = coord.clone();
         let cache_r = Rc::clone(&cached_sensors);
@@ -271,8 +295,19 @@ pub fn build_hwmon_matrix_card(runtime: &StudioRuntime, coord: &DomainCoordinato
         let cb_w = count_badge.downgrade();
         let lb_w = list_box.downgrade();
         Rc::new(move || {
-            if let Some(btn) = btn_w.upgrade() {
-                btn.set_sensitive(false);
+            let Some(btn) = btn_w.upgrade() else {
+                return;
+            };
+            if !btn.is_sensitive() {
+                return;
+            }
+            btn.set_sensitive(false);
+            let ticket = deferred.generation.get().saturating_add(1);
+            deferred.generation.set(ticket);
+            let deferred = deferred.clone();
+            let custom = custom.clone();
+            if let Some(area) = custom.upgrade() {
+                clear_box_children(&area);
             }
             let cache_done = Rc::clone(&cache_r);
             let probed_done = Rc::clone(&probed_r);
@@ -284,17 +319,23 @@ pub fn build_hwmon_matrix_card(runtime: &StudioRuntime, coord: &DomainCoordinato
             coord_p.spawn_scoped(
                 &rt_p,
                 async move {
-                    tokio::task::spawn_blocking(probe_all_hwmon_sensors)
+                    tokio::task::spawn_blocking(probe_studio_sensors)
                         .await
                         .map_err(|e| e.to_string())
                 },
                 move |res| {
+                    if deferred.generation.get() != ticket {
+                        return;
+                    }
                     if let Some(btn) = btn_fin.upgrade() {
                         btn.set_sensitive(true);
                     }
                     match res {
                         Ok(sensors) => {
-                            *cache_done.borrow_mut() = sensors;
+                            if let Some(area) = custom.upgrade() {
+                                deferred.populate(&area, sensors.deferred);
+                            }
+                            *cache_done.borrow_mut() = sensors.readings;
                             probed_done.set(true);
                             render_done();
                         }

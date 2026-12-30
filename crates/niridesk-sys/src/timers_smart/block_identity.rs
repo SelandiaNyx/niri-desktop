@@ -35,8 +35,11 @@ pub(crate) struct BlockIdentity {
 }
 
 fn attr(dir: &Path, key: &str) -> Option<String> {
-    read_string_bounded_strict(&dir.join(key), 128, true)
+    // The kernel advertises PAGE_SIZE even for a two-byte diskseq.
+    // Allow that metadata check and independently cap the actual text.
+    read_string_bounded_strict(&dir.join(key), 16 * 1024, true)
         .ok()
+        .filter(|s| s.len() <= 128)
         .map(|s| s.trim().to_owned())
 }
 
@@ -107,6 +110,36 @@ impl BlockIdentity {
         !self.partition
     }
 
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+    pub(crate) fn number(&self) -> u64 {
+        self.node.number
+    }
+    pub(crate) fn bytes(&self) -> u64 {
+        self.sectors.saturating_mul(512)
+    }
+    pub(crate) fn parent_disk(&self) -> &Path {
+        if self.partition {
+            self.sysfs.parent().unwrap_or(&self.sysfs)
+        } else {
+            &self.sysfs
+        }
+    }
+
+    pub(crate) fn removable(&self) -> bool {
+        let disk = self.parent_disk();
+        attr(disk, "removable").as_deref() == Some("1")
+            || disk.components().any(|part| {
+                part.as_os_str()
+                    .to_str()
+                    .and_then(|s| s.strip_prefix("usb"))
+                    .is_some_and(|suffix| {
+                        !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+                    })
+            })
+    }
+
     pub(super) fn matches_disk_path(&self, path: &str) -> bool {
         self.is_disk() && path.strip_prefix("/dev/") == Some(&self.name)
     }
@@ -117,6 +150,19 @@ mod tests {
     use super::*;
     use crate::system_ops::create_unique_stage_dir;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn identity_fields_still_limit_actual_bytes_and_refuse_substituted_links() {
+        let stage = create_unique_stage_dir("block-attr").unwrap();
+        let root = &stage.0;
+        fs::write(root.join("diskseq"), "17\n").unwrap();
+        assert_eq!(attr(root, "diskseq").as_deref(), Some("17"));
+        fs::write(root.join("diskseq"), format!("17{}\n", " ".repeat(126))).unwrap();
+        assert!(attr(root, "diskseq").is_none());
+        fs::write(root.join("size"), "128\n").unwrap();
+        symlink(root.join("size"), root.join("dev")).unwrap();
+        assert!(attr(root, "dev").is_none());
+    }
 
     #[test]
     fn disk_sequence_partition_node_and_device_number_must_all_agree() {

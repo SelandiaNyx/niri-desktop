@@ -1,7 +1,8 @@
 //! Crate-level unit tests for `niridesk-studio` domain catalog, CLI parsing,
 //! jump-card resolution, and CSS/single-language invariants.
 
-    use super::*;
+use std::path::PathBuf;
+use super::*;
 use gtk4::prelude::*;
 use crate::runtime::StudioRuntime;
 use crate::search_jump::build_jump_catalog;
@@ -236,4 +237,3 @@ use niridesk_design::validate_single_language_copy;
         let p2 = parse_studio_cli(["--oobe"]).expect("parse --oobe");
         assert!(p2.open_welcome);
     }
-

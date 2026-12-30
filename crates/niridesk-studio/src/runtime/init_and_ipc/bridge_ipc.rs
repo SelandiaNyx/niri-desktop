@@ -118,6 +118,11 @@ impl StudioRuntime {
         Fut: Future<Output = T> + Send + 'static,
         F: FnOnce(T) + 'static,
     {
+        // A mapped gallery card must never start a live probe. Dropping
+        // the unpolled future also discards its UI callback immediately.
+        if self.gallery {
+            return;
+        }
         let (tx, rx) = tokio::sync::oneshot::channel::<T>();
         self.tokio_rt.spawn(async move {
             let out = fut.await;

@@ -80,6 +80,9 @@ pub struct StudioInitialData {
 #[derive(Clone)]
 pub struct StudioRuntime {
     pub(crate) applications: Rc<Library>,
+    /// Export uses an inert data source. Ordinary read-only sessions can
+    /// still use the actual backends for diagnostics and integration tests.
+    pub(crate) gallery: bool,
     pub read_only_mode: bool,
     pub theme_state: Rc<RefCell<ActiveThemeConfig>>,
     pub(crate) appearance: Rc<crate::runtime::AppearanceEditor>,
@@ -105,6 +108,7 @@ impl std::ops::Deref for StudioRuntime {
 /// It can be fully hydrated for exports before GTK attaches any state.
 pub(crate) struct PreparedStudio {
     pub(super) applications: Seed,
+    pub(super) gallery: bool,
     pub(super) read_only_mode: bool,
     pub(super) services: StudioServices,
     pub(super) theme: ActiveThemeConfig,
@@ -128,6 +132,7 @@ impl PreparedStudio {
             timezone_undo: Rc::default(),
             applications,
             read_only_mode: self.read_only_mode,
+            gallery: self.gallery,
             appearance: Rc::new(crate::runtime::AppearanceEditor::new(
                 self.appearance,
                 &self.theme,

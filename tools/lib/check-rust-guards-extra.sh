@@ -5,7 +5,7 @@
 #   - Gate 15 (`ENV_MUT`): forbids `env::set_var`/`remove_var` outside `*/main.rs`.
 #   - Gate 16 (`TEMP_DIR`): forbids `env::temp_dir()` outside tests.
 #   - Gate 17 (`SAFETY`): requires `// SAFETY:` or `# Safety` within 12 lines of `unsafe` items.
-#   - Gate 18 (`PROCESS_EXIT`): forbids `(std::)?process::exit(` outside `*/main.rs` and 2 audited files.
+#   - Gate 18 (`PROCESS_EXIT`): forbids `(std::)?process::exit(` outside `*/main.rs`.
 #   - Gate 19 (`UNCHECKED_MEM`): forbids `(Box|Vec|String)::leak(` and `*_unchecked(` in prod code.
 #   - Gate 20 (`FLOAT_PARTIAL_CMP`): forbids `\.partial_cmp(` in prod code (use `total_cmp`).
 #   - Gate 21 (`DBG_ABORT`): forbids `dbg!(` and `(std::)?process::abort(` in prod code.
@@ -228,7 +228,7 @@ FNR == 1 {
             code_no_str ~ /(^|[^A-Za-z0-9_])(std::)?env::temp_dir[[:space:]]*\(/) {
             printf "TEMP_DIR\t%s\t%d\t%s\n", FILENAME, FNR, $0
         }
-        if (FILENAME !~ /(^|\/)(main\.rs|crates\/niridesk-studio\/src\/runtime\/init_and_ipc\/fast_init\.rs|crates\/niridesk-studio\/src\/window\/screenshot_audit\.rs)$/ &&
+        if (FILENAME !~ /(^|\/)main\.rs$/ &&
             code_no_str ~ /(^|[^A-Za-z0-9_])(std::)?process::exit[[:space:]]*\(/) {
             printf "PROCESS_EXIT\t%s\t%d\t%s\n", FILENAME, FNR, $0
         }
@@ -378,7 +378,7 @@ AWK_EOF
         done
     fi
 
-    # Gate 18 (Process-Exit): forbid `(std::)?process::exit(` outside `*/main.rs` and the 2 audited call sites.
+    # Gate 18 (Process-Exit): forbid `(std::)?process::exit(` outside `*/main.rs`.
     if (( ${#process_exit_hits[@]} == 0 )); then
         step_ok "Zero unauthorized process::exit() calls in production Rust code (${bounded_io_count} files)"
     else

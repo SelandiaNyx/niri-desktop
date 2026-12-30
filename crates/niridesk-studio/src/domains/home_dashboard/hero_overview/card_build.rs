@@ -1,4 +1,4 @@
-//! Card 1 (`"home-overview"`) assembly with bounded procfs reads and `WeakRef` async GPU fallback.
+//! Card 1 (`"home-overview"`) assembly from snapshots and background-only probes.
 
 use std::path::Path;
 
@@ -7,14 +7,8 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{GpuDeviceInfo, discover_gpus};
 
-use super::probes::{
-    format_uptime, parse_cpuinfo_model, parse_meminfo_total_available,
-    parse_os_release_pretty_name, parse_uptime_secs, read_trimmed_bounded, usage_caption,
-};
-use super::sanitize::{
-    format_cpu_model_display, format_hostname_caption, format_kernel_display,
-    format_niri_version_display, format_os_name_display,
-};
+use super::probes::usage_caption;
+use super::sanitize::format_niri_version_display;
 use super::tiles::{
     OverviewStatKind, apply_gpu_to_labels, build_stat_tile, set_meter, set_raw_text,
 };
@@ -49,7 +43,9 @@ pub(in crate::domains::home_dashboard) fn build_overview_card(
         } else {
             BadgeKind::Neutral
         },
-        if initial.daemon_online {
+        if runtime.gallery {
+            tr(loc, "演示预览", "Demo preview")
+        } else if initial.daemon_online {
             tr(loc, "桌面守护在线", "Shell Online")
         } else {
             tr(loc, "直连系统模式", "Direct Mode")
@@ -74,58 +70,21 @@ pub(in crate::domains::home_dashboard) fn build_overview_card(
     let t_session = build_stat_tile(OverviewStatKind::DesktopSession, coord, loc);
     let t_uptime = build_stat_tile(OverviewStatKind::Uptime, coord, loc);
 
-    let os_raw =
-        read_trimmed_bounded("/etc/os-release").and_then(|raw| parse_os_release_pretty_name(&raw));
-    let os_name = format_os_name_display(os_raw.as_deref());
-    set_raw_text(&t_os.value, &os_name);
-    match read_trimmed_bounded("/proc/sys/kernel/hostname")
-        .as_deref()
-        .and_then(|host| format_hostname_caption(host, loc))
-    {
-        Some(cap) => set_raw_text(&t_os.caption, &cap),
-        None => t_os
-            .caption
-            .set_text(tr(loc, "主机名暂不可用", "Hostname unavailable")),
+    super::facts::Tiles {
+        system: &t_os,
+        kernel: &t_kernel,
+        processor: &t_cpu,
+        memory: &t_mem,
+        uptime: &t_uptime,
     }
-
-    let kernel_raw = read_trimmed_bounded("/proc/sys/kernel/osrelease");
-    let kernel = format_kernel_display(kernel_raw.as_deref());
-    set_raw_text(&t_kernel.value, &kernel);
-    set_raw_text(&t_kernel.caption, std::env::consts::ARCH);
-
-    let topo = &initial.cpu_topology;
-    let cpu_raw = Some(topo.model_name.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| read_trimmed_bounded("/proc/cpuinfo").and_then(|raw| parse_cpuinfo_model(&raw)));
-    let cpu_model = format_cpu_model_display(cpu_raw.as_deref(), loc);
-    set_raw_text(&t_cpu.value, &cpu_model);
-    let threads = if topo.all_online_ids.is_empty() {
-        std::thread::available_parallelism().map_or(1, usize::from)
-    } else {
-        topo.all_online_ids.len()
-    };
-    let cpu_caption = match (loc, topo.is_hybrid) {
-        (UiLocale::ZhCn, true) => format!(
-            "{threads} 线程，{} 个性能核与 {} 个能效核",
-            topo.p_core_ids.len(),
-            topo.e_core_ids.len()
-        ),
-        (UiLocale::ZhCn, false) => format!("{threads} 线程"),
-        (UiLocale::EnUs, true) => format!(
-            "{threads} threads, {} performance + {} efficiency cores",
-            topo.p_core_ids.len(),
-            topo.e_core_ids.len()
-        ),
-        (UiLocale::EnUs, false) => format!("{threads} threads"),
-    };
-    t_cpu.caption.set_text(&cpu_caption);
+    .populate(runtime, initial, coord, loc);
 
     let telem_gpus: Vec<GpuDeviceInfo> = initial
         .telemetry
         .as_ref()
         .map(|t| t.gpus.iter().map(|g| g.info.clone()).collect())
         .unwrap_or_default();
-    if telem_gpus.is_empty() {
+    if telem_gpus.is_empty() && !runtime.gallery {
         t_gpu.value.set_text(tr(loc, "正在探测…", "Detecting..."));
         let gpu_value = t_gpu.value.downgrade();
         let gpu_caption = t_gpu.caption.downgrade();
@@ -146,47 +105,18 @@ pub(in crate::domains::home_dashboard) fn build_overview_card(
         apply_gpu_to_labels(&t_gpu.value, &t_gpu.caption, &telem_gpus, loc);
     }
 
-    let mem = initial
-        .telemetry
-        .as_ref()
-        .filter(|t| t.memory.total_bytes > 0)
-        .map(|t| {
-            (
-                t.memory.total_bytes,
-                t.memory.available_bytes.min(t.memory.total_bytes),
-            )
-        })
-        .or_else(|| {
-            read_trimmed_bounded("/proc/meminfo").and_then(|raw| parse_meminfo_total_available(&raw))
-        });
-    match mem {
-        Some((total, avail)) => {
-            let used = total.saturating_sub(avail);
-            t_mem.value.set_text(&format!(
-                "{} / {}",
-                format_bytes_compact(used),
-                format_bytes_compact(total)
-            ));
-            t_mem.caption.set_text(&usage_caption(used, total, loc));
-            set_meter(t_mem.meter.as_ref(), used as f64 / total as f64);
-        }
-        None => {
-            t_mem.value.set_text(tr(loc, "暂不可用", "Unavailable"));
-            t_mem
-                .caption
-                .set_text(tr(loc, "无法读取内存信息", "Memory info unavailable"));
-        }
-    }
-
+    // The passive mount inventory intentionally has no capacity data.
+    // Use only the root sample already present in dashboard telemetry.
     let root_disk = initial
-        .storage_overview
-        .mounts
+        .telemetry
         .iter()
-        .chain(initial.telemetry.iter().flat_map(|t| t.disks.iter()))
+        .flat_map(|t| t.disks.iter())
         .find(|d| d.mount_point == Path::new("/") && d.total_bytes > 0);
     match root_disk {
         Some(d) => {
-            let used = d.total_bytes.saturating_sub(d.available_bytes);
+            // Reserved blocks count against ordinary-user availability
+            // but are not used bytes. Match the per-mount meter.
+            let used = d.used_bytes.min(d.total_bytes);
             t_disk.value.set_text(&format!(
                 "{} / {}",
                 format_bytes_compact(used),
@@ -198,12 +128,10 @@ pub(in crate::domains::home_dashboard) fn build_overview_card(
             set_meter(t_disk.meter.as_ref(), used as f64 / d.total_bytes as f64);
         }
         None => {
-            t_disk.value.set_text(tr(loc, "正在统计…", "Measuring..."));
-            t_disk.caption.set_text(tr(
-                loc,
-                "存储信息加载后自动显示",
-                "Shown once storage info loads",
-            ));
+            t_disk.value.set_text(tr(loc, "暂无读数", "No reading"));
+            t_disk
+                .caption
+                .set_text(tr(loc, "可在存储中检查用量", "Check usage in Storage"));
         }
     }
 
@@ -219,20 +147,21 @@ pub(in crate::domains::home_dashboard) fn build_overview_card(
         )
     });
 
-    match read_trimmed_bounded("/proc/uptime").and_then(|raw| parse_uptime_secs(&raw)) {
-        Some(secs) => t_uptime.value.set_text(&format_uptime(secs, loc)),
-        None => t_uptime.value.set_text(tr(loc, "暂不可用", "Unavailable")),
-    }
-    t_uptime
-        .caption
-        .set_text(tr(loc, "自上次开机起计算", "Since the last boot"));
-
     for (idx, tile) in [
         &t_os, &t_kernel, &t_cpu, &t_gpu, &t_mem, &t_disk, &t_session, &t_uptime,
     ]
     .into_iter()
     .enumerate()
     {
+        if runtime.gallery {
+            let kind = OverviewStatKind::ALL[idx];
+            tile.value.set_text(kind.gallery_label(loc));
+            tile.caption
+                .set_text(crate::window::domain_descriptor(kind.target().0).title(loc));
+            if let Some(meter) = &tile.meter {
+                meter.set_visible(false);
+            }
+        }
         let col = (idx % 4) as i32;
         let row = (idx / 4) as i32;
         stats_grid.attach(&tile.root, col, row, 1, 1);

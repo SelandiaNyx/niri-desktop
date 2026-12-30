@@ -220,7 +220,9 @@ pub(super) async fn hydrate_all_domains_async(
             let telem = hw_clone
                 .lock()
                 .ok()
-                .and_then(|mut guard| guard.get_or_insert_with(HardwareMonitor::new).sample().ok());
+                .and_then(|mut guard| {
+                    guard.get_or_insert_with(HardwareMonitor::new).sample_for_studio().ok()
+                });
             let all_procs = proc_clone
                 .lock()
                 .ok()

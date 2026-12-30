@@ -167,25 +167,42 @@ pub(super) fn render_health(ctx: &HealthCtx, report: Option<&SystemHealthAuditRe
                 "emblem-synchronizing-symbolic",
             );
         }
+        let preview = ctx.runtime.gallery;
         if let Some(lbl) = ctx.summary_lbl.upgrade() {
-            lbl.set_text(tr(
-                loc,
-                "整机体检尚未完成，点击右侧按钮立即开始",
-                "Health check not finished yet. Run it now with the button on the right.",
-            ));
+            lbl.set_text(if preview {
+                tr(
+                    loc,
+                    "可在配置管理页检查系统并逐项审阅修复建议。",
+                    "Open Configs & Audit to check the system and review individual fixes.",
+                )
+            } else {
+                tr(
+                    loc,
+                    "整机体检尚未完成，点击右侧按钮立即开始",
+                    "Health check not finished yet. Run it now with the button on the right.",
+                )
+            });
         }
         if let Some(badge) = ctx.hero_badge.upgrade() {
             set_badge_state(
                 &badge,
                 BadgeKind::Neutral,
-                tr(loc, "等待体检", "Check Pending"),
+                if preview {
+                    tr(loc, "体检预览", "Health preview")
+                } else {
+                    tr(loc, "等待体检", "Check Pending")
+                },
             );
         }
         update_health_jump_affordances(ctx, audit_root, false);
         (ctx.sync_health_tile)(
             false,
             BadgeKind::Neutral,
-            tr(loc, "待体检", "Pending"),
+            if preview {
+                tr(loc, "预览", "Preview")
+            } else {
+                tr(loc, "待体检", "Pending")
+            },
             audit_root,
         );
         issues_box.set_visible(false);

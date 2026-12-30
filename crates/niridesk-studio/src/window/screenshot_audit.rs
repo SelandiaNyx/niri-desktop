@@ -1,329 +1,193 @@
-//! Offscreen `WidgetPaintable` + GSK `render_texture` PNG capture and multi-domain
-//! screenshot audit sequencer.
+//! Studio gallery export. Only GTK accesses the window and GSK renderer.
+//! Each route must invalidate its paintable after navigation. Expiring a deadline
+//! is an error, never a reason to encode the previous page. No live IPC or writes
+//! to user preferences are needed for this dedicated read-only window.
 
-use std::cell::{Cell, RefCell};
-use std::path::{Path, PathBuf};
-use std::rc::Rc;
+mod manifest;
+mod output;
+
+use std::path::PathBuf;
 use std::time::Duration;
 
 use gdk4::prelude::*;
 use gtk4::gsk::prelude::*;
 use libadwaita::prelude::*;
-use niridesk_ipc::{StudioTab, UiLocale};
+use niridesk_design::{UiLocale, tr};
 
+use self::manifest::{Step, steps};
+use self::output::Gallery;
 use super::nav_history::{STUDIO_WINDOW_HEIGHT, STUDIO_WINDOW_WIDTH, StudioShell};
-use crate::runtime::StudioRuntime;
 
-type ScreenshotStep = (&'static str, Box<dyn Fn(&StudioShell, &StudioRuntime)>);
+const FRAME_DEADLINE: Duration = Duration::from_secs(6);
 
-pub fn try_capture_window_to_png(
-    window: &libadwaita::ApplicationWindow,
-    paintable: &gtk4::WidgetPaintable,
-    output_path: &Path,
-) -> Result<Option<(i32, i32)>, String> {
-    let width = window.width().max(STUDIO_WINDOW_WIDTH);
-    let height = window.height().max(STUDIO_WINDOW_HEIGHT);
-
-    let snapshot = gtk4::Snapshot::new();
-    paintable.snapshot(&snapshot, f64::from(width), f64::from(height));
-
-    let Some(node) = snapshot.to_node() else {
-        window.queue_draw();
-        return Ok(None);
-    };
-
-    let viewport = gtk4::graphene::Rect::new(0.0, 0.0, width as f32, height as f32);
-
-    let texture = if let Some(native_renderer) = window.renderer() {
-        native_renderer.render_texture(&node, Some(&viewport))
-    } else {
-        let cairo_renderer = gtk4::gsk::CairoRenderer::new();
-        cairo_renderer
-            .realize(gdk4::Surface::NONE)
-            .map_err(|e| format!("CairoRenderer realize failed: {e}"))?;
-        let tex = cairo_renderer.render_texture(&node, Some(&viewport));
-        cairo_renderer.unrealize();
-        tex
-    };
-
-    if let Some(parent) = output_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
-    }
-    texture
-        .save_to_png(output_path)
-        .map_err(|e| format!("save_to_png failed: {e}"))?;
-
-    Ok(Some((texture.width(), texture.height())))
+fn ready(shell: &StudioShell, step: Step) -> bool {
+    shell.window.is_mapped()
+        && shell.coord.locale.get() == step.locale
+        && *shell.coord.active_tab.borrow() == step.tab
+        && shell.stack.visible_child_name().as_deref() == Some(step.tab.as_slug())
+        && !shell.stack.is_transition_running()
+        && shell
+            .stack
+            .visible_child()
+            .is_some_and(|child| child.is_mapped() && child.width() > 0)
+        && step.anchor.is_none_or(|id| shell.coord.mapped_card(id))
 }
 
-/// Run the automated `--render-screenshots <dir>` showcase pipeline across the Home overview and
-/// all 10 domains in both `UiLocale::ZhCn` (pure Chinese) and `UiLocale::EnUs` (pure English),
-/// then quit cleanly.
-pub fn schedule_screenshot_capture_sequence(
-    app: &libadwaita::Application,
-    shell: &StudioShell,
-    runtime: &StudioRuntime,
-    out_dir: PathBuf,
-) {
+fn snapshot(shell: &StudioShell, paintable: &gtk4::WidgetPaintable) -> Option<gdk4::Texture> {
+    let (w, h) = (shell.window.width(), shell.window.height());
+    // Bound the renderer allocation before asking GSK to create a texture.
+    if w <= 0 || h <= 0 || i64::from(w) * i64::from(h) > 4 * 1024 * 1024 {
+        return None;
+    }
+    let snapshot = gtk4::Snapshot::new();
+    paintable.snapshot(&snapshot, f64::from(w), f64::from(h));
+    let node = snapshot.to_node()?;
+    let viewport = gtk4::graphene::Rect::new(0.0, 0.0, w as f32, h as f32);
+    let renderer = shell.window.renderer()?;
+    Some(renderer.render_texture(&node, Some(&viewport)))
+}
+
+async fn capture(shell: &StudioShell, step: Step) -> Option<gdk4::Texture> {
+    if shell.coord.locale.get() != step.locale {
+        shell.set_locale(step.locale);
+    }
+    shell.switch_tab(step.tab);
+    if let Some(anchor) = step.anchor {
+        shell.coord.reveal_card_subtab_silent(anchor);
+    }
+    GtkWindowExt::set_focus(&shell.window, gtk4::Widget::NONE);
+
+    // A new paintable and capacity-one receiver per step keep pending
+    // invalidations from an earlier locale/subpage out of this frame.
+    let paintable = gtk4::WidgetPaintable::new(Some(&shell.window));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let id = paintable.connect_invalidate_contents(move |_| {
+        let _ = tx.try_send(());
+    });
+    shell.window.queue_resize();
+    shell.window.queue_draw();
+    let frame = async {
+        while rx.recv().await.is_some() {
+            // Yield to the main loop before snapshotting. GTK can emit the
+            // invalidation while the frame clock is still in its paint phase.
+            glib::timeout_future(Duration::from_millis(1)).await;
+            if ready(shell, step)
+                && let Some(texture) = snapshot(shell, &paintable)
+            {
+                return Some(texture);
+            }
+            shell.window.queue_draw();
+        }
+        None
+    };
+    let result = tokio::select! {
+        texture = frame => texture,
+        _ = glib::timeout_future(FRAME_DEADLINE) => None,
+    };
+    paintable.disconnect(id);
+    paintable.set_widget(gtk4::Widget::NONE);
+    result
+}
+
+fn file_error(loc: UiLocale, err: &std::io::Error, writing: bool) -> &'static str {
+    use std::io::ErrorKind;
+    match err.kind() {
+        ErrorKind::AlreadyExists => tr(
+            loc,
+            "目标已变化或存在同名文件，请改用新目录。",
+            "The destination changed or a file already exists. Choose a new folder.",
+        ),
+        ErrorKind::WouldBlock => tr(
+            loc,
+            "该目录正在写入，请稍后重试。",
+            "Another writer is using this folder. Try again later.",
+        ),
+        ErrorKind::StorageFull => tr(
+            loc,
+            "存储空间不足，未能完成导出。",
+            "There is not enough space to finish the export.",
+        ),
+        _ if writing => tr(
+            loc,
+            "无法确认全部截图已写入，请检查目标目录。",
+            "Could not verify all screenshots. Check the destination folder.",
+        ),
+        _ => tr(
+            loc,
+            "请选择自己拥有的可写目录，路径中不能包含符号链接或上级目录。",
+            "Choose a writable folder you own, without symbolic links or parent directory components.",
+        ),
+    }
+}
+
+pub(crate) async fn render_gallery(shell: &StudioShell, out_dir: PathBuf) -> Result<(), String> {
+    let loc = UiLocale::from_env();
+    let interrupted = tr(
+        loc,
+        "写入任务中断，未能确认导出。",
+        "The writer stopped before it could verify the export.",
+    );
+    let mut gallery = gio::spawn_blocking(move || Gallery::open(&out_dir))
+        .await
+        .map_err(|_| interrupted)?
+        .map_err(|err| file_error(loc, &err, false))?;
+
     shell
         .window
         .set_size_request(STUDIO_WINDOW_WIDTH, STUDIO_WINDOW_HEIGHT);
     shell.window.set_resizable(false);
-    // Disable both outer and inner sub-tab stack crossfade transitions during screenshot capture
-    // so rapid sequential sub-tab shots never capture mid-fade ghosting.
-    {
-        let mut cfg = runtime.theme_state.borrow_mut();
-        cfg.reduced_motion = true;
-        cfg.recompute();
-    }
-    let snap = runtime.theme_state.borrow().clone();
     shell.coord.set_reduced_motion(true);
-    shell.coord.notify_theme_changed(&snap);
     shell
         .stack
         .set_transition_type(gtk4::StackTransitionType::None);
+    // Avoid accidental clicks or key bindings when the compositor focuses
+    // this temporary window. This keeps demo state stable across the series.
+    let guard = gtk4::EventControllerLegacy::new();
+    guard.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    guard.connect_event(|_, _| glib::Propagation::Stop);
+    shell.window.add_controller(guard);
+    shell.window.set_visible(true);
 
-    let paintable = gtk4::WidgetPaintable::new(Some(&shell.window));
-
-    let steps: Vec<ScreenshotStep> = vec![
-        (
-            "studio-00-home-zh.png",
-            Box::new(|s, _| {
-                s.set_locale(UiLocale::ZhCn);
-                s.switch_tab(StudioTab::Home);
-            }),
-        ),
-        (
-            "studio-01-appearance-zh.png",
-            Box::new(|s, _| {
-                s.set_locale(UiLocale::ZhCn);
-                s.switch_tab(StudioTab::Appearance);
-            }),
-        ),
-        (
-            "studio-02-appearance-en.png",
-            Box::new(|s, _| {
-                s.set_locale(UiLocale::EnUs);
-                s.switch_tab(StudioTab::Appearance);
-            }),
-        ),
-        (
-            "studio-03-wallpapers-workshop.png",
-            Box::new(|s, _| {
-                s.set_locale(UiLocale::ZhCn);
-                s.switch_tab(StudioTab::Wallpapers);
-            }),
-        ),
-        (
-            "studio-04-display-input.png",
-            Box::new(|s, _| s.switch_tab(StudioTab::DisplayInput)),
-        ),
-        (
-            "studio-05-audio-capture.png",
-            Box::new(|s, _| {
-                s.switch_tab(StudioTab::AudioCapture);
-                s.coord.reveal_card_subtab_silent("audio-master");
-            }),
-        ),
-        (
-            "studio-05b-audio-mixer.png",
-            Box::new(|s, _| {
-                s.switch_tab(StudioTab::AudioCapture);
-                s.coord.reveal_card_subtab_silent("audio-input-quantum");
-            }),
-        ),
-        (
-            "studio-05c-audio-capture-rec.png",
-            Box::new(|s, _| {
-                s.switch_tab(StudioTab::AudioCapture);
-                s.coord.reveal_card_subtab_silent("capture-center");
-            }),
-        ),
-        (
-            "studio-05d-audio-ocr-colors.png",
-            Box::new(|s, _| {
-                s.switch_tab(StudioTab::AudioCapture);
-                s.coord.reveal_card_subtab_silent("capture-ocr-swatches");
-            }),
-        ),
-        (
-            "studio-05e-audio-devices-en.png",
-            Box::new(|s, _| {
-                s.set_locale(UiLocale::EnUs);
-                s.switch_tab(StudioTab::AudioCapture);
-                s.coord.reveal_card_subtab_silent("audio-master");
-            }),
-        ),
-        (
-            "studio-06-network-remote.png",
-            Box::new(|s, _| {
-                s.set_locale(UiLocale::ZhCn);
-                s.switch_tab(StudioTab::NetworkRemote);
-            }),
-        ),
-        (
-            "studio-07-performance-gaming.png",
-            Box::new(|s, _| s.switch_tab(StudioTab::PerformanceGaming)),
-        ),
-        (
-            "studio-08-storage-services.png",
-            Box::new(|s, _| s.switch_tab(StudioTab::StorageServices)),
-        ),
-        (
-            "studio-09-packages-security.png",
-            Box::new(|s, _| s.switch_tab(StudioTab::PackagesSecurity)),
-        ),
-        (
-            "studio-10-notifications-keybinds.png",
-            Box::new(|s, _| s.switch_tab(StudioTab::NotificationsKeybinds)),
-        ),
-        (
-            "studio-11-configs-audit-zh.png",
-            Box::new(|s, _| s.switch_tab(StudioTab::ConfigsAudit)),
-        ),
-        (
-            "studio-12-configs-audit-en.png",
-            Box::new(|s, _| {
-                s.set_locale(UiLocale::EnUs);
-                s.switch_tab(StudioTab::ConfigsAudit);
-            }),
-        ),
-    ];
-
-    let steps_rc = Rc::new(steps);
-    let idx_cell = Rc::new(Cell::new(0_usize));
-    let wait_ticks = Rc::new(Cell::new(0_u32));
-    // Wait until GTK's `WidgetPaintable::invalidate-contents` fires (or fallback tick budget)
-    // after each tab/sub-tab switch so screenshots never capture a stale cached frame.
-    let contents_dirty = Rc::new(Cell::new(false));
-    {
-        let dirty_flag = Rc::clone(&contents_dirty);
-        paintable.connect_invalidate_contents(move |_| {
-            dirty_flag.set(true);
-        });
+    for step in steps() {
+        let texture = capture(shell, step).await.ok_or_else(|| {
+            format!(
+                "{} {}",
+                tr(loc, "未等到页面完成绘制", "Page did not finish painting"),
+                step.name
+            )
+        })?;
+        // Immutable GdkTexture is Send + Sync. Never send the renderer or
+        // a GTK widget to the worker, even on software-rendered displays.
+        gallery = gio::spawn_blocking(move || {
+            let bytes = texture.save_to_png_bytes();
+            gallery.collect(step, bytes.as_ref()).ok().map(|()| gallery)
+        })
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| {
+            format!(
+                "{} {}",
+                tr(
+                    loc,
+                    "页面重复或无法编码",
+                    "Duplicate page or PNG encoding error"
+                ),
+                step.name
+            )
+        })?;
     }
-    let settle_ticks = Rc::new(Cell::new(0_u32));
-    let app_c = app.clone();
-    let shell_c = shell.clone();
-    let rt_c = runtime.clone();
-    let startup_sid: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
-    let tick_sid: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
-    let destroyed = Rc::new(Cell::new(false));
-    {
-        let destroyed_d = Rc::clone(&destroyed);
-        let startup_d = Rc::clone(&startup_sid);
-        let tick_d = Rc::clone(&tick_sid);
-        shell.window.connect_destroy(move |_| {
-            destroyed_d.set(true);
-            let s_sid = startup_d.borrow_mut().take();
-            if let Some(sid) = s_sid {
-                sid.remove();
-            }
-            let t_sid = tick_d.borrow_mut().take();
-            if let Some(sid) = t_sid {
-                sid.remove();
-            }
-        });
+    if !shell.window.is_mapped() {
+        return Err(tr(loc, "导出窗口已关闭。", "The export window closed.").into());
     }
-
-    let startup_cb = Rc::clone(&startup_sid);
-    let tick_cb = Rc::clone(&tick_sid);
-    let destroyed_cb = Rc::clone(&destroyed);
-    let sid = glib::timeout_add_local_once(Duration::from_millis(320), move || {
-        *startup_cb.borrow_mut() = None;
-        if destroyed_cb.get() {
-            return;
-        }
-        if let Some((_, prep)) = steps_rc.first() {
-            contents_dirty.set(false);
-            settle_ticks.set(0);
-            prep(&shell_c, &rt_c);
-            GtkWindowExt::set_focus(&shell_c.window, gtk4::Widget::NONE);
-            shell_c.window.queue_resize();
-            shell_c.window.queue_draw();
-        }
-
-        let steps_loop = Rc::clone(&steps_rc);
-        let idx_loop = Rc::clone(&idx_cell);
-        let wait_loop = Rc::clone(&wait_ticks);
-        let dirty_loop = Rc::clone(&contents_dirty);
-        let settle_loop = Rc::clone(&settle_ticks);
-        let app_loop = app_c.clone();
-        let shell_loop = shell_c.clone();
-        let rt_loop = rt_c.clone();
-        let dir_loop = out_dir.clone();
-        let paintable_loop = paintable.clone();
-        let tick_loop = Rc::clone(&tick_cb);
-        let destroyed_loop = Rc::clone(&destroyed_cb);
-
-        let t_sid = glib::timeout_add_local(Duration::from_millis(85), move || {
-            if destroyed_loop.get() {
-                *tick_loop.borrow_mut() = None;
-                return glib::ControlFlow::Break;
-            }
-            let cur = idx_loop.get();
-            let Some((filename, _)) = steps_loop.get(cur) else {
-                // Clear the slot before `window.close()` so a synchronous `destroy` signal
-                // cannot call `SourceId::remove()` on the currently firing callback.
-                *tick_loop.borrow_mut() = None;
-                shell_loop.window.close();
-                app_loop.quit();
-                return glib::ControlFlow::Break;
-            };
-
-            let ticks = settle_loop.get() + 1;
-            settle_loop.set(ticks);
-            // Wait at least 2 ticks AND either a fresh paintable invalidation or 4 ticks (~340ms)
-            // so Stack/locale rebuilds always finish laying out and painting before snapshot.
-            if ticks < 2 || (!dirty_loop.get() && ticks < 4) {
-                shell_loop.window.queue_draw();
-                return glib::ControlFlow::Continue;
-            }
-
-            let dst = dir_loop.join(filename);
-            match try_capture_window_to_png(&shell_loop.window, &paintable_loop, &dst) {
-                Ok(Some((w, h))) => {
-                    println!("RENDERED: {} ({w}x{h})", dst.display());
-                    wait_loop.set(0);
-                    dirty_loop.set(false);
-                    settle_loop.set(0);
-                }
-                Ok(None) => {
-                    let tries = wait_loop.get() + 1;
-                    wait_loop.set(tries);
-                    if tries > 35 {
-                        eprintln!("ERROR timeout waiting for RenderNode on {}", dst.display());
-                        std::process::exit(1);
-                    }
-                    return glib::ControlFlow::Continue;
-                }
-                Err(err) => {
-                    eprintln!("ERROR rendering {}: {err}", dst.display());
-                    std::process::exit(1);
-                }
-            }
-
-            let next = cur + 1;
-            idx_loop.set(next);
-            if let Some((_, next_prep)) = steps_loop.get(next) {
-                dirty_loop.set(false);
-                settle_loop.set(0);
-                next_prep(&shell_loop, &rt_loop);
-                GtkWindowExt::set_focus(&shell_loop.window, gtk4::Widget::NONE);
-                shell_loop.window.queue_resize();
-                shell_loop.window.queue_draw();
-                glib::ControlFlow::Continue
-            } else {
-                // Clear the slot before `window.close()` so a synchronous `destroy` signal
-                // cannot call `SourceId::remove()` on the currently firing callback.
-                *tick_loop.borrow_mut() = None;
-                shell_loop.window.close();
-                app_loop.quit();
-                glib::ControlFlow::Break
-            }
-        });
-        *tick_cb.borrow_mut() = Some(t_sid);
-    });
-    *startup_sid.borrow_mut() = Some(sid);
+    gio::spawn_blocking(move || gallery.publish())
+        .await
+        .map_err(|_| interrupted)?
+        .map_err(|err| file_error(loc, &err, true))?;
+    println!(
+        "{} {}",
+        tr(loc, "已导出页面截图", "Page screenshots exported"),
+        steps().count()
+    );
+    Ok(())
 }
-

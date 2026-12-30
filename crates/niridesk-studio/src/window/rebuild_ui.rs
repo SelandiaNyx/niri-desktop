@@ -124,7 +124,7 @@ pub(super) fn build_rebuild_all_fn(ctx: RebuildUiCtx<'_>) -> Rc<dyn Fn()> {
             // 1. Update shell chrome copy in active single-language `UiLocale`
             win.set_title(Some(format_window_title(loc)));
             if let Some(w) = hdr_brand_w.upgrade() {
-                w.set_text("NiriDesk Studio");
+                w.set_text(super::brand(rt_r.gallery, loc));
             }
             if let Some(w) = niri_badge_w.upgrade() {
                 let clean_ver = data

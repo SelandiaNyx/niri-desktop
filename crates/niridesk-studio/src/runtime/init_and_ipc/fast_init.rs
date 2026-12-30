@@ -9,13 +9,11 @@ use std::sync::{Arc, Mutex};
 use niridesk_ipc::{ShellStateSnapshot, default_socket_path};
 use niridesk_sys::{
     AppearanceDocument, ArchPackageReport, AudioController, AudioSnapshot, BluetoothSnapshot,
-    ConfigFilesManager, ContainerVirtReport, CpuTopologyInfo,
-    GamingSchedulerStatus, LanguageConfigFile,
-    MangoHudPosition, MangoHudPreset, MangoHudStatus, NiriClient, NiriSnapshotManager,
-    RemoteSecurityReport, ScreenRecorderController,
-    StorageOverview, UserCacheInspection, WallpaperBackendController, WallpaperStateFile,
-    default_mangohud_config_path, load_user_desktop_state,
-    read_system_timezone, state_root_dir,
+    ConfigFilesManager, ContainerVirtReport, CpuTopologyInfo, GamingSchedulerStatus,
+    LanguageConfigFile, MangoHudPosition, MangoHudPreset, MangoHudStatus, NiriClient,
+    NiriSnapshotManager, RemoteSecurityReport, ScreenRecorderController, StorageOverview,
+    UserCacheInspection, WallpaperBackendController, WallpaperStateFile,
+    default_mangohud_config_path, load_user_desktop_state, read_system_timezone, state_root_dir,
 };
 
 use crate::runtime::hydrate::build_fast_seed_wallpaper_library;
@@ -36,17 +34,54 @@ impl StudioRuntime {
     }
 
     pub(crate) fn prepare_in(read_only_mode: bool, workers: Arc<StudioWorkers>) -> PreparedStudio {
+        Self::prepare_with(read_only_mode, workers, false)
+    }
+
+    /// A public illustration must not depend on the user's current sessions,
+    /// favorite files, per-application environment, device names or locale.
+    pub(crate) fn prepare_gallery() -> std::io::Result<PreparedStudio> {
+        Ok(Self::prepare_with(true, StudioWorkers::start()?, true))
+    }
+
+    fn prepare_with(
+        read_only_mode: bool,
+        workers: Arc<StudioWorkers>,
+        gallery: bool,
+    ) -> PreparedStudio {
         let state_dir = state_root_dir();
-        let user_state = load_user_desktop_state();
+        let user_state = if gallery {
+            Default::default()
+        } else {
+            load_user_desktop_state()
+        };
         // A malformed file may fall back for display only. Retain no write
         // authority unless the actual snapshot was checked on this worker.
-        let appearance = AppearanceDocument::open_in(&state_dir).ok();
-        let app_file = appearance.as_ref().map(|doc| doc.values().clone()).unwrap_or_default();
-        let lang_file = LanguageConfigFile::load_from(&LanguageConfigFile::default_path());
-        let wp_state = WallpaperStateFile::load_default();
+        let appearance = if gallery {
+            None
+        } else {
+            AppearanceDocument::open_in(&state_dir).ok()
+        };
+        let app_file = appearance
+            .as_ref()
+            .map(|doc| doc.values().clone())
+            .unwrap_or_default();
+        let lang_file = if gallery {
+            LanguageConfigFile::default()
+        } else {
+            LanguageConfigFile::load_from(&LanguageConfigFile::default_path())
+        };
+        let wp_state = if gallery {
+            WallpaperStateFile::default()
+        } else {
+            WallpaperStateFile::load_default()
+        };
 
         let socket_path = default_socket_path();
-        let niri = NiriClient::from_env().ok();
+        let niri = if gallery {
+            None
+        } else {
+            NiriClient::from_env().ok()
+        };
         let audio = AudioController::new(app_file.audio_overamp);
 
         // The launch directory may contain an unrelated project or an
@@ -74,10 +109,18 @@ impl StudioRuntime {
         // Private configuration archives load only inside the backup card.
         let color_swatches = Vec::new();
         let notification_rules = Vec::new();
-        let applications = crate::runtime::applications::Seed::load(&state_dir);
+        let applications = if gallery {
+            Default::default()
+        } else {
+            crate::runtime::applications::Seed::load(&state_dir)
+        };
         let optional_tools = Vec::new();
 
-        let system_timezone = read_system_timezone();
+        let system_timezone = if gallery {
+            String::from("UTC")
+        } else {
+            read_system_timezone()
+        };
         let (clock_sync_system_tz, clock_timezone, available_timezones) =
             super::clock_seed::prepare(
                 &system_timezone,
@@ -108,7 +151,11 @@ impl StudioRuntime {
             ..ShellStateSnapshot::default()
         };
 
-        let fast_wallpapers = build_fast_seed_wallpaper_library(&wp_state, &user_state);
+        let fast_wallpapers = if gallery {
+            Default::default()
+        } else {
+            build_fast_seed_wallpaper_library(&wp_state, &user_state)
+        };
 
         let initial = StudioInitialData {
             user_state,
@@ -133,7 +180,11 @@ impl StudioRuntime {
             gaming_sched: GamingSchedulerStatus::default(),
             mangohud: MangoHudStatus {
                 installed: false,
-                config_path: default_mangohud_config_path(),
+                config_path: if gallery {
+                    PathBuf::new()
+                } else {
+                    default_mangohud_config_path()
+                },
                 config_exists: false,
                 active_preset: MangoHudPreset::Horizontal,
                 position: MangoHudPosition::TopLeft,
@@ -142,11 +193,7 @@ impl StudioRuntime {
             telemetry: None,
             top_cpu_procs: Vec::new(),
             cpu_topology: CpuTopologyInfo::default(),
-            storage_overview: StorageOverview {
-                mounts: Vec::new(),
-                nvme_thermals: Vec::new(),
-                removable_drives: Vec::new(),
-            },
+            storage_overview: StorageOverview::default(),
             cache_inspection: UserCacheInspection {
                 thumbnails_path: PathBuf::from("~/.cache/thumbnails"),
                 thumbnails_bytes: 0,
@@ -194,6 +241,7 @@ impl StudioRuntime {
 
         PreparedStudio {
             applications,
+            gallery,
             read_only_mode,
             services,
             theme: theme_cfg,

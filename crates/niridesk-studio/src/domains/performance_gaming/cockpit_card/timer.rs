@@ -108,7 +108,7 @@ pub(super) fn attach_telemetry_timer(
                         tokio::task::spawn_blocking(move || {
                             hw.lock().ok().and_then(|mut g| {
                                 g.get_or_insert_with(niridesk_sys::HardwareMonitor::new)
-                                    .sample()
+                                    .sample_for_studio()
                                     .ok()
                             })
                         })

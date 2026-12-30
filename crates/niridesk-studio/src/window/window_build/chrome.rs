@@ -54,6 +54,7 @@ pub(super) fn build_studio_chrome(
     init_cfg: &ActiveThemeConfig,
     initial: &StudioInitialData,
     initial_tab: StudioTab,
+    gallery: bool,
 ) -> StudioChrome {
     let init_loc = init_cfg.locale;
     let (init_w, init_h) = compute_adaptive_window_size();
@@ -108,7 +109,7 @@ pub(super) fn build_studio_chrome(
     header_bar.add_css_class("nd-studio-headerbar");
 
     let header_title_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let hdr_brand = gtk4::Label::new(Some("NiriDesk Studio"));
+    let hdr_brand = gtk4::Label::new(Some(super::super::brand(gallery, init_loc)));
     hdr_brand.add_css_class("nd-overline");
     let hdr_sep = gtk4::Label::new(Some("/"));
     hdr_sep.add_css_class("nd-caption");

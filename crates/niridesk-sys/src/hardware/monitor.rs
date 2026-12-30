@@ -68,13 +68,28 @@ impl HardwareMonitor {
 
     /// Capture a system snapshot, including optional GPU telemetry.
     pub fn sample(&mut self) -> Result<SystemTelemetrySnapshot, HardwareError> {
+        self.sample_with_sensors(true)
+    }
+
+    /// Studio has its own explicitly confirmed, per-drive sensor path.
+    /// Opening a window or visiting the performance page must never wake
+    /// a drive for a temperature that the dashboard does not even show.
+    pub fn sample_for_studio(&mut self) -> Result<SystemTelemetrySnapshot, HardwareError> {
+        self.sample_with_sensors(false)
+    }
+
+    fn sample_with_sensors(&mut self, sensors: bool) -> Result<SystemTelemetrySnapshot, HardwareError> {
         let cpu = self.sample_cpu()?;
         let memory = sample_memory()?;
         // The dashboard only shows root usage. The storage view separately
         // enumerates actual mounts. Sampling guessed paths here can block
         // on a user automount or force a sleeping data disk to spin up.
         let disks = sample_disk_statvfs("/").into_iter().collect();
-        let nvme_temps = sample_nvme_and_dimm_thermals();
+        let nvme_temps = if sensors {
+            sample_nvme_and_dimm_thermals()
+        } else {
+            Vec::new()
+        };
         let gpus = self.graphics.sample();
         let network = self.sample_network();
 

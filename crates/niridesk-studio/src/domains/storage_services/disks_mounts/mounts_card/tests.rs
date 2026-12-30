@@ -7,11 +7,12 @@ use niridesk_design::{tr, validate_single_language_copy};
 use niridesk_ipc::UiLocale;
 use niridesk_sys::DiskTelemetry;
 
+use super::super::smart_fstab_card::{format_nvme_temp_pill, format_sensor_tooltip};
 use super::grouping::{
     MAX_DISPLAY_FIELD_CHARS, MAX_DISPLAY_PATH_CHARS, MAX_ERROR_DISPLAY_CHARS,
-    count_unique_filesystems, format_hero_badge, format_mount_subtitle, format_nvme_temp_pill,
-    format_removable_display_name, format_sensor_tooltip, group_mounts_by_device,
-    sanitize_display_text, sanitize_usage_percent,
+    count_unique_filesystems, format_hero_badge, format_mount_subtitle,
+    format_removable_display_name, group_mounts_by_device, sanitize_display_text,
+    sanitize_usage_percent,
 };
 
 const ALL_17_BIDI: [char; 17] = [
@@ -65,10 +66,7 @@ fn group_mounts_deduplicates_btrfs_subvolumes_and_prefers_root() {
     assert_eq!(grouped.len(), 2);
     assert_eq!(count_unique_filesystems(&mounts), 2);
     assert_eq!(grouped[0].primary.mount_point, PathBuf::from("/"));
-    assert_eq!(
-        grouped[0].sub_mounts,
-        vec!["/", "/.snapshots", "/home"]
-    );
+    assert_eq!(grouped[0].sub_mounts, vec!["/", "/.snapshots", "/home"]);
     assert_eq!(grouped[1].primary.mount_point, PathBuf::from("/boot"));
     assert_eq!(grouped[1].sub_mounts, vec!["/boot"]);
 }
@@ -117,11 +115,11 @@ fn format_hero_badge_preserves_units_suffix_in_both_locales() {
     );
     assert_eq!(
         format_hero_badge("5 Disks · 12 Units", &mounts, UiLocale::EnUs),
-        "2 Disks · 12 Units"
+        "2 filesystems · 12 Units"
     );
     assert_eq!(
         format_hero_badge("5 Disks", &mounts, UiLocale::EnUs),
-        "2 Disks"
+        "2 filesystems"
     );
 }
 
@@ -168,53 +166,30 @@ fn mounts_card_copy_passes_single_language_audit() {
         for s in [
             tr(
                 loc,
-                "磁盘分区、NVMe 温度与移动存储",
-                "Disk Partitions, NVMe Thermals & Removable Drives",
+                "本地分区与移动存储",
+                "Local filesystems and removable drives",
+            ),
+            tr(loc, "刷新列表", "Refresh list"),
+            tr(
+                loc,
+                "未发现可单独识别的本地挂载点。",
+                "No uniquely identified local mounts.",
             ),
             tr(
                 loc,
-                "实时监控各文件系统空间使用率与固态硬盘温度，安全挂载或弹出 UDisks2 外接设备。",
-                "Track partition capacity and NVMe temperatures, and mount or eject removable USB/NVMe media via UDisks2.",
+                "展开全部子卷与共享挂载点",
+                "All Subvolume & Shared Mount Points",
             ),
-            tr(loc, "刷新磁盘", "Refresh"),
-            tr(
-                loc,
-                "系统核心分区受写保护，仅移动设备支持卸载弹出。",
-                "System partitions are protected; only removable media can be unmounted.",
-            ),
-            tr(
-                loc,
-                "暂无已挂载的本地文件系统分区（可点击右上角刷新重试）。",
-                "No active local filesystem mount points detected (click Refresh to retry).",
-            ),
-            tr(loc, "展开全部子卷与共享挂载点", "All Subvolume & Shared Mount Points"),
-            tr(
-                loc,
-                "当前未插入可移动 USB 或外置存储设备（插入后支持 UDisks2 一键挂载与安全弹出）。",
-                "No removable USB or external drives detected (UDisks2 mount and eject appear automatically when connected).",
-            ),
-            tr(loc, "安全弹出", "Eject"),
-            tr(loc, "挂载设备", "Mount"),
-            tr(loc, "只读预览模式", "Read-only preview"),
-            tr(
-                loc,
-                "安全卸载并弹出此可移动存储设备",
-                "Safely unmount and eject this removable drive",
-            ),
-            tr(
-                loc,
-                "挂载此可移动存储设备以供文件访问",
-                "Mount this removable drive for file access",
-            ),
-            tr(loc, "已安全卸载移动设备。", "Device ejected safely."),
+            tr(loc, "读取用量", "Check usage"),
+            tr(loc, "核查", "Review"),
+            tr(loc, "卸载分区", "Unmount"),
+            tr(loc, "只读挂载", "Read only"),
+            tr(loc, "读写挂载", "Read and write"),
             tr(loc, "未命名挂载点", "Unnamed mount"),
-            tr(loc, "未知移动设备", "Unknown removable drive"),
-            tr(loc, "已挂载移动设备。", "Removable drive mounted."),
-            tr(loc, "移动设备操作失败。", "Removable drive action failed."),
             tr(
                 loc,
-                "请确认没有正在进行的文件拷贝或打开的文件，卸载后即可安全拔出设备。是否继续？",
-                "Make sure no files are actively being written to this drive before unmounting. Continue?",
+                "已卸载此分区。其他分区可能仍在使用。",
+                "Volume unmounted. Other partitions may still be in use.",
             ),
         ] {
             assert_eq!(
@@ -265,7 +240,11 @@ fn non_finite_floats_are_clamped_and_formatted_safely() {
 
 #[test]
 fn formatters_sanitize_hostile_device_label_sensor_and_badge_text() {
-    let hostile = disk("/mnt/x", "\u{202E}/dev/nvme0n1p2\x07", "btrfs\u{2060}\n\x1b");
+    let hostile = disk(
+        "/mnt/x",
+        "\u{202E}/dev/nvme0n1p2\x07",
+        "btrfs\u{2060}\n\x1b",
+    );
     assert_eq!(
         format_mount_subtitle(&hostile, 1, UiLocale::EnUs).as_deref(),
         Some("btrfs · nvme0n1p2")
@@ -285,12 +264,16 @@ fn formatters_sanitize_hostile_device_label_sensor_and_badge_text() {
     assert_eq!(format_sensor_tooltip("\u{202E}", " \t\x00"), None);
     let mounts = vec![disk("/", "/dev/nvme0n1p2", "btrfs")];
     assert_eq!(
-        format_hero_badge("1 Disks · \u{202E}\x07\n", &mounts, UiLocale::EnUs),
-        "1 Disks"
+        format_hero_badge("1 filesystem · \u{202E}\x07\n", &mounts, UiLocale::EnUs),
+        "1 filesystem"
     );
     assert_eq!(
-        format_hero_badge("1 Disks · \u{202E}12\tUnits\x07", &mounts, UiLocale::EnUs),
-        "1 Disks · 12 Units"
+        format_hero_badge(
+            "1 filesystem · \u{202E}12\tUnits\x07",
+            &mounts,
+            UiLocale::EnUs
+        ),
+        "1 filesystem · 12 Units"
     );
 }
 
@@ -331,7 +314,12 @@ fn unicode_matrix_17_bidi_65_controls_18_ws_across_formatters() {
 
     for ch in ALL_17_BIDI {
         let s = format!("x{ch}y");
-        assert_eq!(sanitize_display_text(&s, 32), "xy", "bidi U+{:04X}", ch as u32);
+        assert_eq!(
+            sanitize_display_text(&s, 32),
+            "xy",
+            "bidi U+{:04X}",
+            ch as u32
+        );
         assert_eq!(
             format_sensor_tooltip(&ch.to_string(), "lbl"),
             Some("lbl".to_string()),
@@ -417,15 +405,21 @@ fn group_mounts_edge_cases_whitespace_trim_unicode_paths_and_blank_dedup() {
 #[test]
 fn format_hero_badge_handles_empty_multiple_separators_and_long_suffix() {
     let mounts: Vec<DiskTelemetry> = vec![];
-    assert_eq!(format_hero_badge("", &mounts, UiLocale::EnUs), "0 Disks");
-    assert_eq!(format_hero_badge("", &mounts, UiLocale::ZhCn), "0 个文件系统");
+    assert_eq!(
+        format_hero_badge("", &mounts, UiLocale::EnUs),
+        "0 filesystems"
+    );
+    assert_eq!(
+        format_hero_badge("", &mounts, UiLocale::ZhCn),
+        "0 个文件系统"
+    );
     assert_eq!(
         format_hero_badge("3 Disks · ", &mounts, UiLocale::EnUs),
-        "0 Disks"
+        "0 filesystems"
     );
     assert_eq!(
         format_hero_badge("3 Disks · 7 Units · Extra", &mounts, UiLocale::EnUs),
-        "0 Disks · 7 Units · Extra"
+        "0 filesystems · 7 Units · Extra"
     );
     let long_suffix = format!("3 Disks · {}", "U".repeat(MAX_DISPLAY_FIELD_CHARS + 20));
     let badge = format_hero_badge(&long_suffix, &mounts, UiLocale::EnUs);
@@ -479,7 +473,10 @@ fn format_mount_subtitle_and_removable_name_boundaries_and_truncation() {
 
     // Removable display name empty/one-sided/max-length truncation.
     assert_eq!(format_removable_display_name("", ""), "");
-    assert_eq!(format_removable_display_name("Archive", "\u{202E}\x00"), "Archive");
+    assert_eq!(
+        format_removable_display_name("Archive", "\u{202E}\x00"),
+        "Archive"
+    );
     let long_label = "L".repeat(MAX_DISPLAY_FIELD_CHARS + 10);
     let long_dev = format!("/dev/{}", "d".repeat(MAX_DISPLAY_PATH_CHARS + 10));
     let combined = format_removable_display_name(&long_label, &long_dev);
@@ -524,4 +521,14 @@ fn float_helpers_handle_subnormals_extremes_and_rounding() {
     assert_eq!(format_nvme_temp_pill(42.6), "NVMe 43°C");
     assert!(format_nvme_temp_pill(f32::MAX).starts_with("NVMe "));
     assert!(format_nvme_temp_pill(f32::MIN).starts_with("NVMe -"));
+}
+
+#[test]
+fn unavailable_mount_list_is_distinct_from_a_confirmed_empty_list() {
+    for loc in UiLocale::ALL {
+        let mut view = niridesk_sys::StorageOverview::default();
+        assert!(!super::mount_summary("", &view, loc).starts_with('0'));
+        view.mounts_available = true;
+        assert!(super::mount_summary("", &view, loc).starts_with('0'));
+    }
 }

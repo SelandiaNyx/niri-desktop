@@ -241,6 +241,20 @@ impl Directory {
         Ok(stamp)
     }
 
+    /// Check for a free basename without opening a conflicting object for
+    /// reading. O_PATH with O_NOFOLLOW also observes dangling symlinks and
+    /// never invokes a device driver, waits on a FIFO or reads another file.
+    /// This observation is advisory. Publication still uses RENAME_NOREPLACE.
+    pub fn require_absent(&self, name: &OsStr) -> io::Result<()> {
+        basename(name)?;
+        let flags = OFlags::PATH | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+        match openat(&self.file, name, flags, Mode::empty()) {
+            Err(Errno::NOENT) => Ok(()),
+            Err(e) => Err(e.into()),
+            Ok(_) => Err(changed()),
+        }
+    }
+
     pub fn read(&self, name: &OsStr, limit: usize) -> io::Result<Option<Snapshot>> {
         basename(name)?;
         let flags =

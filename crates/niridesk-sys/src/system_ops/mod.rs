@@ -5,7 +5,7 @@
 //! - `notification_rules`: SwayNC-compatible bounded-backtracking notification regex rule engine.
 //! - `gaming_and_affinity`: Zero-spawn `/proc` task sampler, per-app GPU routing, CPU topology
 //!   & affinity (`sched_setaffinity`), Waydroid LXC cgroup pinning, `scx`/`gamemode`, and MangoHud.
-//! - `storage_and_packages`: `systemd` / `journalctl`, `/proc/mounts` + UDisks2 storage control,
+//! - `storage_and_packages`: `systemd` / `journalctl`, mountinfo and reviewed UDisks2 storage control,
 //!   symlink-safe cache cleaner, `pacman`/AUR read-only inventory, containers, and firewall probes.
 //! - `bootstrap_tier`: 3-tier official-repo bootstrap profile metadata (`lite`/`standard`/`full`).
 //! - `config_manager`: Categorized user & `/etc` config catalog, LCS unified diff, syntax checks,
@@ -234,5 +234,5 @@ pub use storage_and_packages::{
     parse_journalctl_json_lines, parse_pacman_desc_entry, parse_ufw_conf_enabled,
     probe_arch_packages, probe_containers_and_virt, probe_remote_and_security,
     probe_storage_overview, query_journalctl_logs, sanitize_journal_message, systemctl_is_active,
-    udisks2_mount_removable, udisks2_unmount_removable, unescape_proc_mounts_field,
+    unescape_proc_mounts_field,
 };

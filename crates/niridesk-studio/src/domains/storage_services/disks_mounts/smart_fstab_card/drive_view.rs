@@ -17,7 +17,11 @@ fn details(row: &Device, loc: UiLocale) -> String {
         parts.push(format_bytes_compact(row.size_bytes));
     }
     if let Some(temp) = row.temp_c.filter(|t| t.is_finite()) {
-        parts.push(format!("{temp:.0}°C"));
+        parts.push(if row.media_kind == DriveMediaKind::NvmeSsd {
+            format_nvme_temp_pill(temp)
+        } else {
+            format!("{temp:.0}°C")
+        });
     }
     if let Some(wear) = row.nvme_wear_percent_used {
         parts.push(format!("{} {wear}%", tr(loc, "已用寿命", "Wear")));
@@ -34,10 +38,11 @@ fn details(row: &Device, loc: UiLocale) -> String {
     if let Some(errors) = row.media_errors {
         parts.push(format!("{} {errors}", tr(loc, "介质错误", "Media errors")));
     }
-    if let Some(link) = &row.pcie_link_speed {
-        parts.push(link.clone());
-    } else if !row.transport.is_empty() {
-        parts.push(row.transport.to_ascii_uppercase());
+    if let Some(link) = format_sensor_tooltip(
+        &row.transport.to_ascii_uppercase(),
+        row.pcie_link_speed.as_deref().unwrap_or(""),
+    ) {
+        parts.push(link);
     }
     if let Some(rev) = &row.firmware_rev {
         parts.push(format!("{} {rev}", tr(loc, "固件", "Firmware")));

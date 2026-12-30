@@ -1,7 +1,7 @@
 //! Pure backing-device mount grouping and text formatting helpers for `"storage-mounts"`.
 //!
 //! Deduplicates Btrfs subvolumes and bind mounts across any Arch Linux storage layout by
-//! grouping `/proc/mounts` entries by backing block device (Rule 1), falling back to the
+//! grouping `/proc/self/mountinfo` entries by backing block device (Rule 1), falling back to the
 //! mountpoint path when the source device string is empty. Contains no GTK dependencies so
 //! all grouping and formatting invariants stay directly unit-testable.
 
@@ -12,7 +12,7 @@ use niridesk_sys::DiskTelemetry;
 pub(super) const MAX_DISPLAY_FIELD_CHARS: usize = 128;
 /// Upper bound on displayed mountpoint and block-device paths.
 pub(super) const MAX_DISPLAY_PATH_CHARS: usize = 256;
-/// Upper bound on displayed UDisks2 error messages.
+/// Upper bound on displayed cache-cleaner error messages.
 pub(in crate::domains::storage_services) const MAX_ERROR_DISPLAY_CHARS: usize = 160;
 
 use crate::domains::sanitize::is_bidi_or_invisible_format;
@@ -25,28 +25,6 @@ pub(super) fn sanitize_usage_percent(raw: f32) -> f32 {
     }
     let clamped = raw.clamp(0.0, 100.0);
     if clamped == 0.0 { 0.0 } else { clamped }
-}
-
-/// Format an NVMe temperature pill, falling back safely for non-finite readings.
-pub(super) fn format_nvme_temp_pill(temp_c: f32) -> String {
-    if temp_c.is_finite() {
-        let normalized = if temp_c == 0.0 { 0.0 } else { temp_c };
-        format!("NVMe {normalized:.0}°C")
-    } else {
-        "NVMe --°C".to_string()
-    }
-}
-
-/// Build a sanitized tooltip string for an NVMe thermal pill, omitting empty segments.
-pub(super) fn format_sensor_tooltip(subsystem: &str, label: &str) -> Option<String> {
-    let sub = sanitize_display_text(subsystem, MAX_DISPLAY_FIELD_CHARS);
-    let lbl = sanitize_display_text(label, MAX_DISPLAY_FIELD_CHARS);
-    match (sub.is_empty(), lbl.is_empty()) {
-        (true, true) => None,
-        (false, true) => Some(sub),
-        (true, false) => Some(lbl),
-        (false, false) => Some(format!("{sub} · {lbl}")),
-    }
 }
 
 /// A group of mount entries sharing the same backing block device (or mountpoint fallback).
@@ -62,7 +40,7 @@ pub(in crate::domains::storage_services) fn count_unique_filesystems(
     group_mounts_by_device(mounts).len()
 }
 
-/// Group `/proc/mounts` entries by backing block device, preferring `/` then the shortest
+/// Group `/proc/self/mountinfo` entries by backing block device, preferring `/` then the shortest
 /// mountpoint path as the primary row. `sub_mounts` is sorted and deduplicated.
 pub(super) fn group_mounts_by_device(mounts: &[DiskTelemetry]) -> Vec<GroupedFilesystem<'_>> {
     let mut groups: Vec<(String, Vec<&DiskTelemetry>)> = Vec::new();
@@ -116,7 +94,8 @@ pub(super) fn format_hero_badge(
     let fs_cnt = count_unique_filesystems(mounts);
     let mount_head = match locale {
         UiLocale::ZhCn => format!("{fs_cnt} 个文件系统"),
-        UiLocale::EnUs => format!("{fs_cnt} Disks"),
+        UiLocale::EnUs if fs_cnt == 1 => "1 filesystem".to_owned(),
+        UiLocale::EnUs => format!("{fs_cnt} filesystems"),
     };
     match unit_suffix {
         Some(sfx) => {
@@ -157,12 +136,13 @@ pub(super) fn format_mount_subtitle(
 }
 
 /// Format a removable drive display title using its sanitized label when present, or the
-/// sanitized device path. Callers must still pass the raw `block_device` to UDisks2 backend calls.
+/// sanitized device path. Actions always use a separate kernel identity receipt.
 pub(super) fn format_removable_display_name(label: &str, block_device: &str) -> String {
     let clean_label = sanitize_display_text(label, MAX_DISPLAY_FIELD_CHARS);
     let clean_dev = sanitize_display_text(block_device, MAX_DISPLAY_PATH_CHARS);
     match (clean_label.is_empty(), clean_dev.is_empty()) {
         (true, _) => clean_dev,
+        _ if clean_label == clean_dev => clean_dev,
         (false, true) => clean_label,
         (false, false) => format!("{clean_label} ({clean_dev})"),
     }

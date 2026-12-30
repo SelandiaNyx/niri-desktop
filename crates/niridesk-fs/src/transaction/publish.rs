@@ -110,13 +110,30 @@ impl Directory {
         check(name)
     }
 
+    /// A create-only transaction has no authority to inspect a competing
+    /// writer's contents. Perform the same metadata-only absence check for
+    /// vacated names during delete, rollback and receipt verification.
+    fn observe(
+        &self,
+        name: &OsStr,
+        expected: Option<&Snapshot>,
+        limit: usize,
+    ) -> io::Result<Option<Snapshot>> {
+        if expected.is_some() {
+            self.read(name, limit)
+        } else {
+            self.require_absent(name)?;
+            Ok(None)
+        }
+    }
+
     fn matches_moved(
         &self,
         name: &OsStr,
         expected: Option<&Snapshot>,
         limit: usize,
     ) -> io::Result<bool> {
-        match (self.read(name, limit)?, expected) {
+        match (self.observe(name, expected, limit)?, expected) {
             (None, None) => Ok(true),
             (Some(actual), Some(previous)) => Ok(actual.same_after_move(previous)),
             _ => Ok(false),
@@ -171,8 +188,8 @@ impl Lock<'_> {
                 return Err(denied());
             }
             dir.verify()?;
-            if dir.read(name, limit)?.as_ref() != expected
-                || dir.read(tmp, limit)?.as_ref() != staged
+            if dir.observe(name, expected, limit)?.as_ref() != expected
+                || dir.observe(tmp, staged, limit)?.as_ref() != staged
             {
                 return Err(changed());
             }
@@ -202,7 +219,7 @@ impl Lock<'_> {
             if !dir.matches_moved(tmp, expected, limit)? {
                 return Err(changed());
             }
-            let installed = dir.read(name, limit)?;
+            let installed = dir.observe(name, staged, limit)?;
             let matches = match (&installed, staged) {
                 (None, None) => true,
                 (Some(a), Some(b)) => a.same_after_move(b),
@@ -240,7 +257,9 @@ impl Lock<'_> {
         };
         // Receipt publication can involve fsync. Recheck after that delay
         // in case an editor still held the original inode open for writing.
-        if !dir.matches_moved(tmp, expected, limit)? || dir.read(name, limit)? != installed {
+        if !dir.matches_moved(tmp, expected, limit)?
+            || dir.observe(name, installed.as_ref(), limit)? != installed
+        {
             return Err(unresolved());
         }
         if expected.is_some() {

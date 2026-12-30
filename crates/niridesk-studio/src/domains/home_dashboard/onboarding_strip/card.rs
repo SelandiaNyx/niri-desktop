@@ -246,6 +246,12 @@ pub(in crate::domains::home_dashboard) fn build_onboarding_strip_card(
 
     card.append(&header_row);
     card.append(&revealer);
+    if runtime.gallery {
+        card.remove_css_class("pending");
+        set_badge_state(&header_badge, BadgeKind::Neutral, tr(loc, "演示预览", "Demo preview"));
+        summary_lbl.set_text(tr(loc, "未读取本机配置和设备详情。", "Local settings and device details are hidden."));
+        return card;
+    }
 
     let ctx = OnboardingStripCtx {
         coord: coord.clone(),

@@ -8,7 +8,7 @@ use niridesk_sys::GpuDeviceInfo;
 
 use crate::i18n_helpers::format_bytes_compact;
 
-/// Hard cap on synchronous procfs/`/etc` reads on the GTK main thread (`64 KiB`).
+/// Hard cap on any single procfs or OS release read on the worker (`64 KiB`).
 const MAX_PROCFS_READ_BYTES: u64 = 64 * 1024;
 
 /// Read a small `/etc` or `/proc` text file safely capped at [`MAX_PROCFS_READ_BYTES`].

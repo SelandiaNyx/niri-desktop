@@ -1,237 +1,282 @@
-//! UDisks2 removable drive rows and mount / safe-eject action handlers for `"storage-mounts"`.
-//!
-//! Renders either the empty-media hint or one row per detected removable drive with read-only
-//! preview gating, destructive confirmation before unmounting, and scoped async UDisks2 calls
-//! that report results via status label + toast and trigger a weak refresh callback.
-//! Captures only `WeakRef` handles to widgets and `RefreshWeakSlot` to prevent cycles.
+//! An explicit review may activate the system disk service. Only the
+//! next confirmation can mount or unmount a single verified filesystem.
+//! Nothing here takes a device name as authority or promises safe ejection.
 
-use gtk4::prelude::*;
+use super::{
+    Context,
+    grouping::*,
+    review::{Request, dialog},
+};
+use crate::domains::{build_list, build_list_row, clear_box_children, set_pointer};
+use crate::i18n_helpers::format_bytes_compact;
+use libadwaita::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{RemovableDriveInfo, udisks2_mount_removable, udisks2_unmount_removable};
+use niridesk_sys::StorageOverview;
+use niridesk_sys::system_ops::storage_and_packages::{MediaAction, RemovableReview};
+use std::rc::Rc;
 
-use super::grouping::{
-    MAX_DISPLAY_PATH_CHARS, MAX_ERROR_DISPLAY_CHARS, format_removable_display_name,
-    sanitize_display_text,
-};
-use crate::domains::storage_services::RefreshWeakSlot;
-use crate::domains::{
-    DomainCoordinator, build_list, build_list_row, clear_box_children, confirm_destructive,
-    set_pointer,
-};
-use crate::i18n_helpers::format_bytes_compact;
-use crate::runtime::StudioRuntime;
-
-/// Shared context passed to [`populate_removable_section`] to keep its signature concise.
-pub(super) struct RemovableActionCtx<'a> {
-    pub(super) rt: &'a StudioRuntime,
-    pub(super) status_lbl: &'a gtk4::Label,
-    pub(super) coord: &'a DomainCoordinator,
-    pub(super) storage_refresh_slot: &'a RefreshWeakSlot,
-    pub(super) locale: UiLocale,
+fn inspect_dialog(loc: UiLocale, target: &str) -> libadwaita::AlertDialog {
+    let dialog = dialog(
+        loc,
+        tr(loc, "核查移动分区？", "Review this volume?"),
+        tr(
+            loc,
+            "核查会联系系统磁盘服务，可能启动服务并唤醒其他磁盘。此步只读取分区信息，挂载或卸载前还会确认。",
+            "Review contacts the system disk service. It may start the service and wake other drives. Mounting or unmounting requires a separate confirmation.",
+        ),
+        target,
+    );
+    dialog.add_response("check", tr(loc, "核查", "Review"));
+    dialog
 }
 
-/// Render UDisks2 removable drive rows with mount and safe-eject controls.
-pub(super) fn populate_removable_section(
-    removable_box: &gtk4::Box,
-    drives: &[RemovableDriveInfo],
-    ctx: &RemovableActionCtx<'_>,
-) {
-    clear_box_children(removable_box);
-    let locale = ctx.locale;
+fn action_dialog(
+    loc: UiLocale,
+    target: &str,
+    mounted: bool,
+    read_only: bool,
+) -> libadwaita::AlertDialog {
+    if mounted {
+        let dialog = dialog(
+            loc,
+            tr(loc, "卸载这个分区？", "Unmount this volume?"),
+            tr(
+                loc,
+                "请先关闭正在使用的文件。系统可能要求授权。仅卸载这个分区，同一磁盘上的其他分区可能仍在使用。",
+                "Close open files first. Authorization may be required. Other partitions on this drive may still be in use afterwards.",
+            ),
+            target,
+        );
+        dialog.add_response("unmount", tr(loc, "卸载分区", "Unmount"));
+        dialog.set_response_appearance("unmount", libadwaita::ResponseAppearance::Destructive);
+        return dialog;
+    }
+    let details = if read_only {
+        tr(
+            loc,
+            "此分区仅支持只读访问。系统可能要求授权。挂载时会请求禁用程序执行、设备文件和提权位。",
+            "Only read-only access is available. Authorization may be required. Mount options request disabled execution, device files and set-ID bits.",
+        )
+    } else {
+        tr(
+            loc,
+            "建议只读访问。读写模式允许更改和删除文件。系统可能要求授权。挂载时会请求禁用程序执行、设备文件和提权位。",
+            "Read-only access is recommended. Read-write access allows changing or deleting files. Authorization may be required. Mount options request disabled execution, device files and set-ID bits.",
+        )
+    };
+    let dialog = dialog(
+        loc,
+        tr(
+            loc,
+            "如何挂载这个分区？",
+            "How should this volume be mounted?",
+        ),
+        details,
+        target,
+    );
+    dialog.add_response("ro", tr(loc, "只读挂载", "Read only"));
+    if !read_only {
+        dialog.add_response("rw", tr(loc, "读写挂载", "Read and write"));
+        dialog.set_response_appearance("rw", libadwaita::ResponseAppearance::Destructive);
+    }
+    dialog
+}
 
-    if drives.is_empty() {
-        let lbl = gtk4::Label::new(Some(tr(
-            locale,
-            "当前未插入可移动 USB 或外置存储设备（插入后支持 UDisks2 一键挂载与安全弹出）。",
-            "No removable USB or external drives detected (UDisks2 mount and eject appear automatically when connected).",
-        )));
-        lbl.add_css_class("nd-caption");
-        lbl.set_halign(gtk4::Align::Start);
-        lbl.set_xalign(0.0);
-        lbl.set_wrap(true);
-        removable_box.append(&lbl);
+fn decide(req: Rc<Request>, review: RemovableReview) {
+    if !req.active() {
+        let loc = req.ctx.loc;
+        req.finish(
+            tr(
+                loc,
+                "核查已结束，未更改挂载状态。",
+                "Review finished. Mount state unchanged.",
+            ),
+            false,
+        );
         return;
     }
-
-    let rem_list = build_list();
-    for rem in drives {
-        let formatted_name = format_removable_display_name(&rem.label, &rem.block_device);
-        let display_name = if formatted_name.is_empty() {
-            tr(locale, "未知移动设备", "Unknown removable drive").to_string()
-        } else {
-            formatted_name
+    let loc = req.ctx.loc;
+    let mut target = format!(
+        "{}\n{}",
+        format_removable_display_name(review.label(), &review.device()),
+        review.filesystem()
+    );
+    if let Some(path) = review.mountpoint() {
+        target.push('\n');
+        target.push_str(path);
+    }
+    let dialog = action_dialog(
+        loc,
+        &target,
+        review.mountpoint().is_some(),
+        review.read_only(),
+    );
+    req.ctx.show(tr(
+        loc,
+        "已核查，尚未更改挂载状态。",
+        "Review complete. Mount state unchanged.",
+    ));
+    req.choose(dialog, move |req, answer| {
+        let action = match answer {
+            "unmount" => MediaAction::Unmount,
+            "ro" => MediaAction::MountReadOnly,
+            "rw" => MediaAction::MountReadWrite,
+            _ => return,
         };
-        let mp_display = rem
-            .mountpoint
-            .as_deref()
-            .map(|mp| sanitize_display_text(mp, MAX_DISPLAY_PATH_CHARS))
-            .filter(|s| !s.is_empty());
+        let work = req.ctx.clone();
+        work.show(tr(loc, "正在等待系统处理…", "Waiting for the system…"));
+        work.coord
+            .spawn_scoped(&work.rt, review.apply(action), move |result| match result {
+                Ok(()) => {
+                    let note = match action {
+                        MediaAction::Unmount => tr(
+                            loc,
+                            "已卸载此分区。其他分区可能仍在使用。",
+                            "Volume unmounted. Other partitions may still be in use.",
+                        ),
+                        MediaAction::MountReadOnly => {
+                            tr(loc, "已只读挂载此分区。", "Volume mounted read-only.")
+                        }
+                        MediaAction::MountReadWrite => {
+                            tr(loc, "已读写挂载此分区。", "Volume mounted read-write.")
+                        }
+                    };
+                    req.finish(note, true);
+                }
+                Err(issue) => req.failed(issue),
+            });
+    });
+}
+
+pub(super) fn populate(container: &gtk4::Box, view: &StorageOverview, ctx: &Context) {
+    clear_box_children(container);
+    let loc = ctx.loc;
+    if view.removable_drives.is_empty() {
+        let note = if view.removable_available {
+            tr(
+                loc,
+                "未检测到可识别的移动分区。连接设备后请刷新列表。",
+                "No identifiable removable volumes. Refresh the list after connecting a drive.",
+            )
+        } else {
+            tr(
+                loc,
+                "移动分区信息不可用，请刷新列表。",
+                "Removable volume information unavailable. Refresh the list.",
+            )
+        };
+        let label = gtk4::Label::new(Some(note));
+        label.add_css_class("nd-caption");
+        label.set_xalign(0.);
+        label.set_wrap(true);
+        container.append(&label);
+        return;
+    }
+    let list = build_list();
+    for drive in &view.removable_drives {
+        let query = drive.query();
+        let title = format_removable_display_name(&drive.label, &drive.block_device);
+        let state = if query.is_none() {
+            tr(loc, "受保护或无法识别", "Protected or unverified")
+        } else if let Some(point) = &drive.mountpoint {
+            point
+        } else {
+            tr(loc, "未挂载", "Unmounted")
+        };
+        let mut meta = vec![format_bytes_compact(drive.size_bytes)];
+        if !drive.fstype.is_empty() {
+            meta.push(sanitize_display_text(
+                &drive.fstype,
+                MAX_DISPLAY_FIELD_CHARS,
+            ));
+        }
+        meta.push(sanitize_display_text(state, MAX_DISPLAY_PATH_CHARS));
         let row = build_list_row(
             Some("drive-removable-media-symbolic"),
-            &display_name,
-            mp_display.as_deref(),
+            &title,
+            Some(&meta.join(" · ")),
             false,
         );
         row.title.add_css_class("nd-user-content");
-        if let Some(ref s) = row.subtitle {
-            s.add_css_class("nd-user-content");
+        if let Some(sub) = row.subtitle {
+            sub.add_css_class("nd-user-content");
         }
-
-        let sz_badge = gtk4::Label::new(Some(&format_bytes_compact(rem.size_bytes)));
-        sz_badge.add_css_class("nd-badge");
-        sz_badge.add_css_class("nd-tabular");
-
-        let is_mounted = rem.mountpoint.is_some();
-        let act_btn = gtk4::Button::with_label(if is_mounted {
-            tr(locale, "安全弹出", "Eject")
-        } else {
-            tr(locale, "挂载设备", "Mount")
-        });
-        act_btn.add_css_class("nd-pill-btn");
-        if ctx.rt.read_only_mode {
-            act_btn.set_sensitive(false);
-            act_btn.set_tooltip_text(Some(tr(locale, "只读预览模式", "Read-only preview")));
-        } else {
-            act_btn.set_tooltip_text(Some(if is_mounted {
-                tr(
-                    locale,
-                    "安全卸载并弹出此可移动存储设备",
-                    "Safely unmount and eject this removable drive",
-                )
-            } else {
-                tr(
-                    locale,
-                    "挂载此可移动存储设备以供文件访问",
-                    "Mount this removable drive for file access",
-                )
-            }));
-        }
-        set_pointer(&act_btn);
-
-        let dev_path = rem.block_device.clone();
-        let dev_title = display_name;
-        let rt_c = ctx.rt.clone();
-        let st_w = ctx.status_lbl.downgrade();
-        let coord_c = ctx.coord.clone();
-        let slot_c = ctx.storage_refresh_slot.clone();
-        act_btn.connect_clicked(move |btn| {
-            if rt_c.read_only_mode {
-                return;
-            }
-            let btn_w = btn.downgrade();
-            let dev = dev_path.clone();
-            let rt_run = rt_c.clone();
-            let st_run = st_w.clone();
-            let coord_run = coord_c.clone();
-            let slot_run = slot_c.clone();
-            let do_op = move || {
-                if let Some(b) = btn_w.upgrade() {
-                    b.set_sensitive(false);
-                }
-                let btn_done = btn_w.clone();
-                let st_done = st_run.clone();
-                let coord_done = coord_run.clone();
-                let slot_done = slot_run.clone();
-                coord_run.spawn_scoped(
-                    &rt_run,
-                    async move {
-                        if is_mounted {
-                            udisks2_unmount_removable(&dev)
-                                .await
-                                .map(|()| None)
-                                .map_err(|e| e.to_string())
-                        } else {
-                            udisks2_mount_removable(&dev)
-                                .await
-                                .map(Some)
-                                .map_err(|e| e.to_string())
-                        }
-                    },
-                    move |res| {
-                        let btn_alive = btn_done.upgrade().map(|b| {
-                            b.set_sensitive(true);
-                        });
-                        let (msg, should_refresh) = match res {
-                            Ok(Some(mp)) => {
-                                let mp_clean = sanitize_display_text(&mp, MAX_DISPLAY_PATH_CHARS);
-                                let msg = if mp_clean.is_empty() {
-                                    tr(locale, "已挂载移动设备。", "Removable drive mounted.")
-                                        .to_string()
-                                } else {
-                                    match locale {
-                                        UiLocale::ZhCn => format!("已挂载到 {mp_clean}"),
-                                        UiLocale::EnUs => format!("Mounted at {mp_clean}"),
-                                    }
-                                };
-                                (msg, true)
-                            }
-                            Ok(None) => (
-                                tr(locale, "已安全卸载移动设备。", "Device ejected safely.")
-                                    .to_string(),
-                                true,
-                            ),
-                            Err(err) => {
-                                let err_clean =
-                                    sanitize_display_text(&err, MAX_ERROR_DISPLAY_CHARS);
-                                let msg = if err_clean.is_empty() {
-                                    tr(
-                                        locale,
-                                        "移动设备操作失败。",
-                                        "Removable drive action failed.",
-                                    )
-                                    .to_string()
-                                } else {
-                                    match locale {
-                                        UiLocale::ZhCn => {
-                                            format!("移动设备操作失败：{err_clean}")
-                                        }
-                                        UiLocale::EnUs => {
-                                            format!("Removable drive action failed: {err_clean}")
-                                        }
-                                    }
-                                };
-                                (msg, false)
-                            }
-                        };
-                        let st_alive = st_done.upgrade().map(|st| {
-                            st.set_text(&msg);
-                        });
-                        if btn_alive.is_some() || st_alive.is_some() {
-                            coord_done.toast(&msg);
-                        }
-                        if should_refresh
-                            && let Some(f) = slot_done.upgrade().and_then(|s| s.borrow().clone())
-                        {
-                            f();
-                        }
-                    },
-                );
-            };
-            if is_mounted {
-                let heading = match locale {
-                    UiLocale::ZhCn => format!("卸载并安全弹出 {dev_title}？"),
-                    UiLocale::EnUs => format!("Unmount & Eject {dev_title}?"),
+        let button = gtk4::Button::with_label(tr(loc, "核查", "Review"));
+        button.add_css_class("nd-pill-btn");
+        set_pointer(&button);
+        button.set_sensitive(query.is_some() && !ctx.rt.read_only_mode);
+        row.trailing.append(&button);
+        list.append(&row.root);
+        if let Some(query) = query
+            && !ctx.rt.read_only_mode
+        {
+            let ctx = ctx.clone();
+            button.connect_clicked(move |btn| {
+                let Some(req) = Request::begin(&ctx, btn) else {
+                    return;
                 };
-                confirm_destructive(
-                    Some(btn),
-                    &heading,
-                    tr(
-                        locale,
-                        "请确认没有正在进行的文件拷贝或打开的文件，卸载后即可安全拔出设备。是否继续？",
-                        "Make sure no files are actively being written to this drive before unmounting. Continue?",
-                    ),
-                    tr(locale, "安全弹出", "Eject"),
-                    do_op,
-                );
-            } else {
-                do_op();
+                let query = query.clone();
+                req.choose(inspect_dialog(loc, &query.device()), move |req, answer| {
+                    if answer != "check" {
+                        return;
+                    }
+                    let work = req.ctx.clone();
+                    work.show(tr(loc, "正在核查分区…", "Reviewing volume…"));
+                    work.coord.spawn_scoped(
+                        &work.rt,
+                        query.inspect(),
+                        move |result| match result {
+                            Ok(review) => decide(req, review),
+                            Err(issue) => req.failed(issue),
+                        },
+                    );
+                });
+            });
+        }
+    }
+    container.append(&list);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checking_a_volume_never_mounts_it_and_each_decision_defaults_to_cancel() {
+        crate::run_on_adw_test_thread(|| {
+            for loc in UiLocale::ALL {
+                let target = "Archive (/dev/test)\nexfat";
+                let review = inspect_dialog(loc, target);
+                assert!(review.has_response("check"));
+                assert!(review.body().contains(tr(loc, "唤醒", "wake")));
+                let ro = action_dialog(loc, target, false, true);
+                let rw = action_dialog(loc, target, false, false);
+                let mounted = action_dialog(loc, target, true, false);
+                for (dialog, actions) in [
+                    (&review, [false, false, false]),
+                    (&ro, [true, false, false]),
+                    (&rw, [true, true, false]),
+                    (&mounted, [false, false, true]),
+                ] {
+                    assert_eq!(dialog.default_response().as_deref(), Some("cancel"));
+                    assert_eq!(dialog.close_response().as_str(), "cancel");
+                    for (idx, id) in ["ro", "rw", "unmount"].iter().enumerate() {
+                        assert_eq!(dialog.has_response(id), actions[idx]);
+                    }
+                    let label = dialog
+                        .extra_child()
+                        .unwrap()
+                        .downcast::<gtk4::Label>()
+                        .unwrap();
+                    assert!(label.has_css_class("nd-user-content"));
+                    assert_eq!(label.text().as_str(), target);
+                    assert_eq!(
+                        niridesk_design::validate_single_language_copy(loc, &dialog.body()),
+                        Ok(())
+                    );
+                }
             }
         });
-
-        row.trailing.append(&sz_badge);
-        row.trailing.append(&act_btn);
-        rem_list.append(&row.root);
     }
-    removable_box.append(&rem_list);
 }

@@ -5,7 +5,7 @@
 //! owns its own `gtk4::ScrolledWindow` (`coord.register_card_in_subtab`) so `Ctrl+K` and
 //! cross-card jumps switch tabs and scroll the active viewport accurately:
 //! - `"disks-zram"` (`磁盘与内存优化` / `Disks & ZRAM`, `disks_mounts/`, `zram_maint/`):
-//!   - `"storage-mounts"`: Partition mounts, NVMe hwmon thermals & `UDisks2` removable drive control.
+//!   - `"storage-mounts"`: Passive inventory, explicit usage checks and reviewed removable media actions.
 //!   - `"storage-smart-fstab"`: Physical block device SMART / NVMe health & read-only `/etc/fstab` inspector.
 //!   - `"storage-zram-maint"`: Visual ZRAM compression & `systemd-oomd`/`fstrim.timer` maintenance guards.
 //!   - `"storage-cleaner"`: Symlink-safe `~/.cache/thumbnails` & `~/.local/share/Trash` cleaner.
@@ -142,8 +142,7 @@ pub fn build_storage_services_domain(
 
     let loc = runtime.theme_state.borrow().locale;
 
-    let fs_cnt = disks_mounts::count_unique_filesystems(&initial.storage_overview.mounts);
-    let hero_badge_txt = format!("{fs_cnt} {}", tr(loc, "个文件系统", "Filesystems"));
+    let hero_badge_txt = disks_mounts::mount_summary("", &initial.storage_overview, loc);
 
     let subtabs: [SubtabSpec<'_>; 4] = [
         (
@@ -307,8 +306,8 @@ mod tests {
                 tr(loc, "存储与服务", "Storage & Services"),
                 tr(
                     loc,
-                    "监控磁盘空间、SMART 健康与 fstab 挂载、ZRAM 压缩、内核引导与系统快照，统一控制 systemd 服务、定时任务与实时日志。",
-                    "Monitor disk usage, SMART health, fstab mounts, ZRAM compression, boot kernels, and snapshots; control systemd units, timers, boot profile, and live logs.",
+                    "按需检查磁盘空间和健康状态，核对挂载表，查看内存压缩、系统快照和实时日志。",
+                    "Check drive usage and health on demand, review mounts, memory compression, snapshots and live logs.",
                 ),
                 tr(loc, "磁盘与内存优化", "Disks & ZRAM"),
                 tr(loc, "内核引导与快照", "Boot & Snaps"),

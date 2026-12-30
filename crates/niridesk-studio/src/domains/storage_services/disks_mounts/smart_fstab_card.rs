@@ -1,10 +1,13 @@
 //! `"storage-smart-fstab"` card: unprivileged physical SMART/NVMe health inspector and
-//! strictly read-only `/etc/fstab` vs `/proc/mounts` live status table.
+//! strictly read-only `/etc/fstab` vs `/proc/self/mountinfo` live status table.
 
 mod drive_view;
 mod fstab_view;
 
+use super::sanitize_display_text;
 use std::rc::Rc;
+
+const MAX_DISPLAY_FIELD_CHARS: usize = 128;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
@@ -297,5 +300,27 @@ pub(super) fn smart_status_badge_spec(
                 "This virtual or external controller does not expose standard SMART attributes.",
             ),
         ),
+    }
+}
+
+/// Format an NVMe temperature pill, falling back safely for non-finite readings.
+pub(super) fn format_nvme_temp_pill(temp_c: f32) -> String {
+    if temp_c.is_finite() {
+        let normalized = if temp_c == 0.0 { 0.0 } else { temp_c };
+        format!("NVMe {normalized:.0}°C")
+    } else {
+        "NVMe --°C".to_string()
+    }
+}
+
+/// Combine transport and negotiated link details, omitting empty segments.
+pub(super) fn format_sensor_tooltip(subsystem: &str, label: &str) -> Option<String> {
+    let sub = sanitize_display_text(subsystem, MAX_DISPLAY_FIELD_CHARS);
+    let lbl = sanitize_display_text(label, MAX_DISPLAY_FIELD_CHARS);
+    match (sub.is_empty(), lbl.is_empty()) {
+        (true, true) => None,
+        (false, true) => Some(sub),
+        (true, false) => Some(lbl),
+        (false, false) => Some(format!("{sub} · {lbl}")),
     }
 }

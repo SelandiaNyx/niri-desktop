@@ -55,6 +55,21 @@ impl OverviewStatKind {
         }
     }
 
+    /// Export describes the destination of each tile. Never fabricate a
+    /// machine identity, usage number, temperature or running session.
+    pub(super) fn gallery_label(self, loc: UiLocale) -> &'static str {
+        match self {
+            Self::System => tr(loc, "主机名与时区", "Hostname & time zone"),
+            Self::Kernel => tr(loc, "内核与引导", "Kernels & boot"),
+            Self::Processor => tr(loc, "调度与加速", "Scheduling & boost"),
+            Self::Graphics => tr(loc, "显卡监控", "GPU monitoring"),
+            Self::Memory => tr(loc, "压缩与回收", "Compression & reclaim"),
+            Self::SystemDisk => tr(loc, "分区与挂载", "Partitions & mounts"),
+            Self::DesktopSession => tr(loc, "显示器布局", "Display layout"),
+            Self::Uptime => tr(loc, "开机耗时", "Boot timeline"),
+        }
+    }
+
     pub const fn icon_name(self) -> &'static str {
         match self {
             Self::System => "computer-symbolic",
@@ -164,7 +179,10 @@ pub(super) fn build_stat_tile(
 
     let caption = gtk4::Label::new(None);
     caption.add_css_class("nd-caption");
-    if matches!(kind, OverviewStatKind::Memory | OverviewStatKind::SystemDisk) {
+    if matches!(
+        kind,
+        OverviewStatKind::Memory | OverviewStatKind::SystemDisk
+    ) {
         caption.add_css_class("nd-tabular");
     }
     caption.set_halign(gtk4::Align::Fill);

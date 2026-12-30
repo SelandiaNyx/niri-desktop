@@ -12,6 +12,7 @@
 
 mod app_lifecycle;
 #[doc(hidden)]
+mod cli;
 pub mod desktop_settings;
 pub mod domains;
 pub mod i18n_helpers;
@@ -23,9 +24,9 @@ mod self_test;
 pub mod style;
 pub mod window;
 
-use std::path::PathBuf;
+pub use cli::{StudioCliArgs, parse_studio_cli, parse_studio_os_args, resolve_tab_slug};
 
-use niridesk_ipc::{StudioTab, UiLocale, is_valid_studio_card_id};
+use niridesk_ipc::{StudioTab, UiLocale};
 
 pub use app_lifecycle::run_studio;
 pub use self_test::{run_self_test, validate_all_studio_stylesheets_live};
@@ -160,94 +161,6 @@ pub const STUDIO_DOMAINS: [StudioDomainDescriptor; 11] = [
     },
 ];
 
-/// Parsed command-line invocation options for `niridesk-studio`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct StudioCliArgs {
-    pub initial_tab: Option<StudioTab>,
-    pub initial_card: Option<String>,
-    pub open_welcome: bool,
-    pub self_test: bool,
-    pub render_screenshots: Option<PathBuf>,
-    pub help: bool,
-}
-
-/// Parse `niridesk-studio [tab-slug] [--tab <slug>] [--card <card_id>] [--welcome|--oobe] [--self-test] [--render-screenshots <dir>]`.
-pub fn parse_studio_cli<I, S>(args: I) -> Result<StudioCliArgs, String>
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    let mut out = StudioCliArgs::default();
-    let mut iter = args.into_iter();
-
-    while let Some(raw) = iter.next() {
-        let arg = raw.as_ref().trim();
-        if arg.is_empty() {
-            continue;
-        }
-        match arg {
-            "-h" | "--help" | "help" => {
-                out.help = true;
-            }
-            "--self-test" => {
-                out.self_test = true;
-            }
-            "--welcome" | "--oobe" => {
-                out.open_welcome = true;
-            }
-            "--render-screenshots" => {
-                let dir = iter
-                    .next()
-                    .ok_or_else(|| "missing <dir> after --render-screenshots".to_string())?;
-                out.render_screenshots = Some(PathBuf::from(dir.as_ref()));
-            }
-            "--tab" | "-t" => {
-                let slug = iter
-                    .next()
-                    .ok_or_else(|| "missing <tab-slug> after --tab".to_string())?;
-                out.initial_tab = Some(resolve_tab_slug(slug.as_ref())?);
-            }
-            "--card" | "-c" => {
-                let card = iter
-                    .next()
-                    .ok_or_else(|| "missing <card-id> after --card".to_string())?;
-                let trimmed = card.as_ref().trim();
-                if !is_valid_studio_card_id(trimmed) {
-                    return Err(format!(
-                        "invalid card ID '{trimmed}' (expected ^[a-z0-9_-]{{1,64}}$)"
-                    ));
-                }
-                out.initial_card = Some(trimmed.to_string());
-            }
-            other if other.starts_with("--render-screenshots=") => {
-                let dir = other.trim_start_matches("--render-screenshots=");
-                out.render_screenshots = Some(PathBuf::from(dir));
-            }
-            other if other.starts_with("--tab=") => {
-                let slug = other.trim_start_matches("--tab=");
-                out.initial_tab = Some(resolve_tab_slug(slug)?);
-            }
-            other if other.starts_with("--card=") => {
-                let card = other.trim_start_matches("--card=").trim();
-                if !is_valid_studio_card_id(card) {
-                    return Err(format!(
-                        "invalid card ID '{card}' (expected ^[a-z0-9_-]{{1,64}}$)"
-                    ));
-                }
-                out.initial_card = Some(card.to_string());
-            }
-            other if other.starts_with('-') => {
-                return Err(format!("unknown flag '{other}'"));
-            }
-            positional => {
-                out.initial_tab = Some(resolve_tab_slug(positional)?);
-            }
-        }
-    }
-
-    Ok(out)
-}
-
 /// Resolve the owning [`StudioTab`] for a registered card anchor ID from the search jump catalog.
 pub fn resolve_card_tab(card_id: &str) -> Option<StudioTab> {
     build_jump_catalog(&[])
@@ -260,27 +173,6 @@ pub fn resolve_card_tab(card_id: &str) -> Option<StudioTab> {
             }
             _ => None,
         })
-}
-
-pub fn resolve_tab_slug(slug: &str) -> Result<StudioTab, String> {
-    if let Some(t) = StudioTab::from_slug(slug) {
-        return Ok(t);
-    }
-    match slug.trim().to_ascii_lowercase().as_str() {
-        "theme" | "themes" | "visual" => Ok(StudioTab::Appearance),
-        "wallpaper" | "workshop" => Ok(StudioTab::Wallpapers),
-        "displays" | "monitors" | "desktop" | "input" => Ok(StudioTab::DisplayInput),
-        "sound" | "pipewire" | "mixer" | "capture" | "ocr" => Ok(StudioTab::AudioCapture),
-        "wifi" | "bt" | "remote" | "ssh" => Ok(StudioTab::NetworkRemote),
-        "gaming" | "monitor" | "xe" | "processes" => Ok(StudioTab::PerformanceGaming),
-        "storage" | "disks" | "services" | "systemd" | "logs" => Ok(StudioTab::StorageServices),
-        "packages" | "pacman" | "security" | "containers" => Ok(StudioTab::PackagesSecurity),
-        "notifications" | "shortcuts" | "binds" | "keybinds" => Ok(StudioTab::NotificationsKeybinds),
-        "configs" | "backup" | "system" | "audit" | "snapshots" => Ok(StudioTab::ConfigsAudit),
-        other => Err(format!(
-            "unknown Studio domain slug '{other}' (expected home, appearance, wallpapers, display-input, audio-capture, network-remote, performance-gaming, storage-services, packages-security, notifications-keybinds, or configs-audit)"
-        )),
-    }
 }
 
 /// Query linked Libadwaita runtime version `(major, minor, micro)` directly from `libadwaita-1.so`.

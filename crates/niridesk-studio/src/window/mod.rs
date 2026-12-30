@@ -21,5 +21,13 @@ pub use nav_history::{
     STUDIO_WINDOW_HEIGHT, STUDIO_WINDOW_WIDTH, StudioShell, ToggleJumpFn,
     compute_adaptive_window_size, count_widgets_recursive, domain_descriptor, tab_shortcut_label,
 };
-pub use screenshot_audit::{schedule_screenshot_capture_sequence, try_capture_window_to_png};
+pub(crate) use screenshot_audit::render_gallery;
 pub use window_build::build_studio_window;
+
+fn brand(gallery: bool, loc: niridesk_ipc::UiLocale) -> &'static str {
+    if gallery {
+        niridesk_design::tr(loc, "NiriDesk Studio · 演示", "NiriDesk Studio · Demo")
+    } else {
+        "NiriDesk Studio"
+    }
+}

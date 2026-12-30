@@ -14,11 +14,11 @@ pub(super) const CARDS: &[StaticCardSpec] = &[
     StaticCardSpec {
         tab: StudioTab::StorageServices,
         card_id: "storage-mounts",
-        zh: "磁盘分区、NVMe 温度与 UDisks2 移动存储",
-        en: "Disk Partitions, NVMe Thermals & Removable Drives",
-        sub_zh: "查看挂载点空间占用、固态硬盘温度并一键挂载或弹出移动设备",
-        sub_en: "Monitor filesystem usage, NVMe temperatures, and mount or eject UDisks2 removable drives",
-        kw: "storage disk mount nvme ssd usb udisks2 eject 存储 磁盘 分区 固态 挂载 弹出",
+        zh: "本地分区与移动存储",
+        en: "Local filesystems and removable drives",
+        sub_zh: "按需读取文件系统用量，核查、挂载或卸载移动分区",
+        sub_en: "Check filesystem usage on demand, review, mount or unmount removable volumes",
+        kw: "storage disk mount unmount usage capacity usb udisks2 存储 磁盘 分区 用量 容量 挂载 卸载",
     },
     StaticCardSpec {
         tab: StudioTab::StorageServices,

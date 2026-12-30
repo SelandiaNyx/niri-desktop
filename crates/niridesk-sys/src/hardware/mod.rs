@@ -17,7 +17,6 @@ mod types;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use cpu_mem_net::sample_nvme_thermals_only;
 pub use cpu_mem_net::{parse_meminfo_str, sample_disk_statvfs, sample_memory};
 pub use gpu_discover::{
     classify_gpu_kind, discover_gpus, format_dri_prime_pci_tag, is_discrete_gpu, parse_pci_bdf,

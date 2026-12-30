@@ -6,22 +6,18 @@
 //! - **Explicitly does NOT touch**: Never calls `env::set_var`, never spawns privileged commands,
 //!   never hits D-Bus, and never hardcodes host paths.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use zbus::Variant;
 
 use super::packages_and_virt::parse_pacman_desc_entry;
 use crate::aur_onboarding::build_aur_package_command;
 use crate::app_store_and_netsec::{build_polkit_install_packages_args,build_polkit_uninstall_packages_args};
-use super::storage_drives::{
-    UdisksManagedObjects, collect_udisks2_removable, udisks2_mount_removable,
-    udisks2_unmount_removable, unescape_proc_mounts_field,
-};
+use super::storage_drives::unescape_proc_mounts_field;
 use super::systemd_journal::{
     JournalLogFilter, SystemdUnitAction, parse_journalctl_json_lines, sanitize_journal_message,
     sanitize_single_line_text,
@@ -73,64 +69,6 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
-}
-
-fn owned_path(s: &str) -> zbus::OwnedObjectPath {
-    zbus::OwnedObjectPath::try_from(s).expect("valid object path")
-}
-
-fn insert_drive(
-    objects: &mut UdisksManagedObjects,
-    path: &str,
-    removable: bool,
-    media_removable: bool,
-    bus: Option<&str>,
-) -> zbus::OwnedObjectPath {
-    let p = owned_path(path);
-    let mut props = HashMap::new();
-    props.insert("Removable".into(), Variant::from(removable).try_to_owned().expect("bool"));
-    props.insert("MediaRemovable".into(), Variant::from(media_removable).try_to_owned().expect("bool"));
-    if let Some(b) = bus {
-        props.insert("ConnectionBus".into(), Variant::from(b).try_to_owned().expect("str"));
-    }
-    objects.insert(p.clone(), HashMap::from([("org.freedesktop.UDisks2.Drive".into(), props)]));
-    p
-}
-
-#[allow(clippy::too_many_arguments)]
-fn insert_fs_block(
-    objects: &mut UdisksManagedObjects,
-    path: &str,
-    device: &[u8],
-    fstype: &str,
-    label: Option<&str>,
-    size_bytes: Option<u64>,
-    drive: Option<zbus::OwnedObjectPath>,
-    mountpoints: Vec<Vec<u8>>,
-) {
-    let mut block = HashMap::new();
-    block.insert("Device".into(), Variant::from(device.to_vec()).try_to_owned().expect("bytes"));
-    block.insert("IdType".into(), Variant::from(fstype).try_to_owned().expect("str"));
-    if let Some(lbl) = label {
-        block.insert("IdLabel".into(), Variant::from(lbl).try_to_owned().expect("str"));
-    }
-    if let Some(sz) = size_bytes {
-        block.insert("Size".into(), Variant::from(sz).try_to_owned().expect("u64"));
-    }
-    if let Some(drv) = drive {
-        block.insert("Drive".into(), Variant::from(drv).try_to_owned().expect("path"));
-    }
-    let mut fs_props = HashMap::new();
-    if !mountpoints.is_empty() {
-        fs_props.insert("MountPoints".into(), Variant::from(mountpoints).try_to_owned().expect("mps"));
-    }
-    objects.insert(
-        owned_path(path),
-        HashMap::from([
-            ("org.freedesktop.UDisks2.Block".into(), block),
-            ("org.freedesktop.UDisks2.Filesystem".into(), fs_props),
-        ]),
-    );
 }
 
 #[test]
@@ -465,52 +403,7 @@ fn systemd_unit_action_verbs_and_journal_filter_defaults() {
 }
 
 #[test]
-fn collects_udisks2_removable_filesystems_and_skips_protected_root() {
-    let mut objects: UdisksManagedObjects = HashMap::new();
-    let rm_drive = insert_drive(&mut objects, "/org/freedesktop/UDisks2/drives/USB_TEST", true, false, Some("usb"));
-    let media_drive = insert_drive(&mut objects, "/org/freedesktop/UDisks2/drives/SD_TEST", false, true, None);
-    let bus_drive = insert_drive(&mut objects, "/org/freedesktop/UDisks2/drives/USB_BUS", false, false, Some("USB"));
-    let fixed_drive = insert_drive(&mut objects, "/org/freedesktop/UDisks2/drives/NVME_FIX", false, false, Some("pcie"));
-
-    for (path, dev, ft, lbl, sz, drv, mps) in [
-        ("/org/freedesktop/UDisks2/block_devices/sdb1", &b"/dev/sdb1\0"[..], "exfat", Some("USBKEY"), Some(64_000), Some(rm_drive.clone()), vec![b"/run/media/test/USBKEY\0".to_vec()]),
-        // Unmounted MediaRemovable card with empty label -> falls back to dev_path, max size preserved.
-        ("/org/freedesktop/UDisks2/block_devices/mmcblk0p1", &b"/dev/mmcblk0p1\0"[..], "vfat", Some(""), Some(u64::MAX), Some(media_drive), vec![]),
-        // Case-insensitive ConnectionBus="USB" included even if Removable/MediaRemovable are false.
-        ("/org/freedesktop/UDisks2/block_devices/sdd1", &b"/dev/sdd1\0"[..], "ext4", None, None, Some(bus_drive), vec![]),
-        // Non-removable mounted under `/run/media/` included with removable=false.
-        ("/org/freedesktop/UDisks2/block_devices/sde1", &b"/dev/sde1\0"[..], "ext4", Some("EXT"), None, Some(fixed_drive.clone()), vec![b"/run/media/test/EXT\0".to_vec()]),
-        // Non-removable mounted outside `/run/media/` excluded.
-        ("/org/freedesktop/UDisks2/block_devices/sdf1", &b"/dev/sdf1\0"[..], "ext4", None, None, Some(fixed_drive), vec![b"/mnt/data\0".to_vec()]),
-        // Swap (even with Bidi char) excluded.
-        ("/org/freedesktop/UDisks2/block_devices/swap0", &b"/dev/swap0\0"[..], "swap\u{200B}", None, None, Some(rm_drive.clone()), vec![]),
-    ] {
-        insert_fs_block(&mut objects, path, dev, ft, lbl, sz, drv, mps);
-    }
-    for (idx, mp) in ["/", "/boot", "/boot/efi", "/efi", "/home", "/usr", "/var", "/.snapshots"].iter().enumerate() {
-        let mut mp_bytes = mp.as_bytes().to_vec();
-        mp_bytes.push(0);
-        insert_fs_block(&mut objects, &format!("/org/freedesktop/UDisks2/block_devices/prot{idx}"), format!("/dev/prot{idx}\0").as_bytes(), "btrfs", None, None, Some(rm_drive.clone()), vec![mp_bytes]);
-    }
-    // Every entry in `MountPoints` is checked so a secondary protected path (e.g. `/home`) or
-    // one preceded by an empty string still excludes the block device.
-    insert_fs_block(&mut objects, "/org/freedesktop/UDisks2/block_devices/sdg1", b"/dev/sdg1\0", "ext4", Some("DUAL"), None, Some(rm_drive.clone()), vec![b"/run/media/test/DUAL\0".to_vec(), b"/home\0".to_vec()]);
-    insert_fs_block(&mut objects, "/org/freedesktop/UDisks2/block_devices/sdh1", b"/dev/sdh1\0", "ext4", Some("EMPTY_FIRST"), None, Some(rm_drive), vec![b"\0".to_vec(), b"/boot\0".to_vec()]);
-
-    let drives = collect_udisks2_removable(&objects);
-    let devs: Vec<&str> = drives.iter().map(|d| d.block_device.as_str()).collect();
-    assert_eq!(devs, vec!["/dev/mmcblk0p1", "/dev/sdb1", "/dev/sdd1", "/dev/sde1"]);
-    assert_eq!(drives[0].label, "/dev/mmcblk0p1");
-    assert_eq!(drives[0].size_bytes, u64::MAX);
-    assert!(drives[0].mountpoint.is_none());
-    assert_eq!(drives[1].label, "USBKEY");
-    assert!(drives[1].removable);
-    assert!(drives[2].removable);
-    assert!(!drives[3].removable);
-}
-
-#[test]
-fn journal_and_udisks2_strip_canonical_17_bidi_and_bound_array_integers() {
+fn journal_strips_canonical_17_bidi_and_bounds_array_integers() {
     let bidi_all: String = ALL_17_BIDI.iter().collect();
     assert_eq!(sanitize_journal_message(&format!("ok{bidi_all}\u{0085}\u{009B}31m!")), "ok!");
     assert_eq!(sanitize_journal_message(&format!("ok{bidi_all}\u{0085}\u{009B}!")), "ok");
@@ -528,49 +421,4 @@ fn journal_and_udisks2_strip_canonical_17_bidi_and_bound_array_integers() {
     assert_eq!(entries[0].unit, "app.service");
     assert_eq!(entries[0].message, "hi");
 
-    let mut objects: UdisksManagedObjects = HashMap::new();
-    let drive_path = insert_drive(&mut objects, "/org/freedesktop/UDisks2/drives/USB_BIDI", true, false, None);
-    let long_label = format!("L{bidi_all}\x07{}", "x".repeat(300));
-    insert_fs_block(&mut objects, "/org/freedesktop/UDisks2/block_devices/sdc1", b"/dev/sdc1\0", &format!("ext4{bidi_all}\x1b"), Some(&long_label), None, Some(drive_path.clone()), vec![]);
-    let drives = collect_udisks2_removable(&objects);
-    assert_eq!(drives.len(), 1);
-    assert_eq!(drives[0].fstype, "ext4");
-    assert_eq!(drives[0].label.len(), 256);
-    assert!(!drives[0].label.contains('\u{202E}') && !drives[0].label.contains('\x07'));
-
-    // `MAX_REMOVABLE_DRIVES` caps output at 128 entries.
-    for i in 0..140 {
-        insert_fs_block(&mut objects, &format!("/org/freedesktop/UDisks2/block_devices/cap{i}"), format!("/dev/cap{i}\0").as_bytes(), "ext4", None, None, Some(drive_path.clone()), vec![]);
-    }
-    assert_eq!(collect_udisks2_removable(&objects).len(), 128);
-}
-
-#[test]
-fn udisks2_mount_and_unmount_reject_invalid_block_device_names() {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .expect("build current_thread runtime");
-    let overlong = format!("/dev/{}", "a".repeat(129));
-    for bad in [
-        "",
-        "sdb1",
-        "/dev/",
-        "/dev/../sda",
-        "/dev/a/b",
-        "/dev/sd-1",
-        "/dev/sd\x071",
-        "/dev/sd\u{202E}1",
-        overlong.as_str(),
-    ] {
-        let mount_res = rt.block_on(udisks2_mount_removable(bad));
-        assert!(
-            matches!(mount_res, Err(SystemOpsError::Validation(_))),
-            "mount must reject {bad:?}"
-        );
-        let unmount_res = rt.block_on(udisks2_unmount_removable(bad));
-        assert!(
-            matches!(unmount_res, Err(SystemOpsError::Validation(_))),
-            "unmount must reject {bad:?}"
-        );
-    }
 }

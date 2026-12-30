@@ -1,6 +1,7 @@
 //! Home Submodule — Editorial Overview Card, Hardware/Procfs Probes & Live Meters (`"home-overview"`).
 //!
 //! ## Submodules
+//! - `facts`: weakly bound overview tiles and one background sample per rebuild.
 //! - `probes`: bounded `64 KiB` procfs/os-release readers, `MemAvailable -> MemFree` fallback,
 //!   uptime/GPU selectors, and single-language formatters.
 //! - `sanitize`: whitespace-first Bidi/control sanitization and bounded display formatters for
@@ -12,6 +13,7 @@
 //!   and deep links.
 
 mod card_build;
+mod facts;
 mod probes;
 mod sanitize;
 #[cfg(test)]

@@ -16,8 +16,8 @@ mod zram;
 mod tests;
 
 pub use hwmon_sensors::{
-    HwmonSensorReading, SensorCategory, classify_hwmon_chip, probe_all_hwmon_sensors,
-    probe_all_hwmon_sensors_in,
+    HwmonSensorReading, SensorCategory, SensorQuery, StudioSensors, classify_hwmon_chip,
+    probe_all_hwmon_sensors, probe_all_hwmon_sensors_in, probe_studio_sensors,
 };
 pub use maintenance::{
     MaintenanceChange, MaintenanceField, MaintenanceIssue, MaintenanceKind, MaintenanceOutcome,
